@@ -906,7 +906,8 @@ func TestAndroidVPNTelemetryActiveLabelSwitchesCleanly(t *testing.T) {
 }
 
 func TestConnectPreservesSavedPolicyGroupWhenLegacyFallbackNodeSent(t *testing.T) {
-	s := testServer(t, "")
+	sbBin := resolveRealSingBox(t)
+	s := testServer(t, sbBin)
 	for _, body := range []string{
 		`{"id":"n-1","name":"Node1","protocol":"vless","address":"198.51.100.1","port":443,"uuid":"11111111-1111-1111-1111-111111111111","network":"tcp","security":"tls"}`,
 		`{"id":"n-2","name":"Node2","protocol":"vless","address":"198.51.100.2","port":443,"uuid":"22222222-2222-2222-2222-222222222222","network":"tcp","security":"tls"}`,
