@@ -5,8 +5,10 @@ package appconfig
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/fileutil"
@@ -23,13 +25,21 @@ type Config struct {
 
 // SingBoxConfig configures the primary sing-box 1.14+ data-plane engine.
 type SingBoxConfig struct {
-	BinaryPath     string `json:"binary_path"`
-	ConfigPath     string `json:"config_path"`
-	MixedPort      int    `json:"mixed_port"`
-	ClashAPIPort   int    `json:"clash_api_port"`
-	ClashAPISecret string `json:"clash_api_secret,omitempty"`
-	RuleSetDir     string `json:"rule_set_dir"`
-	AutoUpdate     bool   `json:"auto_update"`
+	BinaryPath       string `json:"binary_path"`
+	ConfigPath       string `json:"config_path"`
+	MixedListen      string `json:"mixed_listen,omitempty"`
+	MixedPort        int    `json:"mixed_port"`
+	DefaultInterface string `json:"default_interface,omitempty"`
+	TProxyListen     string `json:"tproxy_listen,omitempty"`
+	TProxyPort       int    `json:"tproxy_port,omitempty"`
+	RouterTUNStack   string `json:"router_tun_stack,omitempty"`
+	DNSListen        string `json:"dns_listen,omitempty"`
+	DNSPort          int    `json:"dns_port,omitempty"`
+	DefaultMark      uint32 `json:"default_mark,omitempty"`
+	ClashAPIPort     int    `json:"clash_api_port"`
+	ClashAPISecret   string `json:"clash_api_secret,omitempty"`
+	RuleSetDir       string `json:"rule_set_dir"`
+	AutoUpdate       bool   `json:"auto_update"`
 }
 
 // ServerConfig configures the control-plane API server.
@@ -93,6 +103,15 @@ func MergeStored(bootstrap, stored *Config) *Config {
 	merged.Server = bootstrap.Server
 	merged.Storage = bootstrap.Storage
 	merged.runtimeDir = bootstrap.runtimeDir
+	// Always honor host/router bootstrap listener & TPROXY bindings from settings.json.
+	merged.SingBox.MixedListen = bootstrap.SingBox.MixedListen
+	merged.SingBox.DefaultInterface = bootstrap.SingBox.DefaultInterface
+	merged.SingBox.TProxyListen = bootstrap.SingBox.TProxyListen
+	merged.SingBox.TProxyPort = bootstrap.SingBox.TProxyPort
+	merged.SingBox.RouterTUNStack = bootstrap.SingBox.RouterTUNStack
+	merged.SingBox.DNSListen = bootstrap.SingBox.DNSListen
+	merged.SingBox.DNSPort = bootstrap.SingBox.DNSPort
+	merged.SingBox.DefaultMark = bootstrap.SingBox.DefaultMark
 	applyDefaults(&merged)
 	return &merged
 }
@@ -205,9 +224,13 @@ func (c *Config) DataDir() string {
 	return filepath.Dir(path)
 }
 
-// ListenAddr returns the address string for http.ListenAndServe.
+// ListenAddr returns the address string for http.ListenAndServe (IPv6-safe).
 func (c *Config) ListenAddr() string {
-	return fmt.Sprintf("%s:%d", c.Server.Host, c.Server.Port)
+	host := strings.Trim(strings.TrimSpace(c.Server.Host), "[]")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(c.Server.Port))
 }
 
 // HTTPPort returns the default HTTP proxy port (MixedPort + 1 when split).

@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"os/exec"
 	"runtime"
@@ -19,23 +20,84 @@ import (
 	"time"
 
 	authservice "github.com/CRACKRAMMER/PrismRay/backend/internal/auth"
+	"github.com/gorilla/websocket"
 )
 
 const sessionCookie = "prismray_session"
+
+func clientIPFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
 
 func (s *Server) desktopTrusted(r *http.Request) bool {
 	return s.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.token)) == 1
 }
 
-func (s *Server) requestAuthenticated(r *http.Request) bool {
-	if s.desktopTrusted(r) {
+// desktopTrustedRequest validates the local IPC bearer token from Authorization header,
+// or from the ?token= query parameter strictly on browser WebSocket telemetry endpoints.
+func (s *Server) desktopTrustedRequest(r *http.Request) bool {
+	if s.token == "" {
+		return false
+	}
+	token := r.Header.Get("Authorization")
+	if token == "" && (r.URL.Path == "/api/logs" || r.URL.Path == "/api/traffic" || r.URL.Path == "/api/connections") {
+		token = "Bearer " + r.URL.Query().Get("token")
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte("Bearer "+s.token)) == 1
+}
+
+func (s *Server) requestAuthenticatedWithActivity(r *http.Request, countActivity bool) bool {
+	if s.desktopTrustedRequest(r) {
+		if s.auth != nil && s.auth.UILocked() {
+			return false
+		}
+		if s.auth != nil && countActivity {
+			_ = s.auth.TouchActivity("", true)
+		}
 		return true
 	}
 	if s.auth == nil {
 		return true
 	}
 	cookie, err := r.Cookie(sessionCookie)
-	return err == nil && s.auth.Valid(cookie.Value)
+	return err == nil && s.auth.ValidWithActivity(cookie.Value, countActivity)
+}
+
+func (s *Server) requestAuthenticated(r *http.Request) bool {
+	return s.requestAuthenticatedWithActivity(r, false)
+}
+
+func (s *Server) wsAuthActive(r *http.Request) bool {
+	if s.auth == nil {
+		return s.token == "" || s.desktopTrustedRequest(r)
+	}
+	initialized, unlocked := s.auth.Status()
+	if !initialized || !unlocked || s.auth.UILocked() {
+		return false
+	}
+	return s.requestAuthenticatedWithActivity(r, false)
+}
+
+func (s *Server) wsRevocationSignal() <-chan struct{} {
+	if s.auth == nil {
+		return nil
+	}
+	return s.auth.RevocationSignal()
+}
+
+func closeWebSocketUnauthorized(c *websocket.Conn) {
+	_ = c.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(4401, "session locked"),
+		time.Now().Add(2*time.Second),
+	)
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
@@ -50,31 +112,55 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.auth == nil {
+		pol := authservice.DefaultSessionPolicy()
 		json.NewEncoder(w).Encode(map[string]any{
-			"mode":                  mode,
-			"initialized":           true,
-			"unlocked":              true,
-			"authentication":        false,
-			"authenticated":         true,
-			"password_lock_enabled": false,
-			"biometric_enabled":     false,
+			"mode":                         mode,
+			"app_version":                  AppVersion,
+			"initialized":                  true,
+			"unlocked":                     true,
+			"ui_locked":                    false,
+			"authentication":               false,
+			"authenticated":                true,
+			"password_lock_enabled":        false,
+			"biometric_enabled":            false,
+			"idle_lock_minutes":            pol.IdleLockMinutes,
+			"auto_start_proxy_when_locked": pol.AutoStartProxyWhenLocked,
+			"biometric_auto_prompt":        pol.BiometricAutoPrompt,
+			"appliance_supported":          false,
+			"appliance_autounlock_enabled": false,
 		})
 		return
 	}
 	initialized, unlocked := s.auth.Status()
-	authenticated := initialized && s.requestAuthenticated(r)
+	uiLocked := s.auth.UILocked()
+	authenticated := initialized && s.requestAuthenticatedWithActivity(r, false)
 	passwordLocked := s.auth.PasswordLocked()
 	biometricEnabled := s.auth.BiometricEnabled()
-	json.NewEncoder(w).Encode(map[string]any{
-		"mode":                     mode,
-		"initialized":              initialized,
-		"unlocked":                 unlocked && authenticated,
-		"authentication":           true,
-		"authenticated":            authenticated,
-		"password_lock_enabled":    passwordLocked,
-		"biometric_enabled":        biometricEnabled,
-		"bootstrap_token_required": !s.desktop && !initialized,
-	})
+	pol := s.auth.SessionPolicy()
+	isLocalIPC := s.token != ""
+	payload := map[string]any{
+		"mode":                         mode,
+		"initialized":                  initialized,
+		"unlocked":                     unlocked && authenticated && !uiLocked,
+		"ui_locked":                    uiLocked,
+		"authentication":               true,
+		"authenticated":                authenticated,
+		"password_lock_enabled":        passwordLocked,
+		"bootstrap_token_required":     !s.desktop && !initialized,
+		"auto_start_proxy_when_locked": pol.AutoStartProxyWhenLocked,
+	}
+	if isLocalIPC || authenticated {
+		payload["biometric_enabled"] = biometricEnabled
+		payload["biometric_auto_prompt"] = pol.BiometricAutoPrompt
+	}
+	if authenticated {
+		payload["app_version"] = AppVersion
+		payload["vault_unlocked"] = unlocked
+		payload["idle_lock_minutes"] = pol.IdleLockMinutes
+		payload["appliance_supported"] = s.auth.ApplianceSupported()
+		payload["appliance_autounlock_enabled"] = s.auth.ApplianceAutoUnlockEnabled()
+	}
+	json.NewEncoder(w).Encode(payload)
 }
 
 func (s *Server) handleAuthInitialize(w http.ResponseWriter, r *http.Request) {
@@ -94,12 +180,13 @@ func (s *Server) handleAuthInitialize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	token, err := s.auth.Login(req.Password)
+	token, err := s.auth.LoginFrom(req.Password, clientIPFromRequest(r))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	setSessionCookie(w, r, token)
+	s.maybeSeedCommonRules()
 	json.NewEncoder(w).Encode(map[string]bool{"initialized": true, "unlocked": true})
 }
 
@@ -115,18 +202,27 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	token, err := s.auth.Login(req.Password)
+	token, err := s.auth.LoginFrom(req.Password, clientIPFromRequest(r))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
 	setSessionCookie(w, r, token)
-	go s.RestoreLastSession(context.Background())
+	s.maybeSeedCommonRules()
+	go s.RestoreLastSession(s.lifecycleCtx())
 	json.NewEncoder(w).Encode(map[string]bool{"unlocked": true})
 }
 
 func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int((12 * time.Hour).Seconds())})
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     "/api",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int((12 * time.Hour).Seconds()),
+	})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +231,14 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 			s.auth.Logout(cookie.Value)
 		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Path:     "/api",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -147,6 +250,144 @@ func (s *Server) handleAuthLock(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAuthLockSession locks the UI/Web session without stopping active proxy processes or locking background health/TPROXY.
+func (s *Server) handleAuthLockSession(w http.ResponseWriter, r *http.Request) {
+	if s.auth != nil {
+		if err := s.auth.LockSession(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Path:     "/api",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAuthActivity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.auth == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	tok := ""
+	if cookie, err := r.Cookie(sessionCookie); err == nil {
+		tok = cookie.Value
+	}
+	if !s.auth.TouchActivity(tok, s.desktopTrusted(r)) {
+		http.Error(w, "session expired", http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSessionPolicy(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		pol := authservice.DefaultSessionPolicy()
+		writeJSON(w, http.StatusOK, pol)
+		return
+	}
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"idle_lock_minutes":            s.auth.SessionPolicy().IdleLockMinutes,
+			"auto_start_proxy_when_locked": s.auth.SessionPolicy().AutoStartProxyWhenLocked,
+			"biometric_auto_prompt":        s.auth.SessionPolicy().BiometricAutoPrompt,
+			"appliance_supported":          s.auth.ApplianceSupported(),
+			"appliance_autounlock_enabled": s.auth.ApplianceAutoUnlockEnabled(),
+		})
+		return
+	}
+	if r.Method != http.MethodPut {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		IdleLockMinutes          *int   `json:"idle_lock_minutes"`
+		AutoStartProxyWhenLocked *bool  `json:"auto_start_proxy_when_locked"`
+		BiometricAutoPrompt      *bool  `json:"biometric_auto_prompt"`
+		CurrentPassword          string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	pol := s.auth.SessionPolicy()
+	if req.IdleLockMinutes != nil {
+		v := *req.IdleLockMinutes
+		if v != 0 && v != 5 && v != 15 && v != 30 && v != 60 {
+			http.Error(w, "空闲自动上锁时长仅支持：关闭(0)、5、15、30 或 60 分钟", http.StatusBadRequest)
+			return
+		}
+		if v > 0 && !s.auth.PasswordLocked() {
+			http.Error(w, "请先启用启动密码锁，再配置空闲自动上锁", http.StatusBadRequest)
+			return
+		}
+		pol.IdleLockMinutes = v
+	}
+	if req.BiometricAutoPrompt != nil {
+		pol.BiometricAutoPrompt = *req.BiometricAutoPrompt
+	}
+	if req.AutoStartProxyWhenLocked != nil {
+		wantAuto := *req.AutoStartProxyWhenLocked
+		if s.auth.ApplianceSupported() {
+			if wantAuto != s.auth.ApplianceAutoUnlockEnabled() {
+				if err := s.auth.SetApplianceAutoUnlockFrom(wantAuto, req.CurrentPassword, clientIPFromRequest(r)); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+			}
+		}
+		pol.AutoStartProxyWhenLocked = wantAuto
+	}
+	if err := s.auth.SetSessionPolicy(pol); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	updated := s.auth.SessionPolicy()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"idle_lock_minutes":            updated.IdleLockMinutes,
+		"auto_start_proxy_when_locked": updated.AutoStartProxyWhenLocked,
+		"biometric_auto_prompt":        updated.BiometricAutoPrompt,
+		"appliance_supported":          s.auth.ApplianceSupported(),
+		"appliance_autounlock_enabled": s.auth.ApplianceAutoUnlockEnabled(),
+	})
+}
+
+func (s *Server) handleApplianceAutoUnlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.auth == nil || !s.auth.ApplianceSupported() {
+		http.Error(w, "当前模式不支持路由器无人值守开机自启", http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Enabled         bool   `json:"enabled"`
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.auth.SetApplianceAutoUnlockFrom(req.Enabled, req.CurrentPassword, clientIPFromRequest(r)); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"appliance_autounlock_enabled": s.auth.ApplianceAutoUnlockEnabled(),
+		"auto_start_proxy_when_locked": s.auth.SessionPolicy().AutoStartProxyWhenLocked,
+	})
 }
 
 func (s *Server) handlePasswordLock(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +406,7 @@ func (s *Server) handlePasswordLock(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Enabled {
 		if s.auth.PasswordLocked() {
-			if err := s.auth.ChangePassword(req.CurrentPassword, req.Password); err != nil {
+			if err := s.auth.ChangePasswordFrom(req.CurrentPassword, req.Password, clientIPFromRequest(r)); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -181,7 +422,7 @@ func (s *Server) handlePasswordLock(w http.ResponseWriter, r *http.Request) {
 		if pw == "" {
 			pw = req.CurrentPassword
 		}
-		if err := s.auth.DisablePasswordLock(pw); err != nil {
+		if err := s.auth.DisablePasswordLockFrom(pw, clientIPFromRequest(r)); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -197,7 +438,7 @@ func (s *Server) handleBiometricConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "authentication unavailable", http.StatusNotImplemented)
 		return
 	}
-	if s.token != "" && !s.desktopTrusted(r) {
+	if s.token == "" || !s.desktopTrusted(r) {
 		http.Error(w, "desktop trust required", http.StatusForbidden)
 		return
 	}
@@ -212,7 +453,7 @@ func (s *Server) handleBiometricConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	useHardware := req.HardwareWrap || s.auth.Mode() == authservice.ModeAndroid || s.mode == authservice.ModeAndroid
 	if useHardware {
-		kekB64, err := s.auth.SetBiometricUnlockHardware(req.Enabled, req.CurrentPassword)
+		kekB64, err := s.auth.SetBiometricUnlockHardwareFrom(req.Enabled, req.CurrentPassword, clientIPFromRequest(r))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -228,7 +469,7 @@ func (s *Server) handleBiometricConfig(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(resp)
 		return
 	}
-	if err := s.auth.SetBiometricUnlock(req.Enabled, req.CurrentPassword); err != nil {
+	if err := s.auth.SetBiometricUnlockFrom(req.Enabled, req.CurrentPassword, clientIPFromRequest(r)); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -243,7 +484,7 @@ func (s *Server) handleBiometricChallenge(w http.ResponseWriter, r *http.Request
 		http.Error(w, "authentication unavailable", http.StatusNotImplemented)
 		return
 	}
-	if s.token != "" && !s.desktopTrusted(r) {
+	if s.token == "" || !s.desktopTrusted(r) {
 		http.Error(w, "desktop trust required", http.StatusForbidden)
 		return
 	}
@@ -302,7 +543,7 @@ func (s *Server) handleBiometricUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Strictly require the local Tauri desktop/android IPC token so remote/browser callers cannot invoke biometric unlock.
-	if s.token != "" && !s.desktopTrusted(r) {
+	if s.token == "" || !s.desktopTrusted(r) {
 		http.Error(w, "desktop trust required", http.StatusForbidden)
 		return
 	}
@@ -335,7 +576,8 @@ func (s *Server) handleBiometricUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, r, token)
-	go s.RestoreLastSession(context.Background())
+	s.maybeSeedCommonRules()
+	go s.RestoreLastSession(s.lifecycleCtx())
 	json.NewEncoder(w).Encode(map[string]bool{"unlocked": true})
 }
 

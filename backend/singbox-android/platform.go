@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,6 +54,8 @@ type androidPlatform struct {
 	mu               sync.Mutex
 	defaultInterface *control.Interface
 	myInterfaces     []string
+	lastInterfaceKey string
+	lastNotifiedKey  string
 }
 
 func newAndroidPlatform(protectPath, netIfPath string) *androidPlatform {
@@ -123,8 +126,61 @@ func (p *androidPlatform) NetworkInterfaces() ([]adapter.NetworkInterface, error
 			}
 		}
 	}
+	key := computeInterfaceRoutingKey(ifaces, p.defaultInterface)
+	p.lastInterfaceKey = key
+	if p.lastNotifiedKey == "" {
+		p.lastNotifiedKey = key
+	}
 	p.mu.Unlock()
 	return ifaces, nil
+}
+
+func computeInterfaceRoutingKey(ifaces []adapter.NetworkInterface, def *control.Interface) string {
+	var b strings.Builder
+	if def != nil {
+		b.WriteString("def:")
+		b.WriteString(def.Name)
+		var defAddrs []string
+		for _, a := range def.Addresses {
+			defAddrs = append(defAddrs, a.String())
+		}
+		sort.Strings(defAddrs)
+		b.WriteByte('[')
+		b.WriteString(strings.Join(defAddrs, ","))
+		b.WriteByte(']')
+		for _, ni := range ifaces {
+			if ni.Name == def.Name {
+				b.WriteString("|type:")
+				b.WriteString(ni.Type.String())
+				var gws []string
+				for _, g := range ni.Gateways {
+					gws = append(gws, g.String())
+				}
+				sort.Strings(gws)
+				b.WriteString("|gw:[")
+				b.WriteString(strings.Join(gws, ","))
+				b.WriteByte(']')
+				break
+			}
+		}
+	}
+	var upIfaces []string
+	for _, ni := range ifaces {
+		if ni.Flags&net.FlagLoopback != 0 || ni.Flags&net.FlagUp == 0 {
+			continue
+		}
+		var addrs []string
+		for _, a := range ni.Addresses {
+			addrs = append(addrs, a.String())
+		}
+		sort.Strings(addrs)
+		upIfaces = append(upIfaces, ni.Name+":"+strings.Join(addrs, ","))
+	}
+	sort.Strings(upIfaces)
+	b.WriteString("|up:[")
+	b.WriteString(strings.Join(upIfaces, ";"))
+	b.WriteByte(']')
+	return b.String()
 }
 
 func parseInterfaceType(raw string) C.InterfaceType {
@@ -381,8 +437,19 @@ func (m *androidInterfaceMonitor) refreshAndNotify() {
 		if err := m.platform.networkManager.UpdateInterfaces(); err != nil && m.logger != nil {
 			m.logger.Warn("android interface refresh failed: ", err)
 		}
+	} else {
+		_, _ = m.platform.NetworkInterfaces()
 	}
-	def := m.DefaultInterface()
+	m.platform.mu.Lock()
+	def := m.platform.defaultInterface
+	changed := m.platform.lastNotifiedKey == "" || m.platform.lastInterfaceKey != m.platform.lastNotifiedKey
+	if changed {
+		m.platform.lastNotifiedKey = m.platform.lastInterfaceKey
+	}
+	m.platform.mu.Unlock()
+	if !changed {
+		return
+	}
 	m.mu.Lock()
 	cbs := m.callbacks.Array()
 	m.mu.Unlock()

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/androiddns"
@@ -60,6 +61,85 @@ func (s *Server) androidNetIfPath() string {
 	return filepath.Join(s.androidSocketDir(), "android-netif.json")
 }
 
+func extractSortedStringField(rec map[string]any, key string) []string {
+	raw, ok := rec[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	addVal := func(v string) {
+		clean := strings.TrimSpace(v)
+		if clean == "" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	switch items := raw.(type) {
+	case []string:
+		for _, item := range items {
+			addVal(item)
+		}
+	case []any:
+		for _, item := range items {
+			if s, ok := item.(string); ok {
+				addVal(s)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func canonicalAndroidInterfacesFingerprint(interfaces []map[string]any) string {
+	type canonicalIface struct {
+		Name      string   `json:"name"`
+		Type      string   `json:"type"`
+		IsDefault bool     `json:"is_default"`
+		Addresses []string `json:"addresses,omitempty"`
+		Gateways  []string `json:"gateways,omitempty"`
+	}
+	var items []canonicalIface
+	for _, rec := range interfaces {
+		if rec == nil {
+			continue
+		}
+		name, _ := rec["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" || strings.HasPrefix(name, "tun") {
+			continue
+		}
+		ifaceType, _ := rec["type"].(string)
+		ifaceType = strings.ToLower(strings.TrimSpace(ifaceType))
+		isDefault, _ := rec["is_default"].(bool)
+		items = append(items, canonicalIface{
+			Name:      name,
+			Type:      ifaceType,
+			IsDefault: isDefault,
+			Addresses: extractSortedStringField(rec, "addresses"),
+			Gateways:  extractSortedStringField(rec, "gateways"),
+		})
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Name != items[j].Name {
+			return items[i].Name < items[j].Name
+		}
+		if items[i].Type != items[j].Type {
+			return items[i].Type < items[j].Type
+		}
+		return items[i].IsDefault && !items[j].IsDefault
+	})
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
 func (s *Server) handleAndroidVPNDNS(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -74,18 +154,39 @@ func (s *Server) handleAndroidVPNDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated := androiddns.SetSystemServers(req.Servers)
+	networkChanged := false
 	if len(req.Interfaces) > 0 {
 		var parsed []map[string]any
 		if json.Unmarshal(req.Interfaces, &parsed) == nil && len(parsed) > 0 {
 			if rawSnap, mErr := json.Marshal(map[string]any{"interfaces": parsed}); mErr == nil {
 				_ = fileutil.WritePrivate(s.androidNetIfPath(), rawSnap)
-				s.ensureOrchestrator().NotifyAndroidNetworkChanged()
+			}
+			fp := canonicalAndroidInterfacesFingerprint(parsed)
+			if fp != "" {
+				st := s.ensureOrchestrator().Status()
+				orchRunningAndroid := st.Running && st.AndroidMode
+				s.androidVPNMu.Lock()
+				prevFP := s.androidNetIfFingerprint
+				if prevFP == "" {
+					s.androidNetIfFingerprint = fp
+					if orchRunningAndroid {
+						networkChanged = true
+					}
+				} else if fp != prevFP {
+					s.androidNetIfFingerprint = fp
+					networkChanged = true
+				}
+				s.androidVPNMu.Unlock()
+				if networkChanged {
+					s.ensureOrchestrator().NotifyAndroidNetworkChanged()
+				}
 			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"system_servers": updated,
-		"active_servers": androiddns.ActiveServers(),
+		"system_servers":  updated,
+		"active_servers":  androiddns.ActiveServers(),
+		"network_changed": networkChanged,
 	})
 }
 
@@ -169,10 +270,8 @@ func (s *Server) handleAndroidVPNTelemetry(w http.ResponseWriter, r *http.Reques
 	rs := s.runtimeState()
 	activeNodeID := rs.activeNodeID
 	activeGroupID := rs.activeGroupID
-	if activeNodeID == "" {
+	if activeNodeID == "" && activeGroupID == "" {
 		activeNodeID = st.ActiveNodeID
-	}
-	if activeGroupID == "" {
 		activeGroupID = st.ActiveGroupID
 	}
 
@@ -243,6 +342,7 @@ func (s *Server) handleAndroidVPNTelemetry(w http.ResponseWriter, r *http.Reques
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"running":          st.Running,
+		"singbox_pid":      st.SingBoxPID,
 		"active_label":     activeLabel,
 		"upload_total":     uploadTotal,
 		"download_total":   downloadTotal,
@@ -376,6 +476,9 @@ func (s *Server) handleAndroidVPNStop(w http.ResponseWriter, r *http.Request) {
 	defer s.opMu.Unlock()
 	s.persistWantRunning(false)
 	s.setAndroidSocketPaths("", "")
+	s.androidVPNMu.Lock()
+	s.androidNetIfFingerprint = ""
+	s.androidVPNMu.Unlock()
 	s.ensureAndroidTun().ConfigureAppRouting(androidvpn.AppRoutingConfig{})
 	s.ensureAndroidTun().Stop()
 	if err := s.ensureOrchestrator().Stop(); err != nil {

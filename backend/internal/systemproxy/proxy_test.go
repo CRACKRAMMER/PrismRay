@@ -255,3 +255,30 @@ func TestSelfLoopSnapshotSanitizedOnEnableAndRestore(t *testing.T) {
 		t.Fatalf("expected self-looped KDE ProxyType to restore to \"0\", got %q", kdeStore["ProxyType"])
 	}
 }
+
+func TestHeadlessLinuxCheckSupportReturnsUnsupported(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux headless check")
+	}
+	t.Setenv("XDG_CURRENT_DESKTOP", "")
+	t.Setenv("DESKTOP_SESSION", "")
+	t.Setenv("KDE_FULL_SESSION", "")
+	t.Setenv("DISPLAY", "")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	m := Manager{
+		Path: filepath.Join(t.TempDir(), "headless-proxy.json"),
+		LookPath: func(name string) (string, error) {
+			return "", fmt.Errorf("not installed: %s", name)
+		},
+	}
+	sup := m.CheckSupport()
+	if sup.Supported {
+		t.Fatalf("expected headless Linux without desktop/gsettings to be unsupported, got %+v", sup)
+	}
+	if sup.Reason == "" {
+		t.Fatalf("expected clear unsupported reason, got empty string")
+	}
+	if err := m.Enable(10808); err == nil || strings.Contains(err.Error(), "executable file not found") {
+		t.Fatalf("expected clean unsupported error instead of raw exec failure, got %v", err)
+	}
+}

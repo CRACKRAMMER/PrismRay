@@ -46,16 +46,40 @@ func (s *Server) SetWebDir(directory string) error {
 			}
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		w.Header().Set("Cache-Control", "no-cache")
 		files.ServeHTTP(w, r)
 	})
 	// Browsers send Origin on same-origin writes. Keep the standalone API restricted
-	// to configured origins, adding the local web endpoint and active LAN bind host/IPs without wildcards.
-	port := s.cfg.Server.Port
-	for _, host := range []string{"127.0.0.1", "localhost", "[::1]"} {
-		s.cfg.Server.AllowedOrigins = appendUniqueOrigin(s.cfg.Server.AllowedOrigins, fmt.Sprintf("http://%s:%d", host, port))
+	// to configured origins plus runtime-computed local/LAN origins without baking them into settings.json.
+	s.refreshRuntimeOrigins()
+	return nil
+}
+
+func formatHTTPOrigin(host string, port int) string {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.Contains(h, ":") {
+		h = "[" + h + "]"
 	}
-	bindHost := strings.TrimSpace(s.cfg.Server.Host)
+	if port == 80 {
+		return fmt.Sprintf("http://%s", h)
+	}
+	return fmt.Sprintf("http://%s:%d", h, port)
+}
+
+func (s *Server) refreshRuntimeOrigins() {
+	cfg := s.configSnapshot()
+	if cfg == nil {
+		return
+	}
+	port := cfg.Server.Port
+	var origins []string
+	for _, host := range []string{"127.0.0.1", "localhost", "::1"} {
+		origins = appendUniqueOrigin(origins, formatHTTPOrigin(host, port))
+	}
+	bindHost := strings.Trim(strings.TrimSpace(cfg.Server.Host), "[]")
 	if bindHost != "" && bindHost != "127.0.0.1" && bindHost != "localhost" && bindHost != "::1" {
 		if bindHost == "0.0.0.0" || bindHost == "::" {
 			if addrs, aErr := net.InterfaceAddrs(); aErr == nil {
@@ -65,19 +89,17 @@ func (s *Server) SetWebDir(directory string) error {
 						continue
 					}
 					if v4 := ipNet.IP.To4(); v4 != nil {
-						s.cfg.Server.AllowedOrigins = appendUniqueOrigin(s.cfg.Server.AllowedOrigins, fmt.Sprintf("http://%s:%d", v4.String(), port))
+						origins = appendUniqueOrigin(origins, formatHTTPOrigin(v4.String(), port))
 					} else if ipNet.IP.To16() != nil && bindHost == "::" {
-						s.cfg.Server.AllowedOrigins = appendUniqueOrigin(s.cfg.Server.AllowedOrigins, fmt.Sprintf("http://[%s]:%d", ipNet.IP.String(), port))
+						origins = appendUniqueOrigin(origins, formatHTTPOrigin(ipNet.IP.String(), port))
 					}
 				}
 			}
 		} else {
-			if strings.Contains(bindHost, ":") && !strings.HasPrefix(bindHost, "[") {
-				s.cfg.Server.AllowedOrigins = appendUniqueOrigin(s.cfg.Server.AllowedOrigins, fmt.Sprintf("http://[%s]:%d", bindHost, port))
-			} else {
-				s.cfg.Server.AllowedOrigins = appendUniqueOrigin(s.cfg.Server.AllowedOrigins, fmt.Sprintf("http://%s:%d", bindHost, port))
-			}
+			origins = appendUniqueOrigin(origins, formatHTTPOrigin(bindHost, port))
 		}
 	}
-	return nil
+	s.cfgMu.Lock()
+	s.runtimeOrigins = origins
+	s.cfgMu.Unlock()
 }

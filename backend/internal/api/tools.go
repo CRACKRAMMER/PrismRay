@@ -3,11 +3,16 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/appconfig"
 	authservice "github.com/CRACKRAMMER/PrismRay/backend/internal/auth"
@@ -19,19 +24,112 @@ import (
 func (s *Server) SetSettingsPath(path string) { s.settingsPath = path }
 
 func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
 	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
 func isValidBindHost(host string) bool {
-	h := strings.TrimSpace(host)
+	h := strings.Trim(strings.TrimSpace(host), "[]")
 	if h == "" {
 		return false
 	}
 	if isLoopbackHost(h) || h == "0.0.0.0" || h == "::" {
 		return true
 	}
-	return net.ParseIP(strings.Trim(h, "[]")) != nil
+	return net.ParseIP(h) != nil
+}
+
+func isDisallowedOutboundInterface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "lo" || strings.HasPrefix(low, "prismray")
+}
+
+func isValidInterfaceName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' || r == ':' || r == '@') {
+			return false
+		}
+	}
+	return true
+}
+
+// NetworkInterfaceInfo summarizes an OS network interface for inbound IP / outbound NIC pickers.
+type NetworkInterfaceInfo struct {
+	Name     string   `json:"name"`
+	Up       bool     `json:"up"`
+	Loopback bool     `json:"loopback"`
+	IPv4     []string `json:"ipv4,omitempty"`
+	IPv6     []string `json:"ipv6,omitempty"`
+}
+
+func (s *Server) handleNetworkInterfaces(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]NetworkInterfaceInfo, 0, len(ifaces))
+	for _, iface := range ifaces {
+		name := strings.TrimSpace(iface.Name)
+		if name == "" || strings.HasPrefix(name, "prismray") {
+			continue
+		}
+		info := NetworkInterfaceInfo{
+			Name:     name,
+			Up:       iface.Flags&net.FlagUp != 0,
+			Loopback: iface.Flags&net.FlagLoopback != 0,
+		}
+		if addrs, aErr := iface.Addrs(); aErr == nil {
+			for _, addr := range addrs {
+				var ip net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip == nil {
+					continue
+				}
+				if v4 := ip.To4(); v4 != nil {
+					info.IPv4 = append(info.IPv4, v4.String())
+				} else if ip.To16() != nil && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() {
+					info.IPv6 = append(info.IPv6, ip.String())
+				}
+			}
+		}
+		out = append(out, info)
+	}
+	rank := func(it NetworkInterfaceInfo) int {
+		switch {
+		case it.Up && !it.Loopback && len(it.IPv4) > 0:
+			return 0
+		case it.Up && !it.Loopback:
+			return 1
+		case it.Up && it.Loopback:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := rank(out[i]), rank(out[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return out[i].Name < out[j].Name
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"interfaces": out,
+	})
 }
 
 func sanitizeSettingsForResponse(in *appconfig.Config) appconfig.Config {
@@ -44,15 +142,29 @@ func sanitizeSettingsForResponse(in *appconfig.Config) appconfig.Config {
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	liveCfg := s.configSnapshot()
 	if r.Method == http.MethodGet {
+		if s.settingsPath != "" {
+			if _, statErr := os.Stat(s.settingsPath); statErr == nil {
+				if diskCfg, err := appconfig.Load(s.settingsPath); err == nil {
+					writeJSON(w, http.StatusOK, sanitizeSettingsForResponse(diskCfg))
+					return
+				}
+			}
+		}
 		if s.store != nil {
 			var stored appconfig.Config
 			if found, err := s.store.GetSetting("app.settings", &stored); err == nil && found {
+				if liveCfg != nil {
+					merged := appconfig.MergeStored(liveCfg, &stored)
+					writeJSON(w, http.StatusOK, sanitizeSettingsForResponse(merged))
+					return
+				}
 				writeJSON(w, http.StatusOK, sanitizeSettingsForResponse(&stored))
 				return
 			}
 		}
-		writeJSON(w, http.StatusOK, sanitizeSettingsForResponse(s.cfg))
+		writeJSON(w, http.StatusOK, sanitizeSettingsForResponse(liveCfg))
 		return
 	}
 	if r.Method != http.MethodPut {
@@ -65,21 +177,28 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// Preserve server-controlled binary, storage, secret, and origin security fields; never allow
-	// client JSON to redirect sing-box/xray paths toward arbitrary binaries or alter CORS origins.
-	if s.cfg != nil {
-		cfg.SingBox.BinaryPath = s.cfg.SingBox.BinaryPath
-		cfg.SingBox.ConfigPath = s.cfg.SingBox.ConfigPath
-		cfg.SingBox.RuleSetDir = s.cfg.SingBox.RuleSetDir
-		if strings.TrimSpace(cfg.SingBox.ClashAPISecret) == "" {
-			cfg.SingBox.ClashAPISecret = s.cfg.SingBox.ClashAPISecret
-		}
-		cfg.Xray.BinaryPath = s.cfg.Xray.BinaryPath
-		cfg.Xray.ConfigPath = s.cfg.Xray.ConfigPath
-		cfg.Storage.DatabasePath = s.cfg.Storage.DatabasePath
-		cfg.Storage.NodesFile = s.cfg.Storage.NodesFile
-		cfg.Server.AllowedOrigins = append([]string(nil), s.cfg.Server.AllowedOrigins...)
+	// Unconditionally preserve server-controlled binary, storage, secret, TPROXY/DNS bootstrap, and origin fields;
+	// router TPROXY/DNS settings are validated and updated via dedicated /api/router/tproxy endpoints.
+	if liveCfg != nil {
+		cfg.SingBox.BinaryPath = liveCfg.SingBox.BinaryPath
+		cfg.SingBox.ConfigPath = liveCfg.SingBox.ConfigPath
+		cfg.SingBox.RuleSetDir = liveCfg.SingBox.RuleSetDir
+		cfg.SingBox.ClashAPISecret = liveCfg.SingBox.ClashAPISecret
+		cfg.SingBox.TProxyListen = liveCfg.SingBox.TProxyListen
+		cfg.SingBox.TProxyPort = liveCfg.SingBox.TProxyPort
+		cfg.SingBox.RouterTUNStack = liveCfg.SingBox.RouterTUNStack
+		cfg.SingBox.DNSListen = liveCfg.SingBox.DNSListen
+		cfg.SingBox.DNSPort = liveCfg.SingBox.DNSPort
+		cfg.SingBox.DefaultMark = liveCfg.SingBox.DefaultMark
+		cfg.Xray.BinaryPath = liveCfg.Xray.BinaryPath
+		cfg.Xray.ConfigPath = liveCfg.Xray.ConfigPath
+		cfg.Storage.DatabasePath = liveCfg.Storage.DatabasePath
+		cfg.Storage.NodesFile = liveCfg.Storage.NodesFile
+		cfg.Server.AllowedOrigins = append([]string(nil), liveCfg.Server.AllowedOrigins...)
 	}
+	cfg.Server.Host = strings.Trim(strings.TrimSpace(cfg.Server.Host), "[]")
+	cfg.SingBox.MixedListen = strings.Trim(strings.TrimSpace(cfg.SingBox.MixedListen), "[]")
+	cfg.SingBox.DefaultInterface = strings.TrimSpace(cfg.SingBox.DefaultInterface)
 	if s.mode == authservice.ModeWeb {
 		if !isValidBindHost(cfg.Server.Host) {
 			http.Error(w, "无效的监听地址（请使用 0.0.0.0、127.0.0.1 或本机 IP）", http.StatusBadRequest)
@@ -89,6 +208,20 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "API 必须绑定本机回环地址", http.StatusBadRequest)
 		return
 	}
+	if cfg.SingBox.MixedListen != "" && !isValidBindHost(cfg.SingBox.MixedListen) {
+		http.Error(w, "无效的 Mixed 代理监听地址（请留空或使用 127.0.0.1、0.0.0.0 或本机 IP）", http.StatusBadRequest)
+		return
+	}
+	if cfg.SingBox.DefaultInterface != "" {
+		if !isValidInterfaceName(cfg.SingBox.DefaultInterface) {
+			http.Error(w, "无效的出站网卡名称（仅允许字母、数字及 - _ . : @）", http.StatusBadRequest)
+			return
+		}
+		if isDisallowedOutboundInterface(cfg.SingBox.DefaultInterface) {
+			http.Error(w, "出站默认网卡不能选择回环 (lo) 或 PrismRay TUN (prismray*) 接口", http.StatusBadRequest)
+			return
+		}
+	}
 	if cfg.SingBox.MixedPort <= 0 && cfg.Xray.SocksPort > 0 {
 		cfg.SingBox.MixedPort = cfg.Xray.SocksPort
 	}
@@ -96,16 +229,22 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		cfg.SingBox.ClashAPIPort < 1 || cfg.SingBox.ClashAPIPort > 65535 ||
 		cfg.Server.Port < 1 || cfg.Server.Port > 65535 ||
 		cfg.Xray.StatsPort < 1 || cfg.Xray.StatsPort > 65535 ||
-		cfg.SingBox.MixedPort == cfg.Server.Port ||
-		cfg.SingBox.MixedPort == cfg.SingBox.ClashAPIPort ||
-		cfg.Server.Port == cfg.SingBox.ClashAPIPort ||
 		strings.TrimSpace(cfg.Storage.DatabasePath) == "" {
-		http.Error(w, "端口冲突、端口超出范围或路径为空", http.StatusBadRequest)
+		http.Error(w, "端口超出范围或路径为空", http.StatusBadRequest)
+		return
+	}
+	if err := s.validateCorePortConflicts(&cfg); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if s.settingsPath == "" {
 		http.Error(w, "settings path unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	prevDiskRaw, hadPrevDisk := []byte(nil), false
+	if raw, rErr := os.ReadFile(s.settingsPath); rErr == nil {
+		prevDiskRaw = raw
+		hadPrevDisk = true
 	}
 	if err := cfg.Save(s.settingsPath); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -113,15 +252,123 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.store != nil {
 		if err := s.store.PutSetting("app.settings", &cfg); err != nil {
+			if hadPrevDisk {
+				_ = os.WriteFile(s.settingsPath, prevDiskRaw, 0o600)
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
-	// Do not mutate live runtime s.cfg ports/addresses until restart.
+
+	restartRequired := true
+	appliedLive := false
+	if liveCfg != nil {
+		portsOrServerChanged := cfg.Server.Host != liveCfg.Server.Host ||
+			cfg.Server.Port != liveCfg.Server.Port ||
+			cfg.SingBox.MixedPort != liveCfg.SingBox.MixedPort ||
+			cfg.SingBox.ClashAPIPort != liveCfg.SingBox.ClashAPIPort ||
+			cfg.Xray.SocksPort != liveCfg.Xray.SocksPort ||
+			cfg.Xray.StatsPort != liveCfg.Xray.StatsPort
+		bindOrIfaceChanged := cfg.SingBox.MixedListen != liveCfg.SingBox.MixedListen ||
+			cfg.SingBox.DefaultInterface != liveCfg.SingBox.DefaultInterface
+		if !portsOrServerChanged && bindOrIfaceChanged {
+			restartRequired = false
+			s.opMu.Lock()
+			s.cfgMu.Lock()
+			prevMixedListen := s.cfg.SingBox.MixedListen
+			prevDefaultIface := s.cfg.SingBox.DefaultInterface
+			s.cfg.SingBox.MixedListen = cfg.SingBox.MixedListen
+			s.cfg.SingBox.DefaultInterface = cfg.SingBox.DefaultInterface
+			s.cfgMu.Unlock()
+
+			if s.ensureOrchestrator().Status().Running {
+				rs := s.runtimeState()
+				if _, recErr := s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled); recErr != nil {
+					// Roll back memory, disk, SQLite, and restore previously running sing-box on failure.
+					s.cfgMu.Lock()
+					s.cfg.SingBox.MixedListen = prevMixedListen
+					s.cfg.SingBox.DefaultInterface = prevDefaultIface
+					s.cfgMu.Unlock()
+					if hadPrevDisk {
+						_ = os.WriteFile(s.settingsPath, prevDiskRaw, 0o600)
+					} else {
+						_ = liveCfg.Save(s.settingsPath)
+					}
+					if s.store != nil {
+						_ = s.store.PutSetting("app.settings", liveCfg)
+					}
+					_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
+					s.opMu.Unlock()
+					http.Error(w, "应用新监听地址/出站网卡失败，已自动回滚原配置："+recErr.Error(), http.StatusBadGateway)
+					return
+				}
+				appliedLive = true
+			} else {
+				appliedLive = true
+			}
+			s.opMu.Unlock()
+		} else if !portsOrServerChanged {
+			restartRequired = false
+		}
+		if cfg.SingBox.MixedPort != liveCfg.SingBox.MixedPort && s.routerTProxyCapability().Supported {
+			if scriptPath, _ := s.routerTProxyPaths(); scriptPath != "" {
+				go func(sp string) {
+					gctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					_, _ = routerTProxyExecFn(gctx, sp, "vpn-guard")
+				}(scriptPath)
+			}
+		}
+	}
+
+	// Do not mutate live runtime s.cfg ports/server host until restart.
 	writeJSON(w, http.StatusOK, map[string]any{
-		"restart_required": true,
+		"restart_required": restartRequired,
+		"applied_live":     appliedLive,
 		"saved":            sanitizeSettingsForResponse(&cfg),
 	})
+}
+
+func (s *Server) validateCorePortConflicts(cfg *appconfig.Config) error {
+	seen := map[int]string{}
+	add := func(port int, label string) error {
+		if port <= 0 {
+			return nil
+		}
+		if prev, ok := seen[port]; ok {
+			return fmt.Errorf("端口冲突：%s (%d) 与 %s 冲突", label, port, prev)
+		}
+		seen[port] = label
+		return nil
+	}
+	if err := add(cfg.Server.Port, "Web 控制面端口"); err != nil {
+		return err
+	}
+	if err := add(cfg.SingBox.MixedPort, "Mixed 代理端口"); err != nil {
+		return err
+	}
+	if err := add(cfg.SingBox.ClashAPIPort, "Clash API 端口"); err != nil {
+		return err
+	}
+	if err := add(cfg.Xray.StatsPort, "Xray 统计端口"); err != nil {
+		return err
+	}
+	if err := add(cfg.SingBox.TProxyPort, "TPROXY 端口"); err != nil {
+		return err
+	}
+	if err := add(cfg.SingBox.DNSPort, "DNS 端口"); err != nil {
+		return err
+	}
+	if s.store != nil {
+		for _, l := range s.store.ListListeners() {
+			if l != nil && l.Enabled && l.Port > 0 {
+				if prev, ok := seen[l.Port]; ok {
+					return fmt.Errorf("端口冲突：自定义入站 %q (%d) 与 %s 冲突", l.Name, l.Port, prev)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 var redactedConfigKeys = map[string]bool{
@@ -202,14 +449,30 @@ func (s *Server) handleCompiledConfig(w http.ResponseWriter, r *http.Request) {
 	rs := s.runtimeState()
 	androidMode, protectPath := s.androidRuntimeSettings()
 
+	mixedListen := ""
 	mixedPort := 10808
+	defaultInterface := ""
+	tproxyListen := ""
+	tproxyPort := 0
+	routerTUNStack := ""
+	dnsListen := ""
+	dnsPort := 0
+	var defaultMark uint32
 	clashPort := 9090
-	if s.cfg != nil {
-		if s.cfg.SingBox.MixedPort > 0 {
-			mixedPort = s.cfg.SingBox.MixedPort
+	if liveCfg := s.configSnapshot(); liveCfg != nil {
+		mixedListen = strings.TrimSpace(liveCfg.SingBox.MixedListen)
+		if liveCfg.SingBox.MixedPort > 0 {
+			mixedPort = liveCfg.SingBox.MixedPort
 		}
-		if s.cfg.SingBox.ClashAPIPort > 0 {
-			clashPort = s.cfg.SingBox.ClashAPIPort
+		defaultInterface = strings.TrimSpace(liveCfg.SingBox.DefaultInterface)
+		tproxyListen = strings.TrimSpace(liveCfg.SingBox.TProxyListen)
+		tproxyPort = liveCfg.SingBox.TProxyPort
+		routerTUNStack = strings.TrimSpace(liveCfg.SingBox.RouterTUNStack)
+		dnsListen = strings.TrimSpace(liveCfg.SingBox.DNSListen)
+		dnsPort = liveCfg.SingBox.DNSPort
+		defaultMark = liveCfg.SingBox.DefaultMark
+		if liveCfg.SingBox.ClashAPIPort > 0 {
+			clashPort = liveCfg.SingBox.ClashAPIPort
 		}
 	}
 	hs, _ := s.healthSettings()
@@ -233,7 +496,15 @@ func (s *Server) handleCompiledConfig(w http.ResponseWriter, r *http.Request) {
 		RuleSets:          ruleSets,
 		ActiveNodeID:      rs.activeNodeID,
 		ActiveGroupID:     rs.activeGroupID,
+		MixedListen:       mixedListen,
 		MixedPort:         mixedPort,
+		DefaultInterface:  defaultInterface,
+		TProxyListen:      tproxyListen,
+		TProxyPort:        tproxyPort,
+		RouterTUNStack:    routerTUNStack,
+		DNSListen:         dnsListen,
+		DNSPort:           dnsPort,
+		DefaultMark:       defaultMark,
 		ClashAPIPort:      clashPort,
 		ClashAPISecret:    "***REDACTED***",
 		EnableTUN:         rs.tunEnabled,
@@ -241,6 +512,7 @@ func (s *Server) handleCompiledConfig(w http.ResponseWriter, r *http.Request) {
 		AndroidMode:       androidMode,
 		ProtectPath:       protectPath,
 		XrayBridgePorts:   xrayBridgePorts,
+		IncludeNaive:      sbcfg.CronetAvailable(s.SingBoxBinary()),
 		HighLatencyMS:     hs.HighLatencyMS,
 		Tailscale:         tsCfgPtr,
 		TailscaleStateDir: tsStateDir,
@@ -326,7 +598,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":         "1.1.0",
+		"version":         AppVersion,
 		"os":              runtime.GOOS,
 		"arch":            runtime.GOARCH,
 		"go":              runtime.Version(),

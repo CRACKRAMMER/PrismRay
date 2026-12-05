@@ -344,6 +344,7 @@ func (s *Server) tailscaleStateExists() bool {
 }
 
 func (s *Server) handleTailscale(w http.ResponseWriter, r *http.Request) {
+	tsCap := s.runtimeCapabilities().Tailscale
 	if r.Method == http.MethodGet {
 		cfg, err := s.tailscaleConfig(false)
 		if err != nil {
@@ -352,10 +353,12 @@ func (s *Server) handleTailscale(w http.ResponseWriter, r *http.Request) {
 		}
 		stateInit := s.tailscaleStateExists()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"config":            cfg,
-			"state_initialized": stateInit,
-			"status":            s.tailscaleRuntimeStatus(cfg, stateInit),
-			"system_tailscale":  sbcfg.DetectSystemTailscale(),
+			"config":             cfg,
+			"state_initialized":  stateInit,
+			"status":             s.tailscaleRuntimeStatus(cfg, stateInit),
+			"system_tailscale":   sbcfg.DetectSystemTailscale(),
+			"supported":          tsCap.Supported,
+			"unsupported_reason": tsCap.Reason,
 		})
 		return
 	}
@@ -367,6 +370,14 @@ func (s *Server) handleTailscale(w http.ResponseWriter, r *http.Request) {
 	var req ruleset.TailscaleConfig
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Enabled && !tsCap.Supported {
+		reason := tsCap.Reason
+		if reason == "" {
+			reason = "当前 sing-box 核心不支持 Tailscale 模块"
+		}
+		http.Error(w, reason, http.StatusBadRequest)
 		return
 	}
 	if err := req.Validate(); err != nil {

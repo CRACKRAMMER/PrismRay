@@ -94,6 +94,7 @@ func TestFirstRunAuthenticationProtectsAPI(t *testing.T) {
 	}
 
 	lockReq := httptest.NewRequest(http.MethodPost, "/api/auth/lock", nil)
+	lockReq.Header.Set("X-PrismRay-CSRF", "1")
 	lockReq.AddCookie(initResponse.Result().Cookies()[0])
 	lockResp := httptest.NewRecorder()
 	s.Handler().ServeHTTP(lockResp, lockReq)

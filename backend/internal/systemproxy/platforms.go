@@ -17,13 +17,16 @@ func (m *Manager) lookBinary(name string) bool {
 	return err == nil
 }
 
-func gnomeProxySettings(port int) []Setting {
+func gnomeProxySettings(host string, port int) []Setting {
+	if strings.TrimSpace(host) == "" {
+		host = "127.0.0.1"
+	}
 	var settings []Setting
 	// GNOME uses GVariant values, kept verbatim for exact restoration.
 	for _, proto := range []string{"http", "https", "socks"} {
 		schema := "org.gnome.system.proxy." + proto
 		settings = append(settings,
-			Setting{Read: []string{"gsettings", "get", schema, "host"}, Write: []string{"gsettings", "set", schema, "host"}, Proxy: "'127.0.0.1'"},
+			Setting{Read: []string{"gsettings", "get", schema, "host"}, Write: []string{"gsettings", "set", schema, "host"}, Proxy: fmt.Sprintf("'%s'", host)},
 			Setting{Read: []string{"gsettings", "get", schema, "port"}, Write: []string{"gsettings", "set", schema, "port"}, Proxy: fmt.Sprint(port)},
 		)
 	}
@@ -89,8 +92,9 @@ func (m *Manager) kdeSettings(port int) ([]Setting, error) {
 		cfgFile = "kioslaverc"
 	}
 
-	httpURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	socksURL := fmt.Sprintf("socks://127.0.0.1:%d", port)
+	host := m.effectiveHost()
+	httpURL := fmt.Sprintf("http://%s:%d", host, port)
+	socksURL := fmt.Sprintf("socks://%s:%d", host, port)
 	noProxy := "localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 	entries := []struct {
@@ -123,7 +127,7 @@ func (m *Manager) kdeSettings(port int) ([]Setting, error) {
 	// Sync org.gnome.system.proxy too if gsettings schema exists so GTK/Chromium apps follow KDE System Proxy.
 	if m.lookBinary("gsettings") {
 		if _, err := m.run([]string{"gsettings", "get", "org.gnome.system.proxy", "mode"}); err == nil {
-			settings = append(settings, gnomeProxySettings(port)...)
+			settings = append(settings, gnomeProxySettings(host, port)...)
 		}
 	}
 
@@ -176,7 +180,7 @@ func (m *Manager) macSettings(port int) ([]Setting, error) {
 				state = "on"
 			}
 			// Restored in reverse: endpoint first, then its original enabled flag.
-			settings = append(settings, Setting{RestoreArgs: []string{"networksetup", "-set" + kind + "state", service, state}, ApplyArgs: []string{"networksetup", "-set" + kind, service, "127.0.0.1", fmt.Sprint(port)}}, Setting{RestoreArgs: []string{"networksetup", "-set" + kind, service, host, oldPort}, ApplyArgs: []string{"networksetup", "-set" + kind + "state", service, "on"}})
+			settings = append(settings, Setting{RestoreArgs: []string{"networksetup", "-set" + kind + "state", service, state}, ApplyArgs: []string{"networksetup", "-set" + kind, service, m.effectiveHost(), fmt.Sprint(port)}}, Setting{RestoreArgs: []string{"networksetup", "-set" + kind, service, host, oldPort}, ApplyArgs: []string{"networksetup", "-set" + kind + "state", service, "on"}})
 		}
 	}
 	if len(settings) == 0 {
@@ -226,6 +230,7 @@ func (m *Manager) windowsSettings(port int) ([]Setting, error) {
 			restore += `Set-ItemProperty -LiteralPath $p -Name ` + name + ` -Value ` + psQuote(str) + `;`
 		}
 	}
-	apply := `$ErrorActionPreference='Stop';$p=` + psQuote(proxyRegistry) + `;Set-ItemProperty -LiteralPath $p -Name ProxyServer -Value ` + psQuote(fmt.Sprintf("http=127.0.0.1:%d;https=127.0.0.1:%d", port, port)) + `;Set-ItemProperty -LiteralPath $p -Name ProxyOverride -Value '<local>';Set-ItemProperty -LiteralPath $p -Name ProxyEnable -Value 1`
+	host := m.effectiveHost()
+	apply := `$ErrorActionPreference='Stop';$p=` + psQuote(proxyRegistry) + `;Set-ItemProperty -LiteralPath $p -Name ProxyServer -Value ` + psQuote(fmt.Sprintf("http=%s:%d;https=%s:%d", host, port, host, port)) + `;Set-ItemProperty -LiteralPath $p -Name ProxyOverride -Value '<local>';Set-ItemProperty -LiteralPath $p -Name ProxyEnable -Value 1`
 	return []Setting{{RestoreArgs: powershell(restore + refreshInternet), ApplyArgs: powershell(apply + refreshInternet)}}, nil
 }

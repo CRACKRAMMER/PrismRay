@@ -24,10 +24,19 @@ type Setting struct {
 }
 type Manager struct {
 	Path       string
+	Host       string
 	Run        func([]string) (string, error)
 	LookPath   func(string) (string, error)
 	Desktop    string
 	ConfigFile string
+}
+
+func (m *Manager) effectiveHost() string {
+	h := strings.Trim(strings.TrimSpace(m.Host), "[]")
+	if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
+		return "127.0.0.1"
+	}
+	return h
 }
 
 func (m *Manager) lookPathFn() func(string) (string, error) {
@@ -80,6 +89,66 @@ func (m *Manager) run(a []string) (string, error) {
 	}
 	return command(a)
 }
+
+type SupportInfo struct {
+	Supported bool   `json:"supported"`
+	Backend   string `json:"backend,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func (m *Manager) hasLinuxDesktopSession() bool {
+	if strings.TrimSpace(m.Desktop) != "" {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv("XDG_CURRENT_DESKTOP")) != "" ||
+		strings.TrimSpace(os.Getenv("DESKTOP_SESSION")) != "" ||
+		os.Getenv("KDE_FULL_SESSION") == "true" ||
+		strings.TrimSpace(os.Getenv("DISPLAY")) != "" ||
+		strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != ""
+}
+
+// CheckSupport reports whether the current OS and desktop session can apply OS-level proxy settings.
+func (m *Manager) CheckSupport() SupportInfo {
+	switch runtime.GOOS {
+	case "linux":
+		desktop := m.effectiveLinuxDesktop()
+		if isKDEDesktop(desktop) {
+			if _, _, _, err := m.resolveKDETools(); err != nil {
+				return SupportInfo{Supported: false, Reason: err.Error()}
+			}
+			return SupportInfo{Supported: true, Backend: "kde"}
+		}
+		if desktop != "" && isGNOMEDesktop(desktop) {
+			if m.lookBinary("gsettings") {
+				return SupportInfo{Supported: true, Backend: "gnome"}
+			}
+			return SupportInfo{Supported: false, Reason: "未找到 gsettings，无法配置 GNOME 桌面系统代理"}
+		}
+		if desktop == "" {
+			if m.hasLinuxDesktopSession() && m.lookBinary("gsettings") {
+				return SupportInfo{Supported: true, Backend: "gnome"}
+			}
+			return SupportInfo{
+				Supported: false,
+				Reason:    "当前为无桌面/路由器环境，不支持操作系统级代理；请使用局域网 Mixed 代理或透明代理",
+			}
+		}
+		return SupportInfo{
+			Supported: false,
+			Reason:    fmt.Sprintf("Linux 自动系统代理仅支持 KDE Plasma 与 GNOME 兼容桌面；当前桌面 (%s) 请手动设置代理或使用 TUN", desktop),
+		}
+	case "darwin":
+		if !m.lookBinary("networksetup") {
+			return SupportInfo{Supported: false, Reason: "未找到 macOS networksetup 工具，无法配置系统代理"}
+		}
+		return SupportInfo{Supported: true, Backend: "macos"}
+	case "windows":
+		return SupportInfo{Supported: true, Backend: "windows"}
+	default:
+		return SupportInfo{Supported: false, Reason: "当前平台不支持操作系统级代理"}
+	}
+}
+
 func (m *Manager) Active() bool { _, e := os.Stat(m.Path); return e == nil }
 func (m *Manager) Enable(port int) error {
 	if m.Active() {
@@ -91,6 +160,11 @@ func (m *Manager) Enable(port int) error {
 	var settings []Setting
 	switch runtime.GOOS {
 	case "linux":
+		if m.Run == nil {
+			if sup := m.CheckSupport(); !sup.Supported {
+				return fmt.Errorf("%s", sup.Reason)
+			}
+		}
 		desktop := m.effectiveLinuxDesktop()
 		if isKDEDesktop(desktop) {
 			var e error
@@ -99,7 +173,10 @@ func (m *Manager) Enable(port int) error {
 				return e
 			}
 		} else if isGNOMEDesktop(desktop) {
-			settings = gnomeProxySettings(port)
+			if m.Run == nil && !m.lookBinary("gsettings") {
+				return fmt.Errorf("当前环境未安装 gsettings，不支持系统代理；请使用 Mixed 代理或透明代理")
+			}
+			settings = gnomeProxySettings(m.effectiveHost(), port)
 		} else {
 			return fmt.Errorf("Linux 自动系统代理支持 KDE Plasma 与 GNOME 兼容桌面；当前桌面 (%s) 请手动设置代理或使用 TUN", desktop)
 		}

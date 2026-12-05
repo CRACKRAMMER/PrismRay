@@ -20,6 +20,7 @@ import (
 	"golang.org/x/crypto/argon2"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/appconfig"
+	authservice "github.com/CRACKRAMMER/PrismRay/backend/internal/auth"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/ruleset"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/storage"
@@ -77,8 +78,16 @@ func encryptBackupPayload(plaintext []byte, passphrase string) (*EncryptedBackup
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
 	}
+	kdfTime := encryptedBackupKDFTime
+	kdfMem := encryptedBackupKDFMemory
+	kdfThreads := encryptedBackupKDFThreads
+	if authservice.IsLowMemoryHost() {
+		kdfTime = 4
+		kdfMem = 16 * 1024
+		kdfThreads = 1
+	}
 	backupArgonSem <- struct{}{}
-	key := argon2.IDKey([]byte(passphrase), salt, encryptedBackupKDFTime, encryptedBackupKDFMemory, encryptedBackupKDFThreads, 32)
+	key := argon2.IDKey([]byte(passphrase), salt, kdfTime, kdfMem, kdfThreads, 32)
 	<-backupArgonSem
 	defer clear(key)
 
@@ -100,9 +109,9 @@ func encryptBackupPayload(plaintext []byte, passphrase string) (*EncryptedBackup
 		Format:     encryptedBackupFormat,
 		Version:    encryptedBackupVersion,
 		KDF:        encryptedBackupKDF,
-		KDFTime:    encryptedBackupKDFTime,
-		KDFMemory:  encryptedBackupKDFMemory,
-		KDFThreads: encryptedBackupKDFThreads,
+		KDFTime:    kdfTime,
+		KDFMemory:  kdfMem,
+		KDFThreads: kdfThreads,
 		Salt:       base64.StdEncoding.EncodeToString(salt),
 		Nonce:      base64.StdEncoding.EncodeToString(nonce),
 		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
@@ -131,8 +140,12 @@ func decryptBackupEnvelope(env EncryptedBackupEnvelope, passphrase string) ([]by
 	if kdfThreads == 0 {
 		kdfThreads = encryptedBackupKDFThreads
 	}
-	// Bound KDF parameters strictly to avoid CPU/memory DoS from untrusted files.
-	if kdfTime < 1 || kdfTime > 10 || kdfMem < 8*1024 || kdfMem > 256*1024 || kdfThreads < 1 || kdfThreads > 8 {
+	// Bound KDF parameters strictly to avoid CPU/memory DoS from untrusted files (tighter on <768MiB routers).
+	maxKDFMem := uint32(256 * 1024)
+	if authservice.IsLowMemoryHost() {
+		maxKDFMem = 64 * 1024
+	}
+	if kdfTime < 1 || kdfTime > 10 || kdfMem < 8*1024 || kdfMem > maxKDFMem || kdfThreads < 1 || kdfThreads > 8 {
 		return nil, &httpError{Code: http.StatusBadRequest, Msg: "encrypted backup KDF parameters out of safe bounds"}
 	}
 	salt, err := base64.StdEncoding.DecodeString(env.Salt)
@@ -357,7 +370,12 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(env)
 }
 
-var backupArgonSem = make(chan struct{}, 2)
+var backupArgonSem = func() chan struct{} {
+	if authservice.IsLowMemoryHost() {
+		return make(chan struct{}, 1)
+	}
+	return make(chan struct{}, 2)
+}()
 
 func (s *Server) captureBackupRollback() func() {
 	prevNodes := s.store.List()

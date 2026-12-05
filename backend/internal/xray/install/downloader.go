@@ -173,21 +173,34 @@ func extractZip(zipPath, destDir string) error {
 			continue
 		}
 
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+		tmp, err := os.CreateTemp(destDir, ".xray-stage-*")
 		if err != nil {
 			return err
 		}
-
+		tmpPath := tmp.Name()
 		rc, err := f.Open()
 		if err != nil {
-			outFile.Close()
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
 			return err
 		}
 
-		_, err = io.Copy(outFile, rc)
+		_, err = io.Copy(tmp, io.LimitReader(rc, 128<<20))
 		rc.Close()
-		outFile.Close()
-		if err != nil {
+		chmodErr := tmp.Chmod(f.Mode() | 0700)
+		closeErr := tmp.Close()
+		if err != nil || chmodErr != nil || closeErr != nil {
+			_ = os.Remove(tmpPath)
+			if err != nil {
+				return err
+			}
+			if chmodErr != nil {
+				return chmodErr
+			}
+			return closeErr
+		}
+		if err := os.Rename(tmpPath, fpath); err != nil {
+			_ = os.Remove(tmpPath)
 			return err
 		}
 	}

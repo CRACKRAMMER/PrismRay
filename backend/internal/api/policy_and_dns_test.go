@@ -603,7 +603,7 @@ func TestTailscaleAPIConfigMaskingAndValidation(t *testing.T) {
 	put := request(s, http.MethodPut, "/api/tailscale", `{
 		"enabled": true,
 		"control_url": "https://headscale.example.com",
-		"auth_key": "tskey-auth-super-secret",
+		"auth_key": "mock-tailscale-auth-fixture",
 		"hostname": "prismray-lab",
 		"accept_routes": true,
 		"magic_dns": true,
@@ -613,7 +613,7 @@ func TestTailscaleAPIConfigMaskingAndValidation(t *testing.T) {
 	if put.Code != http.StatusOK {
 		t.Fatalf("PUT /api/tailscale failed: %d %s", put.Code, put.Body.String())
 	}
-	if strings.Contains(put.Body.String(), "tskey-auth-super-secret") {
+	if strings.Contains(put.Body.String(), "mock-tailscale-auth-fixture") {
 		t.Fatalf("auth_key leaked in PUT /api/tailscale response: %s", put.Body.String())
 	}
 
@@ -621,7 +621,7 @@ func TestTailscaleAPIConfigMaskingAndValidation(t *testing.T) {
 	if get.Code != http.StatusOK {
 		t.Fatalf("GET /api/tailscale failed: %d %s", get.Code, get.Body.String())
 	}
-	if strings.Contains(get.Body.String(), "tskey-auth-super-secret") {
+	if strings.Contains(get.Body.String(), "mock-tailscale-auth-fixture") {
 		t.Fatalf("auth_key leaked in GET /api/tailscale response: %s", get.Body.String())
 	}
 	var resp struct {
@@ -646,7 +646,7 @@ func TestTailscaleAPIConfigMaskingAndValidation(t *testing.T) {
 		t.Fatalf("PUT /api/tailscale (keep key) failed: %d %s", putKeep.Code, putKeep.Body.String())
 	}
 	internalCfg, err := s.tailscaleConfig(true)
-	if err != nil || internalCfg.AuthKey != "tskey-auth-super-secret" {
+	if err != nil || internalCfg.AuthKey != "mock-tailscale-auth-fixture" {
 		t.Fatalf("expected stored auth_key preserved, got %q (%v)", internalCfg.AuthKey, err)
 	}
 

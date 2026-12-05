@@ -92,9 +92,30 @@ func parseSubcommand(args []string) (string, []string) {
 }
 
 func printVersion() {
-	fmt.Printf("sing-box version %s (prismray-core)\n", C.Version)
+	ver := strings.TrimSpace(C.Version)
+	var tags string
+	if bi, ok := runtimeDebug.ReadBuildInfo(); ok {
+		if ver == "" || ver == "unknown" {
+			for _, dep := range bi.Deps {
+				if dep.Path == "github.com/sagernet/sing-box" && strings.TrimSpace(dep.Version) != "" {
+					ver = strings.TrimPrefix(strings.TrimSpace(dep.Version), "v")
+					break
+				}
+			}
+		}
+		for _, setting := range bi.Settings {
+			if setting.Key == "-tags" {
+				tags = strings.TrimSpace(setting.Value)
+				break
+			}
+		}
+	}
+	if ver == "" {
+		ver = "unknown"
+	}
+	fmt.Printf("sing-box version %s (prismray-core)\n", ver)
 	fmt.Printf("Environment: go%s %s/%s\n", runtime.Version()[2:], runtime.GOOS, runtime.GOARCH)
-	fmt.Println("Tags: with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale")
+	fmt.Printf("Tags: %s\n", tags)
 }
 
 func parseConfigFlags(args []string) (configPath string, workDir string, disableColor bool, err error) {

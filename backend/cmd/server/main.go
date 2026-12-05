@@ -178,7 +178,7 @@ func main() {
 		slog.Info("installed Android pure-Go DNS resolver", "servers", androiddns.ActiveServers())
 	}
 
-	slog.Info("starting PrismRay backend", "version", "1.1.0", "mode", mode)
+	slog.Info("starting PrismRay backend", "version", api.AppVersion, "mode", mode)
 
 	cfg, err := appconfig.Load(*configPath)
 	if err != nil {
@@ -251,9 +251,12 @@ func main() {
 		slog.Error("failed to load application settings from sqlite", "err", loadErr)
 		os.Exit(1)
 	} else if found {
-		cfg = appconfig.MergeStored(cfg, &storedConfig)
+		// Disk settings.json is authoritative; preserve any generated ClashAPISecret from SQLite if omitted on disk.
+		if strings.TrimSpace(cfg.SingBox.ClashAPISecret) == "" && strings.TrimSpace(storedConfig.SingBox.ClashAPISecret) != "" {
+			cfg.SingBox.ClashAPISecret = storedConfig.SingBox.ClashAPISecret
+		}
 		if saveErr := store.PutSetting("app.settings", cfg); saveErr != nil {
-			slog.Error("failed to synchronize bootstrap settings", "err", saveErr)
+			slog.Error("failed to synchronize settings.json into sqlite", "err", saveErr)
 			os.Exit(1)
 		}
 	} else if saveErr := store.PutSetting("app.settings", cfg); saveErr != nil {
@@ -267,6 +270,7 @@ func main() {
 	}
 
 	var kr *keyring.Store
+	applianceKeyPath := ""
 	if mode == authservice.ModeDesktop || mode == authservice.ModeAndroid {
 		kr = keyring.New(keyring.Options{
 			Service:          "io.prismray.devicekey",
@@ -274,12 +278,15 @@ func main() {
 			FallbackPath:     filepath.Join(filepath.Dir(store.Path()), ".device.key"),
 			DisableOSKeyring: mode == authservice.ModeAndroid,
 		})
+	} else if mode == authservice.ModeWeb {
+		applianceKeyPath = filepath.Join(filepath.Dir(store.Path()), ".appliance.key")
 	}
 	authManager, err := authservice.NewWithOptions(store, authservice.Options{
 		Mode:                     mode,
 		Keyring:                  kr,
 		BootstrapOverride:        os.Getenv("PRISMRAY_BOOTSTRAP_TOKEN"),
 		RuntimeSingBoxConfigPath: sbCfgPath,
+		ApplianceKeyPath:         applianceKeyPath,
 	})
 	if err != nil {
 		slog.Error("failed to initialize authentication", "mode", mode, "err", err)
@@ -415,6 +422,7 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	server.SetLifecycleContext(ctx)
 	go server.RestoreLastSession(ctx)
 	go server.RunMaintenance(ctx)
 	go func() {

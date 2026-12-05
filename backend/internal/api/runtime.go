@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -79,6 +80,12 @@ func (s *Server) ensureOrchestrator() *orchestrator.Orchestrator {
 		XrayBinary:    xrayBin,
 	})
 	s.orch.SetOutboundFailureHandler(s.handleOutboundFailureEvent)
+	s.orch.SetUnexpectedExitHandler(func(core string) {
+		if core == "sing-box" {
+			// Immediate Fail-Open on unexpected sing-box crash or OOM kill so LAN traffic & DNS never blackhole.
+			go s.stopRouterTProxyIfActive()
+		}
+	})
 	return s.orch
 }
 
@@ -100,10 +107,12 @@ func (s *Server) XrayBinary() string {
 func (s *Server) SetSingBoxPath(path string) {
 	s.stateMu.Lock()
 	s.singBoxBinary = path
+	s.stateMu.Unlock()
+	s.cfgMu.Lock()
 	if s.cfg != nil {
 		s.cfg.SingBox.BinaryPath = path
 	}
-	s.stateMu.Unlock()
+	s.cfgMu.Unlock()
 	s.ensureOrchestrator().SetBinaries(path, "")
 }
 
@@ -111,10 +120,12 @@ func (s *Server) SetSingBoxPath(path string) {
 func (s *Server) SetXrayPath(path string) {
 	s.stateMu.Lock()
 	s.xrayBinary = path
+	s.stateMu.Unlock()
+	s.cfgMu.Lock()
 	if s.cfg != nil {
 		s.cfg.Xray.BinaryPath = path
 	}
-	s.stateMu.Unlock()
+	s.cfgMu.Unlock()
 	if s.pm != nil {
 		s.pm.SetBinaryPath(path)
 	}
@@ -372,14 +383,21 @@ func (s *Server) RestoreLastSession(ctx context.Context) {
 	s.opMu.Unlock()
 
 	if !want || alreadyRunning {
+		s.maybeSeedCommonRules()
 		return
 	}
 	if len(s.store.List()) == 0 {
+		s.maybeSeedCommonRules()
 		return
 	}
+	s.maybeSeedCommonRules()
 
 	effectiveTUN := wantTUN
-	if effectiveTUN && (runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows") && s.mode != authservice.ModeAndroid {
+	if effectiveTUN && !s.runtimeCapabilities().TUN.Supported {
+		// Silently skip unsupported Desktop TUN when restoring cross-platform backups on headless routers.
+		effectiveTUN = false
+		s.persistRuntimeSelection(nodeID, groupID, false)
+	} else if effectiveTUN && (runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows") && s.mode != authservice.ModeAndroid {
 		sbBin, _ := s.resolvePersistentSingBoxBinary()
 		if !tun.CheckPrivilege(sbBin).ReadyWithoutPassword && len(s.effectiveSudoPassword()) == 0 {
 			effectiveTUN = false
@@ -389,7 +407,7 @@ func (s *Server) RestoreLastSession(ctx context.Context) {
 
 	s.opMu.Lock()
 	st, err := s.reconcileRuntime(ctx, nodeID, groupID, effectiveTUN)
-	if err == nil && wantTUN && !effectiveTUN {
+	if err == nil && wantTUN && !effectiveTUN && s.runtimeCapabilities().TUN.Supported {
 		rsAfter := s.runtimeState()
 		s.persistRuntimeSelection(rsAfter.activeNodeID, rsAfter.activeGroupID, true)
 	}
@@ -400,13 +418,47 @@ func (s *Server) RestoreLastSession(ctx context.Context) {
 		return
 	}
 	if wantSys && st.Running && st.MixedPort > 0 && s.mode != authservice.ModeAndroid {
-		m := s.proxyManager()
-		if !m.Active() {
-			if spErr := m.Enable(st.MixedPort); spErr != nil {
-				orch.AppendLog("system", "warn", "启动恢复系统代理失败: "+spErr.Error())
+		if !s.runtimeCapabilities().SystemProxy.Supported {
+			// Silently skip & clear stale desktop system-proxy flag on headless/router hosts (e.g. after cross-device backup restore).
+			s.persistSystemProxyWanted(false)
+		} else {
+			m := s.proxyManager()
+			if !m.Active() {
+				if spErr := m.Enable(st.MixedPort); spErr != nil {
+					orch.AppendLog("system", "warn", "启动恢复系统代理失败: "+spErr.Error())
+				}
 			}
 		}
 	}
+}
+
+// maybeSeedCommonRules checks for a one-shot marker file (<dataDir>/.seed-common-rules)
+// and seeds the curated common visual custom rules once when the active routing profile has no custom rules yet.
+func (s *Server) maybeSeedCommonRules() {
+	if s.store == nil {
+		return
+	}
+	dataDir := filepath.Dir(s.store.Path())
+	if dataDir == "" || dataDir == "." {
+		return
+	}
+	marker := filepath.Join(dataDir, ".seed-common-rules")
+	if _, err := os.Stat(marker); err != nil {
+		return
+	}
+	profile, err := s.routingProfile()
+	if err != nil {
+		return
+	}
+	if len(profile.CustomRules) == 0 {
+		profile.CustomRules = ruleset.DefaultCommonCustomRules()
+		enabled := true
+		profile.CustomRulesEnabled = &enabled
+		if saveErr := s.saveRoutingProfile(profile); saveErr == nil {
+			s.ensureOrchestrator().AppendLog("system", "info", fmt.Sprintf("已自动初始化 %d 条常用可视化分流规则", len(profile.CustomRules)))
+		}
+	}
+	_ = os.Remove(marker)
 }
 
 func (s *Server) setAndroidSocketPaths(protectPath, ownerPath string) {
@@ -466,6 +518,10 @@ func (s *Server) androidRuntimeSettings() (bool, string) {
 // reconcileRuntime compiles the desired v1.0 runtime snapshot and delegates lifecycle
 // orchestration to Orchestrator. Caller must hold s.opMu.
 func (s *Server) reconcileRuntime(ctx context.Context, activeNodeID, activeGroupID string, enableTUN bool) (orchestrator.Status, error) {
+	return s.reconcileRuntimeWithOptions(ctx, activeNodeID, activeGroupID, enableTUN, true)
+}
+
+func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, activeGroupID string, enableTUN, syncTProxy bool) (orchestrator.Status, error) {
 	orch := s.ensureOrchestrator()
 	androidMode, protectPath := s.androidRuntimeSettings()
 
@@ -514,6 +570,9 @@ func (s *Server) reconcileRuntime(ctx context.Context, activeNodeID, activeGroup
 			return orch.Status(), &httpError{Code: http.StatusBadRequest, Msg: "group not found"}
 		}
 	}
+	if activeNodeID != "" && activeGroupID != "" {
+		activeNodeID = ""
+	}
 	if activeNodeID == "" && activeGroupID == "" {
 		if len(groups) > 0 {
 			activeGroupID = groups[0].ID
@@ -540,17 +599,33 @@ func (s *Server) reconcileRuntime(ctx context.Context, activeNodeID, activeGroup
 		}
 	}
 
+	mixedListen := ""
 	mixedPort := 10808
+	defaultInterface := ""
+	tproxyListen := ""
+	tproxyPort := 0
+	routerTUNStack := ""
+	dnsListen := ""
+	dnsPort := 0
+	var defaultMark uint32
 	clashPort := 0
 	clashSecret := ""
-	if s.cfg != nil {
-		if s.cfg.SingBox.MixedPort > 0 {
-			mixedPort = s.cfg.SingBox.MixedPort
+	if cfg := s.configSnapshot(); cfg != nil {
+		mixedListen = strings.TrimSpace(cfg.SingBox.MixedListen)
+		if cfg.SingBox.MixedPort > 0 {
+			mixedPort = cfg.SingBox.MixedPort
 		} else {
 			mixedPort = 0
 		}
-		clashPort = s.cfg.SingBox.ClashAPIPort
-		clashSecret = s.cfg.SingBox.ClashAPISecret
+		defaultInterface = strings.TrimSpace(cfg.SingBox.DefaultInterface)
+		tproxyListen = strings.TrimSpace(cfg.SingBox.TProxyListen)
+		tproxyPort = cfg.SingBox.TProxyPort
+		routerTUNStack = strings.TrimSpace(cfg.SingBox.RouterTUNStack)
+		dnsListen = strings.TrimSpace(cfg.SingBox.DNSListen)
+		dnsPort = cfg.SingBox.DNSPort
+		defaultMark = cfg.SingBox.DefaultMark
+		clashPort = cfg.SingBox.ClashAPIPort
+		clashSecret = cfg.SingBox.ClashAPISecret
 	}
 
 	hs, _ := s.healthSettings()
@@ -569,7 +644,15 @@ func (s *Server) reconcileRuntime(ctx context.Context, activeNodeID, activeGroup
 		RuleSets:            ruleSets,
 		ActiveNodeID:        activeNodeID,
 		ActiveGroupID:       activeGroupID,
+		MixedListen:         mixedListen,
 		MixedPort:           mixedPort,
+		DefaultInterface:    defaultInterface,
+		TProxyListen:        tproxyListen,
+		TProxyPort:          tproxyPort,
+		RouterTUNStack:      routerTUNStack,
+		DNSListen:           dnsListen,
+		DNSPort:             dnsPort,
+		DefaultMark:         defaultMark,
 		ClashAPIPort:        clashPort,
 		ClashAPISecret:      clashSecret,
 		EnableTUN:           enableTUN,
@@ -602,6 +685,9 @@ func (s *Server) reconcileRuntime(ctx context.Context, activeNodeID, activeGroup
 	}
 	if st.Running {
 		s.maybeAutoSyncRuleSetsAsync()
+		if !androidMode && syncTProxy {
+			s.syncRouterTProxyAfterStart(ctx)
+		}
 	}
 	return st, nil
 }

@@ -48,11 +48,9 @@ func (s *Server) buildStatusPayload() map[string]any {
 	}
 	rs := s.runtimeState()
 	activeNodeID := rs.activeNodeID
-	if activeNodeID == "" {
-		activeNodeID = st.ActiveNodeID
-	}
 	activeGroupID := rs.activeGroupID
-	if activeGroupID == "" {
+	if activeNodeID == "" && activeGroupID == "" {
+		activeNodeID = st.ActiveNodeID
 		activeGroupID = st.ActiveGroupID
 	}
 	activeNodeName := ""
@@ -89,8 +87,25 @@ func (s *Server) buildStatusPayload() map[string]any {
 			}
 		}
 	}
+	mixedListen := "127.0.0.1"
+	tproxyPort := 0
+	tproxyMode := "tproxy"
+	routerTUNStack := ""
+	if cfg := s.configSnapshot(); cfg != nil {
+		if strings.TrimSpace(cfg.SingBox.MixedListen) != "" {
+			mixedListen = strings.Trim(strings.TrimSpace(cfg.SingBox.MixedListen), "[]")
+		}
+		tproxyPort = cfg.SingBox.TProxyPort
+		routerTUNStack = strings.TrimSpace(cfg.SingBox.RouterTUNStack)
+		if routerTUNStack != "" {
+			tproxyMode = "tun-" + strings.ToLower(routerTUNStack)
+		}
+	}
+	tproxyActive := st.Running && (tproxyPort > 0 || routerTUNStack != "") && s.routerTProxyCapability().Supported
 	return map[string]any{
 		"status":                    statusStr,
+		"app_version":               AppVersion,
+		"capabilities":              s.runtimeCapabilities(),
 		"running":                   st.Running,
 		"singbox_running":           st.SingBoxRunning,
 		"xray_running":              st.XrayRunning,
@@ -104,8 +119,12 @@ func (s *Server) buildStatusPayload() map[string]any {
 		"live_group_nodes":          liveGroupNodes,
 		"active_tag":                st.ActiveTag,
 		"tun_enabled":               st.TUNEnabled,
+		"tproxy_enabled":            tproxyActive,
+		"tproxy_mode":               tproxyMode,
+		"tproxy_port":               tproxyPort,
 		"android_mode":              st.AndroidMode,
 		"android_vpn_active":        s.ensureAndroidVPN().Status().Active,
+		"mixed_listen":              mixedListen,
 		"mixed_port":                st.MixedPort,
 		"clash_api_port":            st.ClashAPIPort,
 		"uptime_seconds":            st.UptimeSeconds,
@@ -144,6 +163,7 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	wasTUN := s.ensureOrchestrator().Status().TUNEnabled
 	s.persistWantRunning(false)
 	s.clearKillSwitch()
+	s.stopRouterTProxyIfActive()
 	if err := s.ensureOrchestrator().Stop(); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -196,8 +216,16 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	disconnected := watchDisconnect(c)
+	authTicker := time.NewTicker(2 * time.Second)
+	defer authTicker.Stop()
+	revokedCh := s.wsRevocationSignal()
+
 	var lastSeq uint64
 	for _, entry := range orch.LogHistory(200) {
+		if !s.wsAuthActive(r) {
+			closeWebSocketUnauthorized(c)
+			return
+		}
 		lastSeq = entry.Seq
 		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err := c.WriteJSON(entry); err != nil {
@@ -206,8 +234,23 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	for {
 		select {
+		case <-revokedCh:
+			if !s.wsAuthActive(r) {
+				closeWebSocketUnauthorized(c)
+				return
+			}
+			revokedCh = s.wsRevocationSignal()
+		case <-authTicker.C:
+			if !s.wsAuthActive(r) {
+				closeWebSocketUnauthorized(c)
+				return
+			}
 		case entry, ok := <-ch:
 			if !ok {
+				return
+			}
+			if !s.wsAuthActive(r) {
+				closeWebSocketUnauthorized(c)
 				return
 			}
 			if entry.Seq <= lastSeq {
@@ -279,9 +322,28 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	ratesCh, unsub := hub.SubscribeTraffic()
 	defer unsub()
 
+	authTicker := time.NewTicker(2 * time.Second)
+	defer authTicker.Stop()
+	revokedCh := s.wsRevocationSignal()
+
 	for {
 		select {
+		case <-revokedCh:
+			if !s.wsAuthActive(r) {
+				closeWebSocketUnauthorized(c)
+				return
+			}
+			revokedCh = s.wsRevocationSignal()
+		case <-authTicker.C:
+			if !s.wsAuthActive(r) {
+				closeWebSocketUnauthorized(c)
+				return
+			}
 		case rates := <-ratesCh:
+			if !s.wsAuthActive(r) {
+				closeWebSocketUnauthorized(c)
+				return
+			}
 			_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := c.WriteJSON(rates); err != nil {
 				return
@@ -346,6 +408,14 @@ func (s *Server) applyNode(w http.ResponseWriter, r *http.Request, connect bool)
 		}
 		targetNodeID = node.ID
 		targetGroupID = ""
+	}
+
+	if targetGroupID != "" && targetNodeID != "" && req.Node == nil {
+		// Defensive mutual exclusion: if a legacy caller submits both a saved group_id and a
+		// fallback node_id, preserve the active policy group rather than overwriting it.
+		if s.runtimeState().activeGroupID == targetGroupID {
+			targetNodeID = ""
+		}
 	}
 
 	if targetNodeID != "" {
@@ -767,12 +837,12 @@ func (s *Server) handleImportSubscription(w http.ResponseWriter, r *http.Request
 			return
 		}
 		allowLAN := s.allowLANSubscriptionFetch()
-		if err := validateFetchTargetURL(r.Context(), parsedURL.String(), allowLAN); err != nil {
+		client, viaProxy := s.subscriptionHTTPClient(20 * time.Second)
+		defer closeClientIdleConnections(client)
+		if err := validateFetchTargetURLWithOptions(r.Context(), parsedURL.String(), allowLAN, viaProxy); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		client := s.safeHTTPClient(20 * time.Second)
-		defer closeClientIdleConnections(client)
 		request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsedURL.String(), nil)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -780,20 +850,6 @@ func (s *Server) handleImportSubscription(w http.ResponseWriter, r *http.Request
 		}
 		request.Header.Set("User-Agent", "PrismRay/"+AppVersion)
 		resp, err := client.Do(request)
-		if err != nil && !errors.Is(err, errSSRFBlocked) {
-			if st := s.ensureOrchestrator().Status(); st.Running && st.MixedPort > 0 {
-				proxied := s.safeProxyHTTPClient(20*time.Second, st.MixedPort)
-				defer closeClientIdleConnections(proxied)
-				if pReq, pReqErr := http.NewRequestWithContext(r.Context(), http.MethodGet, parsedURL.String(), nil); pReqErr == nil {
-					pReq.Header.Set("User-Agent", "PrismRay/"+AppVersion)
-					if pResp, pErr := proxied.Do(pReq); pErr == nil {
-						resp, err = pResp, nil
-					} else if errors.Is(pErr, errSSRFBlocked) {
-						err = pErr
-					}
-				}
-			}
-		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -887,15 +943,36 @@ func (s *Server) validateListener(lis *config.ListenConfig, replacing string) er
 	if lis.Port < 1 || lis.Port > 65535 {
 		return fmt.Errorf("port must be 1..65535")
 	}
-	if s.cfg != nil && lis.Port == s.cfg.Server.Port {
-		return fmt.Errorf("port conflicts with control-plane server port")
+	if cfg := s.configSnapshot(); cfg != nil {
+		switch lis.Port {
+		case cfg.Server.Port:
+			return fmt.Errorf("端口 %d 与 Web 控制面端口冲突", lis.Port)
+		case cfg.SingBox.MixedPort:
+			return fmt.Errorf("端口 %d 与主 Mixed 代理端口冲突", lis.Port)
+		case cfg.SingBox.ClashAPIPort:
+			return fmt.Errorf("端口 %d 与 Clash API 端口冲突", lis.Port)
+		case cfg.Xray.StatsPort:
+			return fmt.Errorf("端口 %d 与 Xray 统计端口冲突", lis.Port)
+		}
+		if cfg.Xray.SocksPort > 0 && cfg.Xray.SocksPort != cfg.SingBox.MixedPort && lis.Port == cfg.Xray.SocksPort {
+			return fmt.Errorf("端口 %d 与 Xray 本地代理端口冲突", lis.Port)
+		}
+		if cfg.SingBox.TProxyPort > 0 && lis.Port == cfg.SingBox.TProxyPort {
+			return fmt.Errorf("端口 %d 与路由器 TPROXY 端口冲突", lis.Port)
+		}
+		if cfg.SingBox.DNSPort > 0 && lis.Port == cfg.SingBox.DNSPort {
+			return fmt.Errorf("端口 %d 与路由器 DNS 端口冲突", lis.Port)
+		}
 	}
-	if strings.TrimSpace(lis.Address) == "" {
+	lis.Address = strings.Trim(strings.TrimSpace(lis.Address), "[]")
+	if lis.Address == "" {
 		if lis.AllowLAN {
 			lis.Address = "0.0.0.0"
 		} else {
 			lis.Address = "127.0.0.1"
 		}
+	} else if !isValidBindHost(lis.Address) {
+		return fmt.Errorf("无效的监听地址 %q（请使用 127.0.0.1、0.0.0.0 或本机 IP）", lis.Address)
 	}
 	for _, existing := range s.store.ListListeners() {
 		if existing.ID != replacing && existing.Enabled && lis.Enabled && existing.Port == lis.Port {

@@ -58,7 +58,7 @@ func checkRouteSpace(routes, rules []byte) error {
 		return fmt.Errorf("解析 Linux 路由规则失败：%w", err)
 	}
 	for _, rule := range priorities {
-		if rule.Priority >= linuxRuleStartIndex && rule.Priority <= linuxRuleStartIndex+32 || rule.Priority == linuxFallbackIndex {
+		if (rule.Priority >= linuxRuleStartIndex && rule.Priority <= linuxRuleStartIndex+4) || rule.Priority == linuxFallbackIndex {
 			return fmt.Errorf("TUN 路由规则 %d 已被其他进程占用，请先关闭冲突的 TUN/VPN", rule.Priority)
 		}
 	}

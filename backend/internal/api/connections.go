@@ -27,13 +27,32 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 		snapCh, unsub := hub.SubscribeConnections()
 		defer unsub()
 
+		authTicker := time.NewTicker(2 * time.Second)
+		defer authTicker.Stop()
+		revokedCh := s.wsRevocationSignal()
+
 		for {
 			select {
 			case <-disconnected:
 				return
 			case <-r.Context().Done():
 				return
+			case <-revokedCh:
+				if !s.wsAuthActive(r) {
+					closeWebSocketUnauthorized(conn)
+					return
+				}
+				revokedCh = s.wsRevocationSignal()
+			case <-authTicker.C:
+				if !s.wsAuthActive(r) {
+					closeWebSocketUnauthorized(conn)
+					return
+				}
 			case snap := <-snapCh:
+				if !s.wsAuthActive(r) {
+					closeWebSocketUnauthorized(conn)
+					return
+				}
 				if snap.Connections == nil {
 					snap.Connections = []clashapi.ConnectionItem{}
 				}
@@ -85,14 +104,14 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) originAllowed(r *http.Request) bool {
-	if s.cfg == nil {
+	if s.configSnapshot() == nil {
 		return true
 	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
 	}
-	for _, allowed := range s.cfg.Server.AllowedOrigins {
+	for _, allowed := range s.allowedOriginsList() {
 		if allowed == origin {
 			return true
 		}

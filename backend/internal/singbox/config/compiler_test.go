@@ -211,6 +211,22 @@ func TestCompileAndCheckWithRealSingBox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Android Compile failed: %v", err)
 	}
+	var androidDoc struct {
+		Inbounds []map[string]any `json:"inbounds"`
+	}
+	if err := json.Unmarshal(androidOut.Raw, &androidDoc); err != nil {
+		t.Fatalf("unmarshal android config: %v", err)
+	}
+	foundAndroidMixedTimeout := false
+	for _, ib := range androidDoc.Inbounds {
+		if ib["tag"] == "mixed-in" && ib["udp_timeout"] == "30s" {
+			foundAndroidMixedTimeout = true
+			break
+		}
+	}
+	if !foundAndroidMixedTimeout {
+		t.Fatalf("expected mixed-in udp_timeout=30s under AndroidMode, got %+v", androidDoc.Inbounds)
+	}
 	androidCfgPath := filepath.Join(t.TempDir(), "sing-box-android.json")
 	if err := os.WriteFile(androidCfgPath, androidOut.Raw, 0600); err != nil {
 		t.Fatal(err)
@@ -1672,7 +1688,7 @@ func TestCompileTailscaleParallelMeshAndHeadscale(t *testing.T) {
 	tsCfg := ruleset.TailscaleConfig{
 		Enabled:      true,
 		ControlURL:   "https://headscale.example.com",
-		AuthKey:      "tskey-auth-test-secret",
+		AuthKey:      "mock-tailscale-auth-fixture",
 		Hostname:     "prismray-test",
 		AcceptRoutes: true,
 		MagicDNS:     true,
@@ -1765,7 +1781,7 @@ func TestCompileTailscaleParallelMeshAndHeadscale(t *testing.T) {
 	// detouring to an empty direct outbound) and attach protect_path on Android.
 	tsDirect := ruleset.TailscaleConfig{
 		Enabled:      true,
-		AuthKey:      "tskey-auth-direct",
+		AuthKey:      "mock-tailscale-direct-fixture",
 		Hostname:     "prismray-direct",
 		AcceptRoutes: true,
 		MagicDNS:     true,
@@ -2257,5 +2273,392 @@ func TestCompileWebRTCProxyLocalDoHIMDSAndInvertedLBAffinity(t *testing.T) {
 	}
 	if simTurnTCP := ruleset.Simulate(ruleset.RoutingProfile{Mode: "rule", BypassCN: true, WebRTCMode: "proxy"}, ruleset.SimulationInput{Domain: "turn.qq.com", Network: "tcp", Port: 5349}); simTurnTCP.Outbound != "proxy" {
 		t.Fatalf("expected TURN TCP 5349 proxied before BypassCN, got %+v", simTurnTCP)
+	}
+}
+
+func TestDesktopIPv6HardeningAndRouterInbounds(t *testing.T) {
+	node := &config.Node{
+		ID:       "n1",
+		Name:     "RouterTestNode",
+		Protocol: config.ProtocolVLESS,
+		Address:  "203.0.113.10",
+		Port:     443,
+		UUID:     "11111111-1111-1111-1111-111111111111",
+		Network:  "tcp",
+		Security: "tls",
+	}
+
+	// 1. Under prefer_ipv4 (IPv6 disabled), DNS strategy and default_domain_resolver must both force ipv4_only,
+	//    and Linux TUN must place iproute2_rule_index at 5260 (between Tailscale 5250 and 5270).
+	routing := ruleset.DefaultRoutingProfile()
+	routing.DomainStrategy = "prefer_ipv4"
+	out, err := Compile(CompileInput{
+		Nodes:        []*config.Node{node},
+		Routing:      routing,
+		ActiveNodeID: node.ID,
+		MixedPort:    10808,
+		ClashAPIPort: 9090,
+		EnableTUN:    true,
+		TUNStack:     "mixed",
+	})
+	if err != nil {
+		t.Fatalf("Compile prefer_ipv4 TUN failed: %v", err)
+	}
+	var doc struct {
+		Inbounds []map[string]any `json:"inbounds"`
+		DNS      struct {
+			Strategy string `json:"strategy"`
+		} `json:"dns"`
+		Route struct {
+			DefaultDomainResolver any              `json:"default_domain_resolver"`
+			DefaultMark           string           `json:"default_mark"`
+			Rules                 []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.DNS.Strategy != "ipv4_only" {
+		t.Fatalf("expected dns.strategy=ipv4_only under prefer_ipv4, got %q", doc.DNS.Strategy)
+	}
+	ddrMap, ok := doc.Route.DefaultDomainResolver.(map[string]any)
+	if !ok || ddrMap["server"] != "local-dns" || ddrMap["strategy"] != "ipv4_only" {
+		t.Fatalf("expected default_domain_resolver={local-dns, ipv4_only}, got %#v", doc.Route.DefaultDomainResolver)
+	}
+	if runtime.GOOS == "linux" {
+		foundRuleIdx := false
+		for _, ib := range doc.Inbounds {
+			if ib["type"] == "tun" {
+				if idx, _ := ib["iproute2_rule_index"].(float64); int(idx) != 5260 {
+					t.Fatalf("expected Linux TUN iproute2_rule_index=5260, got %v", ib["iproute2_rule_index"])
+				}
+				foundRuleIdx = true
+			}
+		}
+		if !foundRuleIdx {
+			t.Fatal("expected tun inbound")
+		}
+	}
+
+	// 2. Router headless mode: LAN-bound mixed_listen + default_interface + optional tproxy-in + dns-in + default_mark.
+	routerOut, err := Compile(CompileInput{
+		Nodes:            []*config.Node{node},
+		Routing:          routing,
+		ActiveNodeID:     node.ID,
+		MixedListen:      "192.168.8.1",
+		MixedPort:        10808,
+		DefaultInterface: "apclii0",
+		TProxyListen:     "0.0.0.0",
+		TProxyPort:       12345,
+		DNSListen:        "127.0.0.1",
+		DNSPort:          1053,
+		DefaultMark:      255,
+		ClashAPIPort:     9090,
+	})
+	if err != nil {
+		t.Fatalf("Compile router TPROXY config failed: %v", err)
+	}
+	var rdoc struct {
+		Inbounds []map[string]any `json:"inbounds"`
+		Route    struct {
+			AutoDetectInterface *bool            `json:"auto_detect_interface"`
+			DefaultInterface    string           `json:"default_interface"`
+			DefaultMark         string           `json:"default_mark"`
+			Rules               []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(routerOut.Raw, &rdoc); err != nil {
+		t.Fatal(err)
+	}
+	if rdoc.Route.DefaultInterface != "apclii0" || rdoc.Route.AutoDetectInterface != nil {
+		t.Fatalf("expected default_interface=apclii0 without auto_detect_interface, got iface=%q auto=%v", rdoc.Route.DefaultInterface, rdoc.Route.AutoDetectInterface)
+	}
+	var gotMixed, gotTProxy, gotDNS bool
+	for _, ib := range rdoc.Inbounds {
+		switch ib["tag"] {
+		case "mixed-in":
+			gotMixed = ib["listen"] == "192.168.8.1" && int(ib["listen_port"].(float64)) == 10808
+		case "tproxy-in":
+			gotTProxy = ib["type"] == "tproxy" && ib["listen"] == "0.0.0.0" && int(ib["listen_port"].(float64)) == 12345
+		case "dns-in":
+			gotDNS = ib["type"] == "direct" && ib["listen"] == "127.0.0.1" && int(ib["listen_port"].(float64)) == 1053
+		}
+	}
+	if !gotMixed || !gotTProxy || !gotDNS {
+		t.Fatalf("missing expected router inbounds: mixed=%v tproxy=%v dns=%v inbounds=%+v", gotMixed, gotTProxy, gotDNS, rdoc.Inbounds)
+	}
+	if rdoc.Route.DefaultMark != "0xff" {
+		t.Fatalf("expected route.default_mark=0xff, got %q", rdoc.Route.DefaultMark)
+	}
+	foundDNSRule := false
+	for _, r := range rdoc.Route.Rules {
+		if r["action"] == "hijack-dns" {
+			if ibs, ok := r["inbound"].([]any); ok && len(ibs) == 1 && ibs[0] == "dns-in" {
+				foundDNSRule = true
+			}
+		}
+	}
+	if !foundDNSRule {
+		t.Fatalf("expected dns-in -> hijack-dns rule in router route.rules")
+	}
+
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		for name, raw := range map[string][]byte{"desktop-ipv4-tun": out.Raw, "router-tproxy": routerOut.Raw} {
+			cfgPath := filepath.Join(t.TempDir(), name+".json")
+			if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+				t.Fatalf("sing-box check (%s) failed: %v\n%s", name, err, output)
+			}
+		}
+	}
+}
+
+func TestCompileRouterSecurityGuardrailsAndAllowLANIP(t *testing.T) {
+	node := &config.Node{
+		ID:       "n-sec",
+		Name:     "Sec Node",
+		Protocol: config.ProtocolSocks,
+		Address:  "198.51.100.77",
+		Port:     1080,
+		Security: "none",
+	}
+
+	// 1. Direct mode must still reject IMDS and LAN-to-loopback probes.
+	directProfile := ruleset.DefaultRoutingProfile()
+	directProfile.Mode = "direct"
+	directOut, err := Compile(CompileInput{
+		Nodes:       []*config.Node{node},
+		Routing:     directProfile,
+		MixedListen: "192.168.8.1",
+		MixedPort:   10808,
+		Listeners: []*config.ListenConfig{
+			{
+				ID:       "lan-explicit",
+				Name:     "LAN Explicit",
+				Protocol: "mixed",
+				Address:  "192.168.8.1",
+				Port:     2081,
+				AllowLAN: true,
+				Enabled:  true,
+			},
+			{
+				ID:       "lan-loopback-upgrade",
+				Name:     "LAN Upgrade",
+				Protocol: "mixed",
+				Address:  "127.0.0.1",
+				Port:     2082,
+				AllowLAN: true,
+				Enabled:  true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile(direct) failed: %v", err)
+	}
+	rawDirect := string(directOut.Raw)
+	if !strings.Contains(rawDirect, "169.254.169.254/32") || !strings.Contains(rawDirect, "127.0.0.0/8") {
+		t.Fatalf("expected IMDS and LAN-to-loopback reject rules in direct mode, got:\n%s", rawDirect)
+	}
+	var docDirect struct {
+		Inbounds []map[string]any `json:"inbounds"`
+	}
+	if err := json.Unmarshal(directOut.Raw, &docDirect); err != nil {
+		t.Fatal(err)
+	}
+	var gotExplicit, gotUpgrade bool
+	for _, ib := range docDirect.Inbounds {
+		if ib["tag"] == "in-lan-explicit" {
+			gotExplicit = ib["listen"] == "192.168.8.1"
+		}
+		if ib["tag"] == "in-lan-loopback-upgrade" {
+			gotUpgrade = ib["listen"] == "0.0.0.0"
+		}
+	}
+	if !gotExplicit || !gotUpgrade {
+		t.Fatalf("AllowLAN bind mismatch: explicit=%v upgrade=%v inbounds=%+v", gotExplicit, gotUpgrade, docDirect.Inbounds)
+	}
+
+	// 2. Router TPROXY forces FakeIP OFF even when profile requested FakeIP=true.
+	tproxyProfile := ruleset.DefaultRoutingProfile()
+	tproxyProfile.FakeIP = true
+	tproxyOut, err := Compile(CompileInput{
+		Nodes:        []*config.Node{node},
+		Routing:      tproxyProfile,
+		ActiveNodeID: node.ID,
+		MixedListen:  "192.168.8.1",
+		MixedPort:    10808,
+		TProxyListen: "127.0.0.1",
+		TProxyPort:   12345,
+		DNSListen:    "127.0.0.1",
+		DNSPort:      1053,
+		DefaultMark:  255,
+	})
+	if err != nil {
+		t.Fatalf("Compile(tproxy) failed: %v", err)
+	}
+	if strings.Contains(string(tproxyOut.Raw), `"type": "fakeip"`) || strings.Contains(string(tproxyOut.Raw), `"store_fakeip": true`) {
+		t.Fatalf("expected Router TPROXY to force FakeIP OFF, got:\n%s", string(tproxyOut.Raw))
+	}
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		for name, raw := range map[string][]byte{"direct-sec": directOut.Raw, "tproxy-nofakeip": tproxyOut.Raw} {
+			cfgPath := filepath.Join(t.TempDir(), name+".json")
+			if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+				t.Fatalf("sing-box check (%s) failed: %v\n%s", name, err, output)
+			}
+		}
+	}
+}
+
+func TestCompileRouterTUNStacksAndProxyServerLocalDNSWithoutFakeIP(t *testing.T) {
+	node := &config.Node{
+		ID:       "n-relay",
+		Name:     "Relay Domain Node",
+		Protocol: config.ProtocolVLESS,
+		Address:  "cdn.relay-node.example.com",
+		Port:     443,
+		UUID:     "11111111-2222-3333-4444-555555555555",
+		Security: "tls",
+		Sni:      "cdn.relay-node.example.com",
+	}
+
+	// 1. Proxy server domain MUST route to local-dns even when FakeIP=false (prevents DNS loop / timeout on router TPROXY/TUN).
+	profile := ruleset.DefaultRoutingProfile()
+	profile.FakeIP = false
+	profile.CustomRules = ruleset.DefaultCommonCustomRules()
+	if len(profile.CustomRules) != 9 {
+		t.Fatalf("expected 9 default common custom rules, got %d", len(profile.CustomRules))
+	}
+
+	for _, stack := range []string{"system", "gvisor", "mixed"} {
+		out, err := Compile(CompileInput{
+			Nodes:          []*config.Node{node},
+			Routing:        profile,
+			ActiveNodeID:   node.ID,
+			MixedListen:    "192.168.8.1",
+			MixedPort:      10808,
+			RouterTUNStack: stack,
+			DNSListen:      "127.0.0.1",
+			DNSPort:        1053,
+			DefaultMark:    255,
+		})
+		if err != nil {
+			t.Fatalf("Compile(RouterTUNStack=%s) failed: %v", stack, err)
+		}
+
+		var doc struct {
+			Inbounds []map[string]any `json:"inbounds"`
+			DNS      struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"dns"`
+			Route struct {
+				DefaultMark any              `json:"default_mark"`
+				Rules       []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(out.Raw, &doc); err != nil {
+			t.Fatalf("unmarshal %s config: %v", stack, err)
+		}
+
+		// Verify tun-in is present with auto_route=false and expected stack, and no tproxy-in.
+		var foundTun, foundTproxy bool
+		for _, ib := range doc.Inbounds {
+			if ib["tag"] == "tun-in" {
+				foundTun = true
+				if ib["stack"] != stack {
+					t.Fatalf("expected tun-in stack=%q, got %v", stack, ib["stack"])
+				}
+				if ib["interface_name"] != "prismray0" {
+					t.Fatalf("expected tun-in interface_name=prismray0, got %v", ib["interface_name"])
+				}
+				if ar, _ := ib["auto_route"].(bool); ar {
+					t.Fatalf("expected router policy-routed tun-in auto_route=false, got true")
+				}
+			}
+			if ib["tag"] == "tproxy-in" {
+				foundTproxy = true
+			}
+		}
+		if !foundTun || foundTproxy {
+			t.Fatalf("stack=%s inbound mismatch: foundTun=%v foundTproxy=%v", stack, foundTun, foundTproxy)
+		}
+
+		// Verify FakeIP stays OFF and default_mark=255.
+		if strings.Contains(string(out.Raw), `"type": "fakeip"`) {
+			t.Fatalf("stack=%s must force FakeIP OFF", stack)
+		}
+		if doc.Route.DefaultMark != "0xff" && doc.Route.DefaultMark != float64(255) {
+			t.Fatalf("expected route.default_mark=0xff/255, got %#v", doc.Route.DefaultMark)
+		}
+
+		// Verify proxy server hostname routes to local-dns!
+		foundNodeLocalDNS := false
+		for _, r := range doc.DNS.Rules {
+			if r["server"] != "local-dns" {
+				continue
+			}
+			if domains, ok := r["domain"].([]any); ok {
+				for _, d := range domains {
+					if d == "cdn.relay-node.example.com" {
+						foundNodeLocalDNS = true
+					}
+				}
+			}
+		}
+		if !foundNodeLocalDNS {
+			t.Fatalf("stack=%s expected proxy server domain cdn.relay-node.example.com routed to local-dns, got rules: %+v", stack, doc.DNS.Rules)
+		}
+
+		if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+			cfgPath := filepath.Join(t.TempDir(), "router-tun-"+stack+".json")
+			if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+				t.Fatalf("sing-box check (router-tun-%s) failed: %v\n%s", stack, err, output)
+			}
+		}
+	}
+
+	// 2. Router split DNS must NEVER emit type:"local" or loopback upstream (prevents dnsmasq <-> sing-box infinite loop),
+	// and mixed-in must block loopback & IPv4-mapped IPv6 SSRF ranges.
+	disableV6 := true
+	loopProfile := ruleset.DefaultRoutingProfile()
+	loopProfile.LocalDNS = "local"
+	loopProfile.DisableIPv6 = &disableV6
+	loopOut, err := Compile(CompileInput{
+		Nodes:        []*config.Node{node},
+		Routing:      loopProfile,
+		ActiveNodeID: node.ID,
+		MixedListen:  "127.0.0.1",
+		MixedPort:    10808,
+		TProxyListen: "127.0.0.1",
+		TProxyPort:   12345,
+		DNSListen:    "127.0.0.1",
+		DNSPort:      1053,
+		DefaultMark:  255,
+	})
+	if err != nil {
+		t.Fatalf("Compile(router local DNS loop guard) failed: %v", err)
+	}
+	rawLoop := string(loopOut.Raw)
+	if strings.Contains(rawLoop, `"type": "local"`) {
+		t.Fatalf("expected router DNS mode to rewrite type:local to literal upstream to avoid dnsmasq loop, got:\n%s", rawLoop)
+	}
+	if !strings.Contains(rawLoop, `"::ffff:127.0.0.0/104"`) || !strings.Contains(rawLoop, `"::/128"`) || !strings.Contains(rawLoop, `"2000::/3"`) {
+		t.Fatalf("expected IPv4-mapped loopback reject and router disable_ipv6 2000::/3 reject, got:\n%s", rawLoop)
+	}
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		cfgPath := filepath.Join(t.TempDir(), "router-dns-loop-guard.json")
+		if err := os.WriteFile(cfgPath, loopOut.Raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check (router-dns-loop-guard) failed: %v\n%s", err, output)
+		}
 	}
 }

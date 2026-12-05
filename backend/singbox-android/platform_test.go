@@ -13,6 +13,8 @@ import (
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/service"
 )
 
@@ -237,4 +239,50 @@ func TestWriteStatusSnapshotAtomicRefusesSymlinkAndUses0600(t *testing.T) {
 	if err != nil || string(victimData) != "untouched" {
 		t.Fatalf("expected symlink victim untouched, got %q (%v)", string(victimData), err)
 	}
+}
+
+func TestAndroidInterfaceMonitorSkipsDuplicateSnapshotCallbacks(t *testing.T) {
+	dir := t.TempDir()
+	snapPath := filepath.Join(dir, "android-netif.json")
+	snapV1 := `{"interfaces":[{"name":"wlan0","index":2,"mtu":1500,"type":"wifi","addresses":["192.168.1.50/24"],"gateways":["192.168.1.1"],"dns_servers":["223.5.5.5"],"is_default":true}]}`
+	if err := os.WriteFile(snapPath, []byte(snapV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newAndroidPlatform("", snapPath)
+	if _, err := p.NetworkInterfaces(); err != nil {
+		t.Fatalf("initial NetworkInterfaces failed: %v", err)
+	}
+	mon := p.CreateDefaultInterfaceMonitor(nil).(*androidInterfaceMonitor)
+	var calls int
+	var lastDef *control.Interface
+	mon.RegisterCallback(func(def *control.Interface, _ int) {
+		calls++
+		lastDef = def
+	})
+
+	// Duplicate snapshot (or index/DNS-only change) must not re-fire interface callbacks.
+	snapDup := `{"interfaces":[{"name":"wlan0","index":9,"mtu":1500,"type":"wifi","addresses":["192.168.1.50/24"],"gateways":["192.168.1.1"],"dns_servers":["8.8.8.8"],"is_default":true}]}`
+	if err := os.WriteFile(snapPath, []byte(snapDup), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mon.refreshAndNotify()
+	if calls != 0 {
+		t.Fatalf("expected 0 callbacks for unchanged routing key, got %d", calls)
+	}
+
+	// Real IP/interface change must fire exactly once.
+	snapV2 := `{"interfaces":[{"name":"rmnet_data0","index":5,"mtu":1500,"type":"cellular","addresses":["10.12.0.9/24"],"gateways":["10.12.0.1"],"dns_servers":["223.5.5.5"],"is_default":true}]}`
+	if err := os.WriteFile(snapPath, []byte(snapV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mon.refreshAndNotify()
+	if calls != 1 {
+		t.Fatalf("expected 1 callback after default interface change, got %d", calls)
+	}
+	if lastDef == nil || lastDef.Name != "rmnet_data0" {
+		t.Fatalf("expected default interface rmnet_data0, got %+v", lastDef)
+	}
+	// Verify interface type import used cleanly.
+	var _ adapter.NetworkInterface
 }

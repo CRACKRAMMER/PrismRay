@@ -315,7 +315,7 @@ func TestRound2SecurityAndBatchHardening(t *testing.T) {
 	}
 
 	// 3. M4: HTTP CONNECT CRLF injection rejected before dialing.
-	if _, err := dialViaLocalHTTPProxy(context.Background(), &net.Dialer{}, 10808, "1.1.1.1:443\r\nX-Injected: 1"); err == nil {
+	if _, err := dialViaLocalHTTPProxy(context.Background(), &net.Dialer{}, "127.0.0.1", 10808, "1.1.1.1:443\r\nX-Injected: 1"); err == nil {
 		t.Fatalf("expected CRLF target in dialViaLocalHTTPProxy to fail")
 	}
 

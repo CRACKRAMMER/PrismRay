@@ -47,7 +47,14 @@ type CompileInput struct {
 	RuleSets              []ruleset.RuleSetSpec
 	ActiveNodeID          string
 	ActiveGroupID         string
+	MixedListen           string
 	MixedPort             int
+	DefaultInterface      string
+	TProxyListen          string
+	TProxyPort            int
+	RouterTUNStack        string // Router policy-routed TUN (auto_route: false): system | gvisor | mixed
+	DNSListen             string
+	DNSPort               int
 	ClashAPIPort          int
 	ClashAPISecret        string
 	EnableTUN             bool
@@ -373,6 +380,11 @@ func EffectiveLoadBalanceShards(g storage.Group) int {
 func Compile(in CompileInput) (*CompileOutput, error) {
 	routing := in.Routing
 	routing.Normalize()
+	if (in.TProxyPort > 0 || strings.TrimSpace(in.RouterTUNStack) != "") && !in.EnableTUN && !in.AndroidMode {
+		// Force real-IP DNS on router transparent proxy deployments (TPROXY or router-managed TUN)
+		// to prevent FakeIP loops with LAN clients running local proxies.
+		routing.FakeIP = false
+	}
 	in.Routing = routing
 	if in.MixedPort <= 0 {
 		in.MixedPort = 10808
@@ -1057,7 +1069,8 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 
-	dnsObj := buildDNS(routing, in.Nodes, ruleSetTags, in.ProtectPath, in.Tailscale, in.AndroidMode, sysTS)
+	routerDNSActive := !in.AndroidMode && in.DNSPort > 0 && in.DNSPort <= 65535
+	dnsObj := buildDNS(routing, in.Nodes, ruleSetTags, in.ProtectPath, in.Tailscale, in.AndroidMode, routerDNSActive, sysTS)
 	routeObj := buildRoute(routing, in, in.Listeners, listenerTargets, compiledRuleSets, ruleSetTags, out.IncludedTags, nameToTag, lbShards, out.ActiveTag, sysTS)
 
 	clashMode := "Rule"
@@ -1161,7 +1174,11 @@ func buildInbounds(in CompileInput) []map[string]any {
 		if runtime.GOOS == "linux" {
 			tun["auto_redirect"] = true
 			tun["iproute2_table_index"] = 2178
-			tun["iproute2_rule_index"] = 7000
+			// Place PrismRay's auto_redirect rules at 5260..5262: strictly AFTER Tailscale's
+			// 5210..5250 fwmark 0x80000 bypass rules and strictly BEFORE Tailscale's 5270 lookup 52,
+			// so host DNS queries to MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53) enter prismray0
+			// for hijack-dns & AAAA suppression while tailscaled and system-tailscale-direct stay intact.
+			tun["iproute2_rule_index"] = 5260
 			tun["auto_redirect_iproute2_fallback_rule_index"] = 32778
 			tun["auto_redirect_input_mark"] = "0x21781"
 			tun["auto_redirect_output_mark"] = "0x21782"
@@ -1177,9 +1194,11 @@ func buildInbounds(in CompileInput) []map[string]any {
 			continue
 		}
 		usedPorts[l.Port] = true
-		listenAddr := l.Address
+		listenAddr := strings.Trim(strings.TrimSpace(l.Address), "[]")
 		if l.AllowLAN {
-			listenAddr = "0.0.0.0"
+			if listenAddr == "" || listenAddr == "127.0.0.1" || listenAddr == "localhost" || listenAddr == "::1" {
+				listenAddr = "0.0.0.0"
+			}
 		} else if listenAddr == "" {
 			listenAddr = "127.0.0.1"
 		}
@@ -1201,12 +1220,63 @@ func buildInbounds(in CompileInput) []map[string]any {
 		inbounds = append(inbounds, entry)
 	}
 
-	if !usedPorts[in.MixedPort] {
-		inbounds = append(inbounds, map[string]any{
+	if in.MixedPort > 0 && !usedPorts[in.MixedPort] {
+		mixedListen := strings.Trim(strings.TrimSpace(in.MixedListen), "[]")
+		if mixedListen == "" {
+			mixedListen = "127.0.0.1"
+		}
+		mixedInbound := map[string]any{
 			"type":        "mixed",
 			"tag":         "mixed-in",
-			"listen":      "127.0.0.1",
+			"listen":      mixedListen,
 			"listen_port": in.MixedPort,
+		}
+		if in.AndroidMode {
+			// Bound SOCKS5 UDP ASSOCIATE sessions (from hev-socks5-tunnel DNS/QUIC) so idle UDP NAT slots reclaim in 30s.
+			mixedInbound["udp_timeout"] = "30s"
+		}
+		inbounds = append(inbounds, mixedInbound)
+	}
+
+	if !in.AndroidMode && !in.EnableTUN && strings.TrimSpace(in.RouterTUNStack) != "" {
+		rStack := strings.ToLower(strings.TrimSpace(in.RouterTUNStack))
+		if rStack != "system" && rStack != "gvisor" && rStack != "mixed" {
+			rStack = "system"
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type":           "tun",
+			"tag":            "tun-in",
+			"interface_name": "prismray0",
+			"address":        []string{"172.19.0.1/30"},
+			"mtu":            1500,
+			"auto_route":     false,
+			"strict_route":   false,
+			"stack":          rStack,
+		})
+	} else if !in.AndroidMode && in.TProxyPort > 0 && in.TProxyPort <= 65535 {
+		tproxyListen := strings.Trim(strings.TrimSpace(in.TProxyListen), "[]")
+		if tproxyListen == "" {
+			tproxyListen = "127.0.0.1"
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type":        "tproxy",
+			"tag":         "tproxy-in",
+			"listen":      tproxyListen,
+			"listen_port": in.TProxyPort,
+			"udp_timeout": "60s",
+		})
+	}
+
+	if !in.AndroidMode && in.DNSPort > 0 && in.DNSPort <= 65535 {
+		dnsListen := strings.Trim(strings.TrimSpace(in.DNSListen), "[]")
+		if dnsListen == "" {
+			dnsListen = "127.0.0.1"
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type":        "direct",
+			"tag":         "dns-in",
+			"listen":      dnsListen,
+			"listen_port": in.DNSPort,
 		})
 	}
 
@@ -1228,6 +1298,7 @@ func buildInbounds(in CompileInput) []map[string]any {
 			"tag":         AndroidAppInboundTag,
 			"listen":      "127.0.0.1",
 			"listen_port": in.AndroidAppSocksPort,
+			"udp_timeout": "30s",
 			"users":       users,
 		})
 	}
@@ -1490,8 +1561,30 @@ func collectFakeIPBypass(routing ruleset.RoutingProfile, nodes []*config.Node, t
 	return exactDomains, domainSuffixes
 }
 
-func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags map[string]bool, protectPath string, tailscale *ruleset.TailscaleConfig, androidMode bool, sysTS SystemTailscaleInfo) map[string]any {
+func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags map[string]bool, protectPath string, tailscale *ruleset.TailscaleConfig, androidMode, routerDNSActive bool, sysTS SystemTailscaleInfo) map[string]any {
 	localSrv, localBootstrap := parseDNSServer("local-dns", routing.LocalDNS, true, protectPath)
+	if routerDNSActive {
+		// Router split DNS receives dnsmasq queries (127.0.0.1:53 -> 127.0.0.1:1053).
+		// Never resolve local-dns back through host /etc/resolv.conf (type:"local") or loopback,
+		// which would create an infinite DNS loop.
+		isLoopbackDNS := false
+		if srvHost, ok := localSrv["server"].(string); ok {
+			if ip, err := netip.ParseAddr(strings.TrimSpace(srvHost)); err == nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+				isLoopbackDNS = true
+			} else if strings.EqualFold(strings.TrimSpace(srvHost), "localhost") {
+				isLoopbackDNS = true
+			}
+		}
+		if localSrv["type"] == "local" || isLoopbackDNS {
+			localSrv = map[string]any{
+				"tag":         "local-dns",
+				"type":        "udp",
+				"server":      "223.5.5.5",
+				"server_port": 53,
+			}
+			localBootstrap = ""
+		}
+	}
 	servers := []map[string]any{localSrv}
 	finalDNS := "local-dns"
 
@@ -1502,12 +1595,22 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 		}
 	}
 	if localSrv["domain_resolver"] == "system-local-bootstrap" {
-		sysLocalBoot := map[string]any{
-			"tag":  "system-local-bootstrap",
-			"type": "local",
-		}
-		if protectPath != "" {
-			sysLocalBoot["protect_path"] = protectPath
+		var sysLocalBoot map[string]any
+		if routerDNSActive {
+			sysLocalBoot = map[string]any{
+				"tag":         "system-local-bootstrap",
+				"type":        "udp",
+				"server":      "223.5.5.5",
+				"server_port": 53,
+			}
+		} else {
+			sysLocalBoot = map[string]any{
+				"tag":  "system-local-bootstrap",
+				"type": "local",
+			}
+			if protectPath != "" {
+				sysLocalBoot["protect_path"] = protectPath
+			}
 		}
 		servers = append(servers, sysLocalBoot)
 	}
@@ -1578,6 +1681,16 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 			)
 		}
 
+		// Always resolve proxy server hostnames and LAN/filter suffixes via local-dns (even when FakeIP is OFF)
+		// so node domains never fall through to remote-dns -> proxy (prevents bootstrap loops & overseas CDN drift).
+		exactDomains, domainSuffixes := collectFakeIPBypass(routing, nodes, tailscale)
+		if len(exactDomains) > 0 {
+			rules = append(rules, map[string]any{"domain": exactDomains, "server": "local-dns"})
+		}
+		if len(domainSuffixes) > 0 {
+			rules = append(rules, map[string]any{"domain_suffix": domainSuffixes, "server": "local-dns"})
+		}
+
 		if routing.FakeIP {
 			fakeSrv := map[string]any{
 				"tag":         "fakeip-dns",
@@ -1588,13 +1701,6 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 				fakeSrv["inet6_range"] = routing.FakeIPv6Range
 			}
 			servers = append(servers, fakeSrv)
-			exactDomains, domainSuffixes := collectFakeIPBypass(routing, nodes, tailscale)
-			if len(exactDomains) > 0 {
-				rules = append(rules, map[string]any{"domain": exactDomains, "server": "local-dns"})
-			}
-			if len(domainSuffixes) > 0 {
-				rules = append(rules, map[string]any{"domain_suffix": domainSuffixes, "server": "local-dns"})
-			}
 			fakeQueryTypes := []string{"A"}
 			if ipv6Enabled {
 				fakeQueryTypes = []string{"A", "AAAA"}
@@ -1645,10 +1751,14 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 		})
 	}
 
+	dnsStrategy := routing.DomainStrategy
+	if !ipv6Enabled {
+		dnsStrategy = "ipv4_only"
+	}
 	dnsDoc := map[string]any{
 		"servers":  servers,
 		"final":    finalDNS,
-		"strategy": routing.DomainStrategy,
+		"strategy": dnsStrategy,
 	}
 	if len(rules) > 0 {
 		dnsDoc["rules"] = rules
@@ -1819,11 +1929,63 @@ func buildRoute(
 	rules := []map[string]any{
 		{"action": "sniff"},
 	}
+	if !in.AndroidMode && in.DNSPort > 0 && in.DNSPort <= 65535 {
+		rules = append(rules, map[string]any{
+			"inbound": []string{"dns-in"},
+			"action":  "hijack-dns",
+		})
+	}
 	if routing.HijackDNSEnabled() {
 		rules = append(rules,
 			map[string]any{"protocol": "dns", "action": "hijack-dns"},
 			map[string]any{"port": 53, "action": "hijack-dns"},
 		)
+	}
+	// Always block cloud instance metadata service (IMDS) probes across all routing modes (including direct).
+	rules = append(rules, map[string]any{
+		"ip_cidr": []string{"169.254.169.254/32", "100.100.100.200/32", "fd00:ec2::254/128"},
+		"action":  "reject",
+	})
+	// Prevent loopback / unspecified / link-local / IMDS SSRF pivoting via proxy inbounds
+	// (including mixed-in, router tproxy-in/tun-in, and LAN multi-listeners).
+	var proxyGuardInbounds []string
+	isLoopbackListen := func(addr string) bool {
+		h := strings.ToLower(strings.Trim(strings.TrimSpace(addr), "[]"))
+		return h == "" || h == "127.0.0.1" || h == "localhost" || h == "::1"
+	}
+	if in.MixedPort > 0 {
+		proxyGuardInbounds = append(proxyGuardInbounds, "mixed-in")
+	}
+	if !in.AndroidMode && !in.EnableTUN && strings.TrimSpace(in.RouterTUNStack) != "" {
+		proxyGuardInbounds = append(proxyGuardInbounds, "tun-in")
+	} else if !in.AndroidMode && in.TProxyPort > 0 && in.TProxyPort <= 65535 {
+		proxyGuardInbounds = append(proxyGuardInbounds, "tproxy-in")
+	}
+	for _, l := range listeners {
+		if l == nil || !l.Enabled || l.Port < 1 || l.Port > 65535 {
+			continue
+		}
+		addr := strings.Trim(strings.TrimSpace(l.Address), "[]")
+		if l.AllowLAN || !isLoopbackListen(addr) {
+			proxyGuardInbounds = append(proxyGuardInbounds, "in-"+l.ID)
+		}
+	}
+	if len(proxyGuardInbounds) > 0 {
+		rules = append(rules, map[string]any{
+			"inbound": proxyGuardInbounds,
+			"ip_cidr": []string{
+				"127.0.0.0/8",
+				"::1/128",
+				"0.0.0.0/8",
+				"::/128",
+				"169.254.0.0/16",
+				"fe80::/10",
+				"::ffff:127.0.0.0/104",
+				"::ffff:0.0.0.0/104",
+				"::ffff:169.254.0.0/112",
+			},
+			"action": "reject",
+		})
 	}
 	// Dedicated multi-inbound listener bindings take priority over global/direct/general rules
 	// so secondary listening ports reliably steer to their bound node, group, or direct exit.
@@ -1872,14 +2034,6 @@ func buildRoute(
 
 	rules = append(rules, map[string]any{"clash_mode": "Direct", "outbound": "direct"})
 
-	if routing.Mode != "direct" {
-		// Reject cloud instance metadata service (IMDS) probes before BypassLAN/proxy rules.
-		rules = append(rules, map[string]any{
-			"ip_cidr": []string{"169.254.169.254/32", "100.100.100.200/32", "fd00:ec2::254/128"},
-			"action":  "reject",
-		})
-	}
-
 	if routing.BypassLAN {
 		if routing.FakeIP {
 			// Avoid sing-box ip_is_private matching FakeIPv6 fc00::/18 inside fc00::/7.
@@ -1891,7 +2045,8 @@ func buildRoute(
 			rules = append(rules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 		}
 	}
-	if !routing.IPv6Enabled() && routing.Mode != "direct" && (in.AndroidMode || in.EnableTUN) {
+	routerTransparentActive := !in.AndroidMode && (in.TProxyPort > 0 || strings.TrimSpace(in.RouterTUNStack) != "")
+	if !routing.IPv6Enabled() && routing.Mode != "direct" && (in.AndroidMode || in.EnableTUN || routerTransparentActive) {
 		// Reject global IPv6 destinations BEFORE WebRTC rules so IPv6 STUN/TURN never leaks or dials out
 		// when IPv6 is disabled while Tailscale ULA remains reachable.
 		rules = append(rules, map[string]any{
@@ -2094,13 +2249,27 @@ func buildRoute(
 		}
 	}
 
+	var defaultDomainResolver any = "local-dns"
+	if !routing.IPv6Enabled() {
+		// Force ipv4_only on default_domain_resolver when IPv6 is disabled so sing-box itself never
+		// resolves AAAA records directly against local-dns (bypassing dns.rules) and fails dialing
+		// IPv6 over an IPv4-only primary interface when another host NIC advertises IPv6.
+		defaultDomainResolver = map[string]any{
+			"server":   "local-dns",
+			"strategy": "ipv4_only",
+		}
+	}
 	routeDoc := map[string]any{
 		"rules":                   rules,
 		"final":                   finalOutbound,
-		"default_domain_resolver": "local-dns",
+		"default_domain_resolver": defaultDomainResolver,
 	}
 	if !in.AndroidMode {
-		routeDoc["auto_detect_interface"] = true
+		if iface := strings.TrimSpace(in.DefaultInterface); iface != "" {
+			routeDoc["default_interface"] = iface
+		} else {
+			routeDoc["auto_detect_interface"] = true
+		}
 	}
 	// Do NOT set override_android_vpn on non-root Android VpnService: sing-box would
 	// pick the VPN's own tun0 routing table as its default outbound interface and loop!

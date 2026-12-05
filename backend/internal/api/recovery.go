@@ -584,6 +584,23 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, _ string) {
 	if s.nodeFastProbeAt == nil {
 		s.nodeFastProbeAt = map[string]time.Time{}
 	}
+	// Periodically prune stale entries so long-running router daemons never accumulate deleted node IDs.
+	if len(s.nodeFailTimes) > 256 {
+		cutoff := now.Add(-5 * time.Minute)
+		for k, times := range s.nodeFailTimes {
+			if len(times) == 0 || times[len(times)-1].Before(cutoff) {
+				delete(s.nodeFailTimes, k)
+			}
+		}
+	}
+	if len(s.nodeFastProbeAt) > 256 {
+		cutoff := now.Add(-5 * time.Minute)
+		for k, ts := range s.nodeFastProbeAt {
+			if ts.Before(cutoff) {
+				delete(s.nodeFastProbeAt, k)
+			}
+		}
+	}
 	windowStart := now.Add(-10 * time.Second)
 	var recent []time.Time
 	for _, ts := range s.nodeFailTimes[nodeID] {

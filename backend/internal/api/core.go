@@ -22,11 +22,19 @@ import (
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/xray/install"
 )
 
+type coreMetaInfo struct {
+	Version      string
+	Unified      bool
+	Tags         []string
+	TagsKnown    bool
+	HasGvisor    bool
+	HasTailscale bool
+}
+
 type cachedCoreMeta struct {
 	modTime int64
 	size    int64
-	version string
-	unified bool
+	info    coreMetaInfo
 }
 
 var (
@@ -34,54 +42,100 @@ var (
 	coreMetaCache   = map[string]cachedCoreMeta{}
 )
 
-func detectCoreVersionInfo(binPath string) (version string, unified bool) {
+func parseCoreVersionOutput(text string) coreMetaInfo {
+	var info coreMetaInfo
+	if strings.Contains(text, "(prismray-core)") {
+		info.Unified = true
+	}
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if info.Version == "" && strings.HasPrefix(line, "sing-box version ") && len(fields) >= 3 {
+			info.Version = fields[2]
+		} else if info.Version == "" && strings.HasPrefix(line, "Xray ") && len(fields) >= 2 {
+			info.Version = fields[1]
+		} else if strings.HasPrefix(line, "Tags:") {
+			info.TagsKnown = true
+			rawTags := strings.TrimSpace(strings.TrimPrefix(line, "Tags:"))
+			if rawTags != "" {
+				for _, part := range strings.FieldsFunc(rawTags, func(r rune) bool {
+					return r == ',' || r == ' ' || r == '\t'
+				}) {
+					t := strings.TrimSpace(part)
+					if t == "" {
+						continue
+					}
+					info.Tags = append(info.Tags, t)
+					switch t {
+					case "with_gvisor":
+						info.HasGvisor = true
+					case "with_tailscale":
+						info.HasTailscale = true
+					}
+				}
+			}
+		}
+	}
+	if !info.TagsKnown {
+		// Upstream/mock binaries that do not print a Tags line are assumed full-featured unless detected otherwise.
+		info.HasGvisor = true
+		info.HasTailscale = true
+	}
+	return info
+}
+
+func detectCoreMeta(binPath string) coreMetaInfo {
 	binPath = strings.TrimSpace(binPath)
 	if binPath == "" {
-		return "", false
+		return coreMetaInfo{}
 	}
 	st, err := os.Stat(binPath)
 	if err != nil || st.IsDir() {
-		return "", false
+		return coreMetaInfo{}
 	}
 	coreMetaCacheMu.Lock()
 	if cached, ok := coreMetaCache[binPath]; ok && cached.modTime == st.ModTime().UnixNano() && cached.size == st.Size() {
 		coreMetaCacheMu.Unlock()
-		return cached.version, cached.unified
+		return cached.info
 	}
 	coreMetaCacheMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, _ := exec.CommandContext(ctx, binPath, "version").CombinedOutput()
-	text := string(out)
-	if strings.Contains(text, "(prismray-core)") {
-		unified = true
-	}
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if strings.HasPrefix(line, "sing-box version ") && len(fields) >= 3 {
-			version = fields[2]
-			break
-		}
-		if strings.HasPrefix(line, "Xray ") && len(fields) >= 2 {
-			version = fields[1]
-			break
-		}
-	}
+	info := parseCoreVersionOutput(string(out))
 
 	coreMetaCacheMu.Lock()
 	coreMetaCache[binPath] = cachedCoreMeta{
 		modTime: st.ModTime().UnixNano(),
 		size:    st.Size(),
-		version: version,
-		unified: unified,
+		info:    info,
 	}
 	coreMetaCacheMu.Unlock()
-	return version, unified
+	return info
+}
+
+func detectCoreVersionInfo(binPath string) (version string, unified bool) {
+	info := detectCoreMeta(binPath)
+	return info.Version, info.Unified
+}
+
+func (s *Server) isSingleCoreWebMode() bool {
+	if s.mode != authservice.ModeWeb {
+		return false
+	}
+	sbPath := strings.TrimSpace(s.SingBoxBinary())
+	if !executableFile(sbPath) {
+		return false
+	}
+	xrayPath := strings.TrimSpace(s.XrayBinary())
+	if executableFile(xrayPath) {
+		return false
+	}
+	return !s.updateSettings().Xray
 }
 
 func (s *Server) isAndroidBundledCoreMode() bool {
@@ -140,12 +194,18 @@ func (s *Server) handleEnsureCores(w http.ResponseWriter, r *http.Request) {
 
 	xrayPath, xrayErr := orch.ResolveXrayBinary()
 	if xrayErr != nil || !executableFile(xrayPath) {
-		version, binary, err := s.installCore(r.Context(), "xray", "latest", true)
-		if err != nil {
-			result["xray_error"] = err.Error()
+		if s.isSingleCoreWebMode() {
+			result["xray_skipped"] = true
+			result["single_core_mode"] = true
+			result["xray_note"] = "单核模式跳过自动下载 Xray（可按需手动安装）"
 		} else {
-			result["xray_installed"] = version
-			result["xray_binary"] = binary
+			version, binary, err := s.installCore(r.Context(), "xray", "latest", true)
+			if err != nil {
+				result["xray_error"] = err.Error()
+			} else {
+				result["xray_installed"] = version
+				result["xray_binary"] = binary
+			}
 		}
 	} else {
 		result["xray_binary"] = xrayPath
@@ -289,24 +349,27 @@ func (s *Server) handleCores(w http.ResponseWriter, r *http.Request) {
 		sbAvail := executableFile(sbPath)
 		xrayAvail := executableFile(xrayPath)
 		cronet := false
-		sbVer := ""
-		sbUnified := false
+		var sbMeta coreMetaInfo
 		if sbAvail {
 			cronet = sbcfg.CronetAvailable(sbPath)
-			sbVer, sbUnified = detectCoreVersionInfo(sbPath)
+			sbMeta = detectCoreMeta(sbPath)
 		}
 		xrayVer := ""
 		if xrayAvail {
 			xrayVer, _ = detectCoreVersionInfo(xrayPath)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"managed_by_apk": s.isAndroidBundledCoreMode(),
+			"managed_by_apk":   s.isAndroidBundledCoreMode(),
+			"single_core_mode": s.isSingleCoreWebMode(),
 			"sing_box": map[string]any{
 				"installed":        sbAvail,
 				"available":        sbAvail,
 				"binary":           sbPath,
-				"version":          sbVer,
-				"unified":          sbUnified,
+				"version":          sbMeta.Version,
+				"unified":          sbMeta.Unified,
+				"tags":             sbMeta.Tags,
+				"has_gvisor":       sbMeta.HasGvisor,
+				"has_tailscale":    sbMeta.HasTailscale,
 				"versions":         sbVersions,
 				"cronet_available": cronet,
 			},
@@ -326,15 +389,6 @@ func (s *Server) handleCores(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.coreMu.Lock()
-	defer s.coreMu.Unlock()
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	if orch.Status().Running {
-		http.Error(w, "请先停止代理和 TUN 再更换核心", http.StatusConflict)
-		return
-	}
-
 	var req struct {
 		Core          string              `json:"core"`
 		Version       string              `json:"version"`
@@ -346,12 +400,22 @@ func (s *Server) handleCores(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	s.coreMu.Lock()
+	defer s.coreMu.Unlock()
 	if req.AutoUpdate != nil && s.store != nil {
 		_ = s.store.PutSetting("core.auto_update", *req.AutoUpdate)
-		if req.Core == "" {
+		if strings.TrimSpace(req.Core) == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"auto_update": *req.AutoUpdate})
 			return
 		}
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if orch.Status().Running {
+		http.Error(w, "请先停止代理和 TUN 再更换核心", http.StatusConflict)
+		return
 	}
 
 	req.Core = strings.ToLower(strings.TrimSpace(req.Core))

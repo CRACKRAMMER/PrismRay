@@ -112,7 +112,9 @@ func (h *connectionsHub) TelemetryRates(ctx context.Context, singBoxPID int) (ra
 	if client == nil {
 		return TrafficRates{Timestamp: now.UnixMilli()}, 0, 0, false
 	}
-	snap, err := client.GetConnections(ctx)
+	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	snap, err := client.GetConnections(qctx)
 	if err != nil || snap == nil {
 		return TrafficRates{Timestamp: now.UnixMilli()}, 0, 0, false
 	}

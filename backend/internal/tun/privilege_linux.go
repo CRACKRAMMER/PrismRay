@@ -186,7 +186,7 @@ func runPrivilegedCmd(ctx context.Context, sudoPassword []byte, argv ...string) 
 }
 
 // CleanupStaleRoutes idempotently tears down leftover prismray0 TUN interface or
-// iproute2 table 2178 / rule 7000 artifacts (both IPv4 and IPv6) left behind by an unclean crash.
+// iproute2 table 2178 / auto_redirect rule artifacts (both IPv4 and IPv6) left behind by an unclean crash.
 func CleanupStaleRoutes(ctx context.Context, sudoPassword []byte) error {
 	ipBin := findAdminTool("ip")
 	if ipBin == "" {
@@ -204,21 +204,26 @@ func CleanupStaleRoutes(ctx context.Context, sudoPassword []byte) error {
 	if linkExists {
 		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, "link", "del", "prismray0")
 	}
-	if rule4Exists {
+	cleanFamily := func(flag string) {
 		for i := 0; i < 16; i++ {
-			if err := runPrivilegedCmd(ctx, sudoPassword, ipBin, "-4", "rule", "del", "table", "2178"); err != nil {
+			if err := runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "table", "2178"); err != nil {
 				break
 			}
 		}
-		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, "-4", "route", "flush", "table", "2178")
+		for i := 0; i < 4; i++ {
+			if err := runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "fwmark", "0x21782"); err != nil {
+				break
+			}
+		}
+		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "pref", "5262")
+		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "pref", "7002")
+		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "route", "flush", "table", "2178")
+	}
+	if rule4Exists {
+		cleanFamily("-4")
 	}
 	if rule6Exists {
-		for i := 0; i < 16; i++ {
-			if err := runPrivilegedCmd(ctx, sudoPassword, ipBin, "-6", "rule", "del", "table", "2178"); err != nil {
-				break
-			}
-		}
-		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, "-6", "route", "flush", "table", "2178")
+		cleanFamily("-6")
 	}
 	return nil
 }

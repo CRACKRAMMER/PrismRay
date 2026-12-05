@@ -198,7 +198,7 @@ func (s *Server) probeConfiguredDNS(ctx context.Context, name, serverSpec, domai
 		return step
 	}
 	if isDoT {
-		ips, err := queryDoT(ctx, clean, domain, proxyPort)
+		ips, err := s.queryDoT(ctx, clean, domain, proxyPort)
 		step.LatencyMS = time.Since(start).Milliseconds()
 		if err != nil {
 			step.Error = err.Error()
@@ -218,11 +218,12 @@ func (s *Server) probeConfiguredDNS(ctx context.Context, name, serverSpec, domai
 		addr = net.JoinHostPort(strings.Trim(addr, "[]"), "53")
 	}
 
+	allowLAN := s.allowLANSubscriptionFetch()
 	r := &net.Resolver{
 		PreferGo: true,
 		Dial: func(dCtx context.Context, network, _ string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 4 * time.Second}
-			return d.DialContext(dCtx, "udp", addr)
+			d := &net.Dialer{Timeout: 4 * time.Second}
+			return safeSSRFDialContextWithPolicy(d, allowLAN)(dCtx, "udp", addr)
 		},
 	}
 	ips, err := r.LookupNetIP(ctx, "ip", domain)
@@ -237,7 +238,7 @@ func (s *Server) probeConfiguredDNS(ctx context.Context, name, serverSpec, domai
 	return step
 }
 
-func queryDoT(ctx context.Context, spec, domain string, proxyPort int) ([]string, error) {
+func (s *Server) queryDoT(ctx context.Context, spec, domain string, proxyPort int) ([]string, error) {
 	wireQuery, err := buildDNSAQuery(domain)
 	if err != nil {
 		return nil, err
@@ -257,9 +258,12 @@ func queryDoT(ctx context.Context, spec, domain string, proxyPort int) ([]string
 	var rawConn net.Conn
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	if proxyPort > 0 {
-		rawConn, err = dialViaLocalHTTPProxy(ctx, dialer, proxyPort, target)
+		if err := validateFetchTargetURL(ctx, "https://"+target, s.allowLANSubscriptionFetch()); err != nil {
+			return nil, err
+		}
+		rawConn, err = dialViaLocalHTTPProxy(ctx, dialer, s.mixedProxyHost(), proxyPort, target)
 	} else {
-		rawConn, err = dialer.DialContext(ctx, "tcp", target)
+		rawConn, err = safeSSRFDialContextWithPolicy(dialer, s.allowLANSubscriptionFetch())(ctx, "tcp", target)
 	}
 	if err != nil {
 		return nil, err
@@ -299,7 +303,7 @@ func queryDoT(ctx context.Context, spec, domain string, proxyPort int) ([]string
 	return parseDNSAResponse(respBuf)
 }
 
-func dialViaLocalHTTPProxy(ctx context.Context, dialer *net.Dialer, proxyPort int, target string) (net.Conn, error) {
+func dialViaLocalHTTPProxy(ctx context.Context, dialer *net.Dialer, proxyHost string, proxyPort int, target string) (net.Conn, error) {
 	cleanTarget := strings.TrimSpace(target)
 	if cleanTarget == "" || strings.ContainsAny(cleanTarget, "\r\n\t \x00") {
 		return nil, fmt.Errorf("invalid proxy CONNECT target")
@@ -307,7 +311,11 @@ func dialViaLocalHTTPProxy(ctx context.Context, dialer *net.Dialer, proxyPort in
 	if host, port, err := net.SplitHostPort(cleanTarget); err != nil || host == "" || port == "" {
 		return nil, fmt.Errorf("invalid proxy CONNECT host:port target")
 	}
-	conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort))
+	pHost := strings.Trim(strings.TrimSpace(proxyHost), "[]")
+	if pHost == "" || pHost == "0.0.0.0" || pHost == "::" || pHost == "*" {
+		pHost = "127.0.0.1"
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(pHost, fmt.Sprint(proxyPort)))
 	if err != nil {
 		return nil, err
 	}

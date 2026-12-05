@@ -63,8 +63,16 @@ func TestLoadCreatesNestedConfigDirAndPreservesRuntimeDir(t *testing.T) {
 
 	stored := Default()
 	stored.SingBox.MixedPort = 2080
+	cfg.SingBox.MixedListen = "192.168.8.1"
+	cfg.SingBox.TProxyPort = 12345
+	cfg.SingBox.DNSListen = "127.0.0.1"
+	cfg.SingBox.DNSPort = 1053
+	cfg.SingBox.DefaultMark = 255
 	merged := MergeStored(cfg, stored)
 	if merged.RuntimeDir() != runDir {
 		t.Fatalf("MergeStored dropped runtimeDir: got %q, want %q", merged.RuntimeDir(), runDir)
+	}
+	if merged.SingBox.MixedListen != "192.168.8.1" || merged.SingBox.TProxyPort != 12345 || merged.SingBox.DNSPort != 1053 || merged.SingBox.DefaultMark != 255 {
+		t.Fatalf("MergeStored dropped router bootstrap bindings: %+v", merged.SingBox)
 	}
 }

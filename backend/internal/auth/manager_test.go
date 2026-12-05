@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/keyring"
@@ -430,5 +431,113 @@ func TestAuthHardeningDoubleEnableAndTryLockAndLockout(t *testing.T) {
 	}
 	if _, err := m.Login("StrongPass123!"); err == nil || !strings.Contains(err.Error(), "too many attempts") {
 		t.Fatalf("expected lockout after 5 bad passwords, got %v", err)
+	}
+}
+
+func TestAuthIdleLockApplianceAndPerIPRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "prismray.db")
+	applianceKey := filepath.Join(dir, ".appliance.key")
+
+	st, err := storage.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	lowMem := true
+	m, err := NewWithOptions(st, Options{
+		Mode:             ModeWeb,
+		ApplianceKeyPath: applianceKey,
+		LowMemory:        &lowMem,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Initialize("RouterPass123!", m.BootstrapToken(), false); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if m.record.KDFMemory != lowMemKDFMemory {
+		t.Fatalf("expected low-memory KDF memory %d, got %d", lowMemKDFMemory, m.record.KDFMemory)
+	}
+
+	// 1. Per-IP rate limit isolation: locking out IP A must not lock out IP B.
+	for i := 0; i < 5; i++ {
+		_, _ = m.LoginFrom("WrongPass!", "192.168.8.200")
+	}
+	if _, err := m.LoginFrom("RouterPass123!", "192.168.8.200"); err == nil || !strings.Contains(err.Error(), "too many attempts") {
+		t.Fatalf("expected IP A to be rate-limited, got %v", err)
+	}
+	tokB, err := m.LoginFrom("RouterPass123!", "192.168.8.10")
+	if err != nil || tokB == "" {
+		t.Fatalf("expected IP B login to succeed independently, got err=%v", err)
+	}
+
+	// 2. Idle auto-lock: non-touching polling does not extend lastActive; exceeding idle threshold invalidates session.
+	if err := m.SetSessionPolicy(SessionPolicy{
+		IdleLockMinutes:          5,
+		AutoStartProxyWhenLocked: true,
+		BiometricAutoPrompt:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.ValidWithActivity(tokB, false) {
+		t.Fatal("expected fresh session to be valid")
+	}
+	m.mu.Lock()
+	sess := m.sessions[tokB]
+	sess.lastActive = sess.lastActive.Add(-6 * time.Minute)
+	m.sessions[tokB] = sess
+	m.mu.Unlock()
+	if m.ValidWithActivity(tokB, false) {
+		t.Fatal("expected idle session to expire after idle_lock_minutes")
+	}
+
+	// 3. LockSession keeps vault unlocked (for running proxy) while locking UI access.
+	tokB2, err := m.LoginFrom("RouterPass123!", "192.168.8.10")
+	if err != nil || tokB2 == "" {
+		t.Fatal(err)
+	}
+	m.LockSession()
+	if _, unlocked := m.Status(); !unlocked {
+		t.Fatal("expected LockSession to keep vault unlocked so running proxy stays uninterrupted")
+	}
+	if m.ValidWithActivity(tokB2, false) {
+		t.Fatal("expected LockSession to invalidate the Web session token")
+	}
+
+	// 4. Web appliance auto-unlock writes 0600 key and unlocks DB on restart while still requiring Web login.
+	if err := m.SetApplianceAutoUnlock(true, "RouterPass123!"); err != nil {
+		t.Fatalf("SetApplianceAutoUnlock(true) failed: %v", err)
+	}
+	info, err := os.Stat(applianceKey)
+	if err != nil {
+		t.Fatalf("expected appliance key file created: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on appliance key, got %o", info.Mode().Perm())
+	}
+
+	// Re-open manager simulating router reboot.
+	st2, err := storage.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	m2, err := NewWithOptions(st2, Options{
+		Mode:             ModeWeb,
+		ApplianceKeyPath: applianceKey,
+	})
+	if err != nil {
+		t.Fatalf("reboot NewWithOptions failed: %v", err)
+	}
+	if initDone, unlocked := m2.Status(); !initDone || !unlocked {
+		t.Fatalf("expected appliance auto-unlock to unlock vault on router boot, got init=%v unlocked=%v", initDone, unlocked)
+	}
+	if !m2.ApplianceAutoUnlockEnabled() {
+		t.Fatal("expected ApplianceAutoUnlockEnabled() == true after appliance boot unlock")
+	}
+	if m2.ValidWithActivity("any-bogus-token", false) {
+		t.Fatal("expected Web UI requests to still require login after appliance boot unlock")
 	}
 }

@@ -52,6 +52,7 @@ func (s *Server) ShutdownCleanup(ctx context.Context) error {
 		androidTun.Stop()
 	}
 	s.stopHubAndFlushLedger()
+	s.stopRouterTProxyIfActive()
 	orch := s.ensureOrchestrator()
 	wasTUN := orch.Status().TUNEnabled
 	err := orch.Stop()
@@ -201,6 +202,7 @@ func (s *Server) handleTUNAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTUN(w http.ResponseWriter, r *http.Request) {
+	tunCap := s.runtimeCapabilities().TUN
 	if r.Method == http.MethodGet {
 		sbBin, _ := s.resolvePersistentSingBoxBinary()
 		priv := tun.CheckPrivilege(sbBin)
@@ -216,14 +218,16 @@ func (s *Server) handleTUN(w http.ResponseWriter, r *http.Request) {
 		}
 		tunActive := st.Running && st.TUNEnabled
 		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled":     tunActive,
-			"running":     tunActive,
-			"preferred":   rs.tunEnabled,
-			"stack":       stack,
-			"node_id":     rs.activeNodeID,
-			"group_id":    rs.activeGroupID,
-			"privilege":   priv,
-			"sudo_cached": len(s.effectiveSudoPassword()) > 0,
+			"enabled":            tunActive,
+			"running":            tunActive,
+			"preferred":          rs.tunEnabled,
+			"stack":              stack,
+			"node_id":            rs.activeNodeID,
+			"group_id":           rs.activeGroupID,
+			"privilege":          priv,
+			"sudo_cached":        len(s.effectiveSudoPassword()) > 0,
+			"supported":          tunCap.Supported,
+			"unsupported_reason": tunCap.Reason,
 		})
 		return
 	}
@@ -266,6 +270,15 @@ func (s *Server) handleTUN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !tunCap.Supported {
+		reason := tunCap.Reason
+		if reason == "" {
+			reason = "当前运行环境不支持 TUN 模式"
+		}
+		http.Error(w, reason, http.StatusBadRequest)
+		return
+	}
+
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -291,6 +304,12 @@ func (s *Server) handleTUN(w http.ResponseWriter, r *http.Request) {
 	if targetNodeID == "" && targetGroupID == "" {
 		targetNodeID = rs.activeNodeID
 		targetGroupID = rs.activeGroupID
+	} else if targetGroupID != "" && targetNodeID != "" {
+		if rs.activeGroupID == targetGroupID {
+			targetNodeID = ""
+		} else {
+			targetGroupID = ""
+		}
 	}
 
 	st, err := s.reconcileRuntime(r.Context(), targetNodeID, targetGroupID, true)

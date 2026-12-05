@@ -12,12 +12,15 @@ import (
 
 func (s *Server) proxyManager() *systemproxy.Manager {
 	dir := ""
-	if s.cfg != nil {
-		dir = s.cfg.RuntimeDir()
+	if cfg := s.configSnapshot(); cfg != nil {
+		dir = cfg.RuntimeDir()
 	} else if s.store != nil {
 		dir = filepath.Dir(s.store.Path())
 	}
-	return &systemproxy.Manager{Path: filepath.Join(dir, "system-proxy.json")}
+	return &systemproxy.Manager{
+		Path: filepath.Join(dir, "system-proxy.json"),
+		Host: s.mixedProxyHost(),
+	}
 }
 
 // RestoreSystemProxy restores saved OS proxy settings if enabled earlier.
@@ -27,11 +30,14 @@ func (s *Server) RestoreSystemProxy() error {
 
 func (s *Server) handleSystemProxy(w http.ResponseWriter, r *http.Request) {
 	m := s.proxyManager()
+	caps := s.runtimeCapabilities().SystemProxy
 	if r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled":    m.Active(),
-			"remembered": s.runtimeState().systemProxyWanted,
-			"port":       s.ensureOrchestrator().Status().MixedPort,
+			"enabled":            m.Active(),
+			"remembered":         s.runtimeState().systemProxyWanted,
+			"port":               s.ensureOrchestrator().Status().MixedPort,
+			"supported":          caps.Supported,
+			"unsupported_reason": caps.Reason,
 		})
 		return
 	}
@@ -50,6 +56,14 @@ func (s *Server) handleSystemProxy(w http.ResponseWriter, r *http.Request) {
 
 	var err error
 	if req.Enabled {
+		if !caps.Supported {
+			reason := caps.Reason
+			if reason == "" {
+				reason = "当前运行环境不支持系统代理"
+			}
+			http.Error(w, reason, http.StatusBadRequest)
+			return
+		}
 		s.opMu.Lock()
 		st := s.ensureOrchestrator().Status()
 		if !st.Running && s.store != nil && len(s.store.List()) > 0 {

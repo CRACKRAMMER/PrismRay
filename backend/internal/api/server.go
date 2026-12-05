@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,68 +30,72 @@ import (
 
 // Server serves the PrismRay control-plane HTTP and WebSocket API.
 type Server struct {
-	auth                  *authservice.Manager
-	web                   http.Handler
-	webRoot               *os.Root
-	stateMu               sync.RWMutex
-	listenerHealth        string
-	httpMu                sync.Mutex
-	httpServer            *http.Server
-	wantRunning           bool
-	lastHealth            time.Time
-	coreMu                sync.Mutex
-	lastCoreCheck         time.Time
-	token                 string
-	desktop               bool
-	mode                  string
-	ipcPath               string
-	settingsPath          string
-	singBoxBinary         string
-	xrayBinary            string
-	protectPath           string
-	ownerPath             string
-	tunStack              string
-	opMu                  sync.Mutex
-	orchMu                sync.Mutex
-	orch                  *orchestrator.Orchestrator
-	androidVPNMu          sync.Mutex
-	androidVPN            *androidvpn.Manager
-	androidTun            *androidvpn.TunBridge
-	androidTrafficMu      sync.Mutex
-	androidTrafficPID     int
-	androidTrafficTracker *trafficSplitTracker
-	connHubMu             sync.Mutex
-	connHub               *connectionsHub
-	ledgerMu              sync.Mutex
-	trafficLedger         *trafficLedger
-	activeNodeID          string
-	activeGroupID         string
-	activeProfileID       string
-	tunEnabled            bool
-	systemProxyWanted     bool
-	cachedRoutingMode     string
-	allowLANFetch         atomic.Bool
-	ksMu                  sync.RWMutex
-	intendedActiveTag     string
-	killSwitchTripped     bool
-	killSwitchFailures    int
-	killSwitchReason      string
-	lastKillSwitchCheck   time.Time
-	ruleSetSyncMu         sync.Mutex
-	lastRuleSetCheck      time.Time
-	autoSyncedRuleSets    atomic.Bool
-	failMu                sync.Mutex
-	nodeFailTimes         map[string][]time.Time
-	nodeFastProbeAt       map[string]time.Time
-	subBackoffMu          sync.Mutex
-	subBackoff            map[string]subRetryState
-	bioMu                 sync.Mutex
-	bioHMACKey            []byte
-	bioChallenges         map[string]time.Time
-	pm                    *process.Manager
-	store                 *storage.Store
-	stats                 *stats.Client
-	cfg                   *appconfig.Config
+	auth                    *authservice.Manager
+	web                     http.Handler
+	webRoot                 *os.Root
+	stateMu                 sync.RWMutex
+	listenerHealth          string
+	httpMu                  sync.Mutex
+	httpServer              *http.Server
+	wantRunning             bool
+	lastHealth              time.Time
+	coreMu                  sync.Mutex
+	lastCoreCheck           time.Time
+	token                   string
+	desktop                 bool
+	mode                    string
+	ipcPath                 string
+	settingsPath            string
+	singBoxBinary           string
+	xrayBinary              string
+	protectPath             string
+	ownerPath               string
+	tunStack                string
+	opMu                    sync.Mutex
+	orchMu                  sync.Mutex
+	orch                    *orchestrator.Orchestrator
+	androidVPNMu            sync.Mutex
+	androidVPN              *androidvpn.Manager
+	androidTun              *androidvpn.TunBridge
+	androidNetIfFingerprint string
+	androidTrafficMu        sync.Mutex
+	androidTrafficPID       int
+	androidTrafficTracker   *trafficSplitTracker
+	connHubMu               sync.Mutex
+	connHub                 *connectionsHub
+	ledgerMu                sync.Mutex
+	trafficLedger           *trafficLedger
+	activeNodeID            string
+	activeGroupID           string
+	activeProfileID         string
+	tunEnabled              bool
+	systemProxyWanted       bool
+	cachedRoutingMode       string
+	allowLANFetch           atomic.Bool
+	ksMu                    sync.RWMutex
+	intendedActiveTag       string
+	killSwitchTripped       bool
+	killSwitchFailures      int
+	killSwitchReason        string
+	lastKillSwitchCheck     time.Time
+	ruleSetSyncMu           sync.Mutex
+	lastRuleSetCheck        time.Time
+	autoSyncedRuleSets      atomic.Bool
+	failMu                  sync.Mutex
+	nodeFailTimes           map[string][]time.Time
+	nodeFastProbeAt         map[string]time.Time
+	subBackoffMu            sync.Mutex
+	subBackoff              map[string]subRetryState
+	bioMu                   sync.Mutex
+	bioHMACKey              []byte
+	bioChallenges           map[string]time.Time
+	cfgMu                   sync.RWMutex
+	runtimeOrigins          []string
+	baseCtx                 context.Context
+	pm                      *process.Manager
+	store                   *storage.Store
+	stats                   *stats.Client
+	cfg                     *appconfig.Config
 }
 
 type subRetryState struct {
@@ -171,6 +174,49 @@ func NewServer(pm *process.Manager, store *storage.Store, statsClient *stats.Cli
 
 func (s *Server) SetAuth(auth *authservice.Manager) { s.auth = auth }
 
+// SetLifecycleContext binds the server shutdown context for background tasks such as RestoreLastSession.
+func (s *Server) SetLifecycleContext(ctx context.Context) {
+	s.cfgMu.Lock()
+	s.baseCtx = ctx
+	s.cfgMu.Unlock()
+}
+
+func (s *Server) lifecycleCtx() context.Context {
+	s.cfgMu.RLock()
+	ctx := s.baseCtx
+	s.cfgMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (s *Server) configSnapshot() *appconfig.Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.cfg == nil {
+		return nil
+	}
+	cp := *s.cfg
+	cp.Server.AllowedOrigins = append([]string(nil), s.cfg.Server.AllowedOrigins...)
+	return &cp
+}
+
+func (s *Server) allowedOriginsList() []string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	var out []string
+	if s.cfg != nil {
+		for _, o := range s.cfg.Server.AllowedOrigins {
+			out = appendUniqueOrigin(out, o)
+		}
+	}
+	for _, o := range s.runtimeOrigins {
+		out = appendUniqueOrigin(out, o)
+	}
+	return out
+}
+
 // SetBiometricHMACKey configures the process-private HMAC secret shared with the Tauri parent
 // for verifying Desktop OS biometric authentication challenges.
 func (s *Server) SetBiometricHMACKey(key []byte) {
@@ -183,15 +229,18 @@ func (s *Server) SetBiometricHMACKey(key []byte) {
 	s.bioHMACKey = append([]byte(nil), key...)
 }
 
-func corsMiddleware(next http.Handler, allowedOrigins []string) http.Handler {
-	allowed := make(map[string]struct{}, len(allowedOrigins))
-	for _, o := range allowedOrigins {
-		allowed[o] = struct{}{}
-	}
+func corsMiddleware(next http.Handler, allowedOriginsFn func() []string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if _, ok := allowed[origin]; !ok {
+			allowed := false
+			for _, o := range allowedOriginsFn() {
+				if o == origin {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
 				http.Error(w, "origin not allowed", http.StatusForbidden)
 				return
 			}
@@ -199,7 +248,7 @@ func corsMiddleware(next http.Handler, allowedOrigins []string) http.Handler {
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Backup-Passphrase")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Backup-Passphrase, X-PrismRay-CSRF")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -207,6 +256,33 @@ func corsMiddleware(next http.Handler, allowedOrigins []string) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// isBackgroundPollingRoute returns true for periodic read-only telemetry/status endpoints
+// that must NOT refresh the user idle auto-lock timer.
+func isBackgroundPollingRoute(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	switch r.URL.Path {
+	case "/api/process/status",
+		"/api/traffic",
+		"/api/traffic/history",
+		"/api/logs",
+		"/api/connections",
+		"/api/tailscale",
+		"/api/tailscale/taildrop/inbox",
+		"/api/tun",
+		"/api/tun/privilege",
+		"/api/system-proxy",
+		"/api/auth/status",
+		"/api/router/tproxy",
+		"/api/vpn/android/status",
+		"/api/vpn/android/telemetry":
+		return true
+	default:
+		return false
+	}
 }
 
 // Handler returns the authenticated HTTP multiplexer with CORS protection.
@@ -251,6 +327,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/autostart", s.handleAutostart)
 	mux.HandleFunc("GET /api/settings", s.handleSettings)
 	mux.HandleFunc("PUT /api/settings", s.handleSettings)
+	mux.HandleFunc("GET /api/network/interfaces", s.handleNetworkInterfaces)
+	mux.HandleFunc("GET /api/router/tproxy", s.handleRouterTProxy)
+	mux.HandleFunc("PUT /api/router/tproxy", s.handleRouterTProxy)
+	mux.HandleFunc("POST /api/router/tproxy/toggle", s.handleRouterTProxyToggle)
+	mux.HandleFunc("POST /api/router/tproxy/reload", s.handleRouterTProxyReload)
+	mux.HandleFunc("POST /api/router/tproxy/hwnat", s.handleRouterTProxyHWNAT)
 	mux.HandleFunc("GET /api/export", s.handleExport)
 	mux.HandleFunc("POST /api/restore", s.handleRestore)
 	mux.HandleFunc("GET /api/diagnostics", s.handleDiagnostics)
@@ -351,7 +433,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("POST /api/auth/lock", s.handleAuthLock)
+	mux.HandleFunc("POST /api/auth/lock-session", s.handleAuthLockSession)
+	mux.HandleFunc("POST /api/auth/activity", s.handleAuthActivity)
 	mux.HandleFunc("POST /api/auth/password-lock", s.handlePasswordLock)
+	mux.HandleFunc("POST /api/auth/appliance-autounlock", s.handleApplianceAutoUnlock)
 	mux.HandleFunc("POST /api/auth/biometric", s.handleBiometricConfig)
 	mux.HandleFunc("POST /api/auth/biometric-challenge", s.handleBiometricChallenge)
 	mux.HandleFunc("POST /api/auth/biometric-unlock", s.handleBiometricUnlock)
@@ -359,23 +444,30 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/auth/sudo-cache", s.handleSudoCache)
 	mux.HandleFunc("GET /api/security/policy", s.handleSecurityPolicy)
 	mux.HandleFunc("PUT /api/security/policy", s.handleSecurityPolicy)
+	mux.HandleFunc("GET /api/security/session-policy", s.handleSessionPolicy)
+	mux.HandleFunc("PUT /api/security/session-policy", s.handleSessionPolicy)
 
 	auth := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		trustedDesktop := false
-		if s.token != "" {
-			token := r.Header.Get("Authorization")
-			if token == "" && (r.URL.Path == "/api/logs" || r.URL.Path == "/api/traffic" || r.URL.Path == "/api/connections") {
-				token = "Bearer " + r.URL.Query().Get("token")
-			}
-			trustedDesktop = subtle.ConstantTimeCompare([]byte(token), []byte("Bearer "+s.token)) == 1
-		}
+		trustedDesktop := s.desktopTrustedRequest(r)
 		isLocalIPCMode := s.token != ""
+		// Defense-in-depth against cross-port same-host CSRF on HTTP LAN routers:
+		// Any browser/cookie mutating request in Web mode must present X-PrismRay-CSRF: 1.
+		if s.auth != nil && !isLocalIPCMode && strings.HasPrefix(r.URL.Path, "/api/") &&
+			(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+			_, cookieErr := r.Cookie(sessionCookie)
+			if cookieErr == nil || r.Header.Get("Origin") != "" || r.Header.Get("Referer") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
+				if r.Header.Get("X-PrismRay-CSRF") != "1" {
+					http.Error(w, "missing CSRF confirmation header", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		isBiometricAuthRoute := r.URL.Path == "/api/auth/biometric-challenge" || r.URL.Path == "/api/auth/biometric-unlock"
 		isPublicAuthRoute := r.URL.Path == "/api/auth/status" ||
 			((r.URL.Path == "/api/auth/initialize" ||
 				r.URL.Path == "/api/auth/login" ||
-				r.URL.Path == "/api/auth/logout" ||
-				r.URL.Path == "/api/auth/biometric-challenge" ||
-				r.URL.Path == "/api/auth/biometric-unlock") && (!isLocalIPCMode || trustedDesktop))
+				r.URL.Path == "/api/auth/logout") && (!isLocalIPCMode || trustedDesktop)) ||
+			(isBiometricAuthRoute && isLocalIPCMode && trustedDesktop)
 		if !strings.HasPrefix(r.URL.Path, "/api/") || isPublicAuthRoute {
 			if r.Body != nil && strings.HasPrefix(r.URL.Path, "/api/auth/") {
 				// Bound unauthenticated/pre-unlock auth request bodies strictly to 64 KiB.
@@ -394,8 +486,12 @@ func (s *Server) Handler() http.Handler {
 				http.Error(w, "configuration is locked", http.StatusLocked)
 				return
 			}
-			if !trustedDesktop {
-				if !s.requestAuthenticated(r) {
+			// Android native VpnService & widget background IPC callbacks must keep operating even while the UI screen is locked.
+			isAndroidRuntime := s.mode == authservice.ModeAndroid || s.auth.Mode() == authservice.ModeAndroid
+			allowAndroidBg := trustedDesktop && (strings.HasPrefix(r.URL.Path, "/api/vpn/android/") ||
+				(isAndroidRuntime && r.Method == http.MethodGet && r.URL.Path == "/api/process/status"))
+			if !allowAndroidBg {
+				if !s.requestAuthenticatedWithActivity(r, !isBackgroundPollingRoute(r)) {
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
@@ -407,7 +503,7 @@ func (s *Server) Handler() http.Handler {
 		if r.Body != nil && strings.HasPrefix(r.URL.Path, "/api/") {
 			var maxBytes int64 = 2 << 20
 			switch r.URL.Path {
-			case "/api/backup", "/api/restore":
+			case "/api/backup", "/api/backup/merge", "/api/restore":
 				maxBytes = 16 << 20
 			case "/api/tailscale/taildrop/send":
 				maxBytes = 512 << 20
@@ -418,11 +514,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	allowedOrigins := []string{}
-	if s.cfg != nil {
-		allowedOrigins = s.cfg.Server.AllowedOrigins
-	}
-	return corsMiddleware(auth, allowedOrigins)
+	return corsMiddleware(auth, s.allowedOriginsList)
 }
 
 const securityAllowLANFetchSettingKey = "security.allow_lan_subscription_fetch"
@@ -603,6 +695,10 @@ func isBlockedSSRFHost(host string, allowPrivateLAN bool) bool {
 }
 
 func validateFetchTargetURL(ctx context.Context, rawURL string, allowPrivateLAN bool) error {
+	return validateFetchTargetURLWithOptions(ctx, rawURL, allowPrivateLAN, false)
+}
+
+func validateFetchTargetURLWithOptions(ctx context.Context, rawURL string, allowPrivateLAN, skipLocalDNS bool) error {
 	u, err := url.ParseRequestURI(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
 		return fmt.Errorf("%w: invalid http(s) target url", errSSRFBlocked)
@@ -616,6 +712,11 @@ func validateFetchTargetURL(ctx context.Context, rawURL string, allowPrivateLAN 
 	}
 	if isBlockedSSRFHost(host, allowPrivateLAN) {
 		return fmt.Errorf("%w: forbidden host %s", errSSRFBlocked, host)
+	}
+	if skipLocalDNS {
+		// Proxied requests resolve DNS inside sing-box (which enforces loopback/link-local/IMDS reject rules),
+		// avoiding OS/ISP DNS leaks and false positives from GFW-poisoned local DNS answers.
+		return nil
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -660,8 +761,13 @@ func safeSSRFDialContextWithPolicy(dialer *net.Dialer, allowPrivateLAN bool) fun
 		}
 		var allowed []netip.Addr
 		for _, ip := range ips {
+			uip := ip.Unmap()
+			if fakeIPv4Prefix.Contains(uip) || fakeIPv6Prefix.Contains(uip) {
+				// Do not classify TUN-synthesized FakeIPs as SSRF so callers fall back cleanly to safeProxyHTTPClient.
+				return nil, fmt.Errorf("direct dial skipped for TUN FakeIP %s (%s)", uip.String(), host)
+			}
 			if isBlockedSSRFIpWithPolicy(ip, allowPrivateLAN) {
-				return nil, fmt.Errorf("%w: resolved address %s for host %s", errSSRFBlocked, ip.Unmap().String(), host)
+				return nil, fmt.Errorf("%w: resolved address %s for host %s", errSSRFBlocked, uip.String(), host)
 			}
 			allowed = append(allowed, ip)
 		}
@@ -713,7 +819,7 @@ func (t *ssrfGuardTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("%w: missing request url", errSSRFBlocked)
 	}
-	if err := validateFetchTargetURL(req.Context(), req.URL.String(), t.allowPrivateLAN); err != nil {
+	if err := validateFetchTargetURLWithOptions(req.Context(), req.URL.String(), t.allowPrivateLAN, true); err != nil {
 		return nil, err
 	}
 	return t.base.RoundTrip(req)
@@ -725,16 +831,43 @@ func (t *ssrfGuardTransport) CloseIdleConnections() {
 	}
 }
 
-func safeProxyHTTPClientWithPolicy(timeout time.Duration, proxyPort int, allowPrivateLAN bool) *http.Client {
+func (s *Server) mixedProxyHost() string {
+	if cfg := s.configSnapshot(); cfg != nil {
+		h := strings.Trim(strings.TrimSpace(cfg.SingBox.MixedListen), "[]")
+		if h != "" && h != "0.0.0.0" && h != "::" && h != "*" {
+			return h
+		}
+	}
+	return "127.0.0.1"
+}
+
+func safeProxyHTTPClientWithHostAndPolicy(timeout time.Duration, proxyHost string, proxyPort int, allowPrivateLAN bool) *http.Client {
 	client := safeHTTPClientWithPolicy(timeout, allowPrivateLAN)
 	if proxyPort > 0 {
-		if proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
+		host := strings.Trim(strings.TrimSpace(proxyHost), "[]")
+		if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+			host = "127.0.0.1"
+		}
+		if proxyURL, err := url.Parse("http://" + net.JoinHostPort(host, fmt.Sprint(proxyPort))); err == nil {
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.Proxy = http.ProxyURL(proxyURL)
 			client.Transport = &ssrfGuardTransport{base: tr, allowPrivateLAN: allowPrivateLAN}
+			client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("too many redirects")
+				}
+				if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+					return fmt.Errorf("unsupported redirect scheme")
+				}
+				return validateFetchTargetURLWithOptions(req.Context(), req.URL.String(), allowPrivateLAN, true)
+			}
 		}
 	}
 	return client
+}
+
+func safeProxyHTTPClientWithPolicy(timeout time.Duration, proxyPort int, allowPrivateLAN bool) *http.Client {
+	return safeProxyHTTPClientWithHostAndPolicy(timeout, "127.0.0.1", proxyPort, allowPrivateLAN)
 }
 
 func closeClientIdleConnections(c *http.Client) {
@@ -751,13 +884,34 @@ func (s *Server) safeHTTPClient(timeout time.Duration) *http.Client {
 }
 
 func (s *Server) safeProxyHTTPClient(timeout time.Duration, proxyPort int) *http.Client {
-	return safeProxyHTTPClientWithPolicy(timeout, proxyPort, s.allowLANSubscriptionFetch())
+	return safeProxyHTTPClientWithHostAndPolicy(timeout, s.mixedProxyHost(), proxyPort, s.allowLANSubscriptionFetch())
+}
+
+// subscriptionHTTPClient strictly enforces proxy routing for subscription fetches:
+// when the proxy core is running and routing mode is not "direct", requests ONLY use
+// the local Mixed proxy (no direct fallback leak); otherwise they use the direct SSRF-safe client.
+func (s *Server) subscriptionHTTPClient(timeout time.Duration) (*http.Client, bool) {
+	st := s.ensureOrchestrator().Status()
+	mode := "rule"
+	if p, err := s.routingProfile(); err == nil && strings.TrimSpace(p.Mode) != "" {
+		mode = strings.ToLower(strings.TrimSpace(p.Mode))
+	}
+	return s.subscriptionHTTPClientForState(timeout, st.Running, st.MixedPort, mode)
+}
+
+func (s *Server) subscriptionHTTPClientForState(timeout time.Duration, running bool, mixedPort int, routingMode string) (*http.Client, bool) {
+	if running && mixedPort > 0 && strings.ToLower(strings.TrimSpace(routingMode)) != "direct" {
+		return s.safeProxyHTTPClient(timeout, mixedPort), true
+	}
+	return s.safeHTTPClient(timeout), false
 }
 
 // Start binds the HTTP server and emits desktop/android IPC discovery metadata if configured.
 func (s *Server) Start(addr string) error {
-	if addr == "" && s.cfg != nil {
-		addr = fmt.Sprintf("%s:%d", s.cfg.Server.Host, s.cfg.Server.Port)
+	if addr == "" {
+		if cfg := s.configSnapshot(); cfg != nil {
+			addr = cfg.ListenAddr()
+		}
 	}
 	server := &http.Server{
 		Addr:              addr,

@@ -209,6 +209,53 @@ func TestAndroidVPNRoutesLifecycle(t *testing.T) {
 	}
 }
 
+func TestAndroidVPNDNSDeduplicatesUnchangedInterfaces(t *testing.T) {
+	s := testServer(t, "")
+	s.ensureOrchestrator()
+	// Simulate an active Android sing-box runtime status so POST /api/vpn/android/dns exercises change detection.
+	snap1 := `{"servers":["223.5.5.5"],"interfaces":[{"name":"wlan0","index":2,"mtu":1500,"type":"wifi","addresses":["192.168.1.42/24"],"gateways":["192.168.1.1"],"dns_servers":["223.5.5.5"],"is_default":true}]}`
+	res1 := request(s, http.MethodPost, "/api/vpn/android/dns", snap1)
+	if res1.Code != http.StatusOK {
+		t.Fatalf("first POST /api/vpn/android/dns failed: %d %s", res1.Code, res1.Body.String())
+	}
+	var body1 map[string]any
+	_ = json.Unmarshal(res1.Body.Bytes(), &body1)
+	if _, ok := body1["network_changed"]; !ok {
+		t.Fatalf("expected network_changed field in response: %+v", body1)
+	}
+
+	// Same interface/addresses/gateways with shifted index & dns_servers must report network_changed=false.
+	snapDup := `{"servers":["8.8.8.8"],"interfaces":[{"name":"wlan0","index":7,"mtu":1500,"type":"wifi","addresses":["192.168.1.42/24"],"gateways":["192.168.1.1"],"dns_servers":["8.8.8.8"],"is_default":true}]}`
+	resDup := request(s, http.MethodPost, "/api/vpn/android/dns", snapDup)
+	if resDup.Code != http.StatusOK {
+		t.Fatalf("duplicate POST /api/vpn/android/dns failed: %d %s", resDup.Code, resDup.Body.String())
+	}
+	var bodyDup map[string]any
+	_ = json.Unmarshal(resDup.Body.Bytes(), &bodyDup)
+	if changed, _ := bodyDup["network_changed"].(bool); changed {
+		t.Fatalf("expected network_changed=false for identical interface snapshot, got %+v", bodyDup)
+	}
+
+	// Genuine IP/interface switch must report network_changed=true.
+	snap2 := `{"servers":["119.29.29.29"],"interfaces":[{"name":"rmnet0","index":8,"mtu":1500,"type":"cellular","addresses":["10.88.1.2/24"],"gateways":["10.88.1.1"],"dns_servers":["119.29.29.29"],"is_default":true}]}`
+	res2 := request(s, http.MethodPost, "/api/vpn/android/dns", snap2)
+	if res2.Code != http.StatusOK {
+		t.Fatalf("changed POST /api/vpn/android/dns failed: %d %s", res2.Code, res2.Body.String())
+	}
+	var body2 map[string]any
+	_ = json.Unmarshal(res2.Body.Bytes(), &body2)
+	if changed, _ := body2["network_changed"].(bool); !changed {
+		t.Fatalf("expected network_changed=true after interface switch, got %+v", body2)
+	}
+
+	// Resetting VPN clears cached fingerprint so a subsequent snapshot with the old IP starts fresh.
+	_ = request(s, http.MethodPost, "/api/vpn/android/stop", "")
+	resAfterStop := request(s, http.MethodPost, "/api/vpn/android/dns", snapDup)
+	if resAfterStop.Code != http.StatusOK {
+		t.Fatalf("post-stop POST /api/vpn/android/dns failed: %d", resAfterStop.Code)
+	}
+}
+
 func TestMergeBackupPreservesExistingAndAcceptsStandaloneRouting(t *testing.T) {
 	s := testServer(t, "")
 	if err := s.store.Add(&config.Node{
@@ -816,5 +863,73 @@ func TestGroupDetourSelectiveBackupAndBiometricAPI(t *testing.T) {
 	}
 	if len(parsed.Groups) != 0 || parsed.Preferences != nil {
 		t.Fatalf("expected groups & preferences excluded when not requested, got groups=%d prefs=%v", len(parsed.Groups), parsed.Preferences)
+	}
+}
+
+func TestAndroidVPNTelemetryActiveLabelSwitchesCleanly(t *testing.T) {
+	s := testServer(t, "")
+	for _, body := range []string{
+		`{"id":"n-tokyo","name":"Tokyo","protocol":"vless","address":"tokyo.example.com","port":443,"uuid":"11111111-1111-1111-1111-111111111111","network":"tcp","security":"tls"}`,
+		`{"id":"n-sg","name":"Singapore","protocol":"vless","address":"sg.example.com","port":443,"uuid":"22222222-2222-2222-2222-222222222222","network":"tcp","security":"tls"}`,
+	} {
+		if res := request(s, http.MethodPost, "/api/nodes", body); res.Code != http.StatusOK {
+			t.Fatalf("seed node failed: %d %s", res.Code, res.Body.String())
+		}
+	}
+	if res := request(s, http.MethodPost, "/api/groups", `{"id":"g-main","name":"MainGroup","strategy":"selector","node_ids":["n-tokyo","n-sg"],"selected_node_id":"n-tokyo"}`); res.Code != http.StatusOK {
+		t.Fatalf("seed group failed: %d %s", res.Code, res.Body.String())
+	}
+
+	readLabel := func() string {
+		res := request(s, http.MethodGet, "/api/vpn/android/telemetry?include_traffic=0", "")
+		if res.Code != http.StatusOK {
+			t.Fatalf("telemetry failed: %d %s", res.Code, res.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		label, _ := payload["active_label"].(string)
+		return label
+	}
+
+	s.setActiveTarget("", "g-main")
+	if got := readLabel(); got != "MainGroup → Tokyo" {
+		t.Fatalf("expected group label 'MainGroup → Tokyo', got %q", got)
+	}
+
+	// Switching to a direct node must update active_label cleanly without leaking prior group state.
+	s.setActiveTarget("n-sg", "")
+	if got := readLabel(); got != "Singapore" {
+		t.Fatalf("expected node label 'Singapore', got %q", got)
+	}
+}
+
+func TestConnectPreservesSavedPolicyGroupWhenLegacyFallbackNodeSent(t *testing.T) {
+	s := testServer(t, "")
+	for _, body := range []string{
+		`{"id":"n-1","name":"Node1","protocol":"vless","address":"198.51.100.1","port":443,"uuid":"11111111-1111-1111-1111-111111111111","network":"tcp","security":"tls"}`,
+		`{"id":"n-2","name":"Node2","protocol":"vless","address":"198.51.100.2","port":443,"uuid":"22222222-2222-2222-2222-222222222222","network":"tcp","security":"tls"}`,
+	} {
+		if res := request(s, http.MethodPost, "/api/nodes", body); res.Code != http.StatusOK {
+			t.Fatalf("seed node failed: %d %s", res.Code, res.Body.String())
+		}
+	}
+	if res := request(s, http.MethodPost, "/api/groups", `{"id":"g-saved","name":"SavedGroup","strategy":"selector","node_ids":["n-1","n-2"],"selected_node_id":"n-2"}`); res.Code != http.StatusOK {
+		t.Fatalf("seed group failed: %d %s", res.Code, res.Body.String())
+	}
+
+	s.persistRuntimeSelection("", "g-saved", false)
+	// Connect with both saved group_id and accidental fallback node_id must keep g-saved.
+	res := request(s, http.MethodPost, "/api/process/connect", `{"node_id":"n-1","group_id":"g-saved"}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("connect failed: %d %s", res.Code, res.Body.String())
+	}
+	var st map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st["active_group_id"] != "g-saved" || st["active_node_id"] != "" {
+		t.Fatalf("expected saved group g-saved preserved without node_id overwrite, got group=%v node=%v", st["active_group_id"], st["active_node_id"])
 	}
 }

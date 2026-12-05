@@ -248,16 +248,22 @@ func extractZipBinary(archivePath, destination, expectedBinary string) error {
 }
 
 func writeExtractedBinary(src io.Reader, destination string) error {
-	_ = os.Remove(destination)
-	out, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	dir := filepath.Dir(destination)
+	tmp, err := os.CreateTemp(dir, ".sing-box-stage-*")
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(out, io.LimitReader(src, 128<<20))
-	closeErr := out.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(destination)
-		return fmt.Errorf("extract sing-box: %v %v", copyErr, closeErr)
+	tmpPath := tmp.Name()
+	_, copyErr := io.Copy(tmp, io.LimitReader(src, 128<<20))
+	chmodErr := tmp.Chmod(0755)
+	closeErr := tmp.Close()
+	if copyErr != nil || chmodErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("extract sing-box: %v %v %v", copyErr, chmodErr, closeErr)
+	}
+	if err := os.Rename(tmpPath, destination); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	return nil
 }

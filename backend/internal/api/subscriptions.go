@@ -402,34 +402,18 @@ func (s *Server) refreshSubscriptionWithDiff(ctx context.Context, v *Subscriptio
 	}
 
 	allowLAN := s.allowLANSubscriptionFetch()
-	if err := validateFetchTargetURL(ctx, v.URL, allowLAN); err != nil {
+	client, viaProxy := s.subscriptionHTTPClient(20 * time.Second)
+	defer closeClientIdleConnections(client)
+	if err := validateFetchTargetURLWithOptions(ctx, v.URL, allowLAN, viaProxy); err != nil {
 		return nil, err
 	}
 
-	client := s.safeHTTPClient(20 * time.Second)
-	defer closeClientIdleConnections(client)
-	doFetch := func(c *http.Client) (*http.Response, error) {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, v.URL, nil)
-		if reqErr != nil {
-			return nil, reqErr
-		}
-		req.Header.Set("User-Agent", "PrismRay/1.1.0")
-		return c.Do(req)
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, v.URL, nil)
+	if reqErr != nil {
+		return nil, reqErr
 	}
-	resp, err := doFetch(client)
-	if err != nil && !errors.Is(err, errSSRFBlocked) {
-		// If direct fetch failed for non-SSRF reasons and the proxy core is running locally,
-		// retry via the local mixed port with redirect SSRF validation preserved.
-		if st := s.ensureOrchestrator().Status(); st.Running && st.MixedPort > 0 {
-			proxied := s.safeProxyHTTPClient(20*time.Second, st.MixedPort)
-			defer closeClientIdleConnections(proxied)
-			if pResp, pErr := doFetch(proxied); pErr == nil {
-				resp, err = pResp, nil
-			} else if errors.Is(pErr, errSSRFBlocked) {
-				err = pErr
-			}
-		}
-	}
+	req.Header.Set("User-Agent", "PrismRay/"+AppVersion)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -761,6 +745,11 @@ func (s *Server) RunMaintenance(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Fail-Open belt-and-suspenders guard: if sing-box is down on a router appliance,
+			// ensure TPROXY iptables & dnsmasq drop-in are never left stale even while vault is locked.
+			if !s.ensureOrchestrator().Status().Running {
+				s.stopRouterTProxyIfActive()
+			}
 			if s.isVaultLocked() {
 				continue
 			}

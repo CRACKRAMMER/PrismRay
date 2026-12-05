@@ -63,7 +63,15 @@ type ApplyInput struct {
 	RuleSets            []ruleset.RuleSetSpec
 	ActiveNodeID        string
 	ActiveGroupID       string
+	MixedListen         string
 	MixedPort           int
+	DefaultInterface    string
+	TProxyListen        string
+	TProxyPort          int
+	RouterTUNStack      string
+	DNSListen           string
+	DNSPort             int
+	DefaultMark         uint32
 	ClashAPIPort        int
 	ClashAPISecret      string
 	EnableTUN           bool
@@ -300,6 +308,7 @@ type Orchestrator struct {
 	logCount          int
 	logSeq            atomic.Uint64
 	subscribers       map[uint64]chan LogEntry
+	unexpectedExitFn  func(core string)
 	subSeq            atomic.Uint64
 	secretsMu         sync.RWMutex
 	secrets           []string
@@ -644,7 +653,15 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		RuleSets:              in.RuleSets,
 		ActiveNodeID:          in.ActiveNodeID,
 		ActiveGroupID:         in.ActiveGroupID,
+		MixedListen:           in.MixedListen,
 		MixedPort:             in.MixedPort,
+		DefaultInterface:      in.DefaultInterface,
+		TProxyListen:          in.TProxyListen,
+		TProxyPort:            in.TProxyPort,
+		RouterTUNStack:        in.RouterTUNStack,
+		DNSListen:             in.DNSListen,
+		DNSPort:               in.DNSPort,
+		DefaultMark:           in.DefaultMark,
 		ClashAPIPort:          in.ClashAPIPort,
 		ClashAPISecret:        in.ClashAPISecret,
 		EnableTUN:             in.EnableTUN,
@@ -765,17 +782,22 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 			}
 		}
 	}
+	var bootStderr stderrTail
+	onSingBoxLine := func(line string) {
+		bootStderr.Add(line)
+		o.AppendLog("sing-box", "", line)
+	}
 	if useSudo {
 		// Pass non-secret paths & addr via env wrapper when elevating with sudo.
 		if len(sbExtraEnv) > 0 {
 			sudoArgs := append([]string{}, sbExtraEnv...)
 			sudoArgs = append(sudoArgs, sbBin, "run", "-c", sbCfgPath)
-			sbProc, err = o.startProcessWithSudo("sing-box", "/usr/bin/env", sudoArgs, in.SudoPassword)
+			sbProc, err = o.startProcessWithSudoHook("sing-box", "/usr/bin/env", sudoArgs, in.SudoPassword, onSingBoxLine)
 		} else {
-			sbProc, err = o.startProcessWithSudo("sing-box", sbBin, []string{"run", "-c", sbCfgPath}, in.SudoPassword)
+			sbProc, err = o.startProcessWithSudoHook("sing-box", sbBin, []string{"run", "-c", sbCfgPath}, in.SudoPassword, onSingBoxLine)
 		}
 	} else {
-		sbProc, err = o.startProcessWithEnv("sing-box", sbBin, []string{"run", "-c", sbCfgPath}, sbExtraEnv)
+		sbProc, err = spawnCmdWithEnv("sing-box", sbBin, []string{"run", "-c", sbCfgPath}, nil, sbExtraEnv, onSingBoxLine)
 	}
 	if err != nil {
 		if coreCtrlTokenFile != "" {
@@ -794,7 +816,11 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		}
 		_ = terminateAndWait(sbProc, 2*time.Second)
 		_ = terminateAndWait(xProc, 2*time.Second)
+		detail := bootStderr.Summary(o.redactString)
 		msg := o.redactString(fmt.Sprintf("sing-box failed to start: %v", err))
+		if detail != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, detail)
+		}
 		o.AppendLog("sing-box", "error", msg)
 		o.setLastError(msg)
 		return o.Status(), errors.New(msg)
@@ -980,6 +1006,7 @@ func (o *Orchestrator) HotSwitch(ctx context.Context, selectorTag, targetTag str
 			o.activeGroupID = ""
 		} else if strings.HasPrefix(targetTag, "group-") {
 			o.activeGroupID = strings.TrimPrefix(targetTag, "group-")
+			o.activeNodeID = ""
 		}
 	} else if strings.HasPrefix(selectorTag, "group-") && !strings.HasSuffix(selectorTag, "-auto") {
 		gid := strings.TrimPrefix(selectorTag, "group-")
@@ -2114,13 +2141,17 @@ func (o *Orchestrator) startProcessWithEnv(core, bin string, args []string, extr
 }
 
 func (o *Orchestrator) startProcessWithSudo(core, bin string, args []string, password []byte) (*managedProc, error) {
+	return o.startProcessWithSudoHook(core, bin, args, password, func(line string) {
+		o.AppendLog(core, "", line)
+	})
+}
+
+func (o *Orchestrator) startProcessWithSudoHook(core, bin string, args []string, password []byte, onLine func(string)) (*managedProc, error) {
 	pwBuf := make([]byte, len(password)+1)
 	copy(pwBuf, password)
 	pwBuf[len(password)] = '\n'
 	sudoArgs := append([]string{"-S", "-p", "", bin}, args...)
-	proc, err := spawnCmd(core, "sudo", sudoArgs, pwBuf, func(line string) {
-		o.AppendLog(core, "", line)
-	})
+	proc, err := spawnCmd(core, "sudo", sudoArgs, pwBuf, onLine)
 	for i := range pwBuf {
 		pwBuf[i] = 0
 	}
@@ -2183,6 +2214,12 @@ func spawnCmdWithEnv(core, bin string, args []string, stdinData []byte, extraEnv
 	env := androidCoreEnv(core)
 	if len(env) == 0 {
 		env = scrubSecretEnv(os.Environ())
+		if coreLimit := strings.TrimSpace(os.Getenv("PRISMRAY_CORE_GOMEMLIMIT")); coreLimit != "" {
+			env = upsertEnv(env, "GOMEMLIMIT", coreLimit)
+		}
+		if coreGC := strings.TrimSpace(os.Getenv("PRISMRAY_CORE_GOGC")); coreGC != "" {
+			env = upsertEnv(env, "GOGC", coreGC)
+		}
 	}
 	if len(extraEnv) > 0 {
 		env = append(env, extraEnv...)
@@ -2256,6 +2293,14 @@ func spawnCmdWithEnv(core, bin string, args []string, stdinData []byte, extraEnv
 	}, nil
 }
 
+// SetUnexpectedExitHandler registers a callback invoked whenever a managed core exits unexpectedly
+// (e.g. crash or OOM kill), enabling immediate Fail-Open teardown on router appliances.
+func (o *Orchestrator) SetUnexpectedExitHandler(fn func(core string)) {
+	o.mu.Lock()
+	o.unexpectedExitFn = fn
+	o.mu.Unlock()
+}
+
 func (o *Orchestrator) watchExit(proc *managedProc, core string) {
 	if proc == nil {
 		return
@@ -2284,10 +2329,14 @@ func (o *Orchestrator) watchExit(proc *managedProc, core string) {
 			}
 		}
 		lastErr := o.lastError
+		exitFn := o.unexpectedExitFn
 		o.mu.Unlock()
 
 		if isCurrent && !expectedStop {
 			o.AppendLog(core, "error", lastErr)
+			if exitFn != nil {
+				exitFn(core)
+			}
 		}
 	}()
 }
@@ -2625,7 +2674,15 @@ func topologyFingerprint(in ApplyInput, includeNaive bool) (string, error) {
 		RuleSets          []ruleset.RuleSetSpec
 		ActiveLBGroupID   string
 		HighLatencyMS     int
+		MixedListen       string
 		MixedPort         int
+		DefaultInterface  string
+		TProxyListen      string
+		TProxyPort        int
+		RouterTUNStack    string
+		DNSListen         string
+		DNSPort           int
+		DefaultMark       uint32
 		EnableTUN         bool
 		TUNStack          string
 		AndroidMode       bool
@@ -2641,7 +2698,15 @@ func topologyFingerprint(in ApplyInput, includeNaive bool) (string, error) {
 		RuleSets:          in.RuleSets,
 		ActiveLBGroupID:   activeLBGroupID,
 		HighLatencyMS:     in.HighLatencyMS,
+		MixedListen:       in.MixedListen,
 		MixedPort:         in.MixedPort,
+		DefaultInterface:  in.DefaultInterface,
+		TProxyListen:      in.TProxyListen,
+		TProxyPort:        in.TProxyPort,
+		RouterTUNStack:    in.RouterTUNStack,
+		DNSListen:         in.DNSListen,
+		DNSPort:           in.DNSPort,
+		DefaultMark:       in.DefaultMark,
 		EnableTUN:         in.EnableTUN,
 		TUNStack:          in.TUNStack,
 		AndroidMode:       in.AndroidMode,

@@ -50,14 +50,24 @@ def main():
                     assert response.status == 200 and len(data) > 0
                     if asset.endswith(".css"):
                         assert not re.search(rb"@import[^;]*https?://", data), "render-blocking external CSS import"
-            init = urllib.request.Request(endpoint + '/api/auth/initialize',
+            # Verify browser-origin mutating requests without X-PrismRay-CSRF header are rejected (403)
+            init_no_csrf = urllib.request.Request(endpoint + '/api/auth/initialize',
                 data=json.dumps({'password': 'headless-test-password', 'bootstrap_token': 'headless-test-bootstrap'}).encode(),
                 headers={'Content-Type': 'application/json', 'Origin': endpoint})
+            try:
+                opener.open(init_no_csrf, timeout=10)
+                raise AssertionError('missing X-PrismRay-CSRF header unexpectedly accepted')
+            except urllib.error.HTTPError as error:
+                assert error.code == 403, f'expected 403 without CSRF header, got {error.code}'
+
+            init = urllib.request.Request(endpoint + '/api/auth/initialize',
+                data=json.dumps({'password': 'headless-test-password', 'bootstrap_token': 'headless-test-bootstrap'}).encode(),
+                headers={'Content-Type': 'application/json', 'Origin': endpoint, 'X-PrismRay-CSRF': '1'})
             with opener.open(init, timeout=10) as response:
                 assert json.load(response)['unlocked'] is True
             req = urllib.request.Request(endpoint + '/api/subscription/import',
                 data=json.dumps({'content': 'proxies:\n - {type: trojan, name: Test, server: example.invalid, port: 443, password: test-only}'}).encode(),
-                headers={'Content-Type': 'application/json', 'Origin': endpoint})
+                headers={'Content-Type': 'application/json', 'Origin': endpoint, 'X-PrismRay-CSRF': '1'})
             with opener.open(req, timeout=5) as response:
                 assert json.load(response)['imported'] == 1
             for path in ('/settings.json', '/nodes.json', '/assets/'):
