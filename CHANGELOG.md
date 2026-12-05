@@ -2,6 +2,14 @@
 
 All notable changes to PrismRay are documented in this file.
 
+## [1.2.0] - 2026-12-06
+
+### Highlights
+- **OpenWrt router transparent proxy (`TPROXY` / `TUN`) & Fail-Open architecture**: Full headless router mode supporting live switching across `tproxy`, `tun-system`, `tun-gvisor`, and `tun-mixed` (`prismray0`), top-priority LAN source IP bypass ranges (`.1–.99` exact CIDR split), Fail-Open `dnsmasq -> :1053` real-IP split DNS (FakeIP disabled on routers), proxy server domain `local-dns` pre-routing, `mtkhnat` hardware offload management, automatic `sing-box` crash/OOM teardown (`Fail-Open` watchdog), and reusable [deploy-openwrt.sh](scripts/deploy-openwrt.sh) / [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh) scripts.
+- **Mesh VPN coexistence & security hardening**: IPv4/IPv6 `PRISMRAY_VPN_GUARD` isolating passwordless LAN Mixed proxy ports from `tailscale0` / `zt+` interfaces, UDP `41641` / `9993` P2P hole-punching bypass, UI-only idle/manual session auto-lock that keeps active proxy cores and transparent proxy uninterrupted, optional unattended appliance boot unlock (`.appliance.key`), immediate WebSocket revocation on lock/logout, strict proxy-only subscription fetching with SSRF/loopback protection, and IPv4-mapped IPv6 (`::ffff:127.0.0.0/104`) loopback rejection on `mixed-in`.
+- **UI/UX redesign & routing presets**: Responsive Hero toolbar with right-aligned connection control, inline 4-mode `TPROXY` / `TUN` switcher on Overview and 4-card visual engine selector in Settings, 6 curated visual routing rule presets (AI Services, Developer Platforms, Telegram, Google, Domestic Direct, Private/LAN Direct), repaired cross-tab section anchor jumps, and dynamic host capability gating (hiding unsupported OS System Proxy / Desktop TUN on headless routers).
+- **Android VPN & reliability improvements**: Foreground notification toggle with OEM persistence guidance, runtime IPC hardening, WebSocket query-token validation restricted strictly to WS endpoints while unlocked, and clean startup session restoration skipping unsupported system proxy in headless environments.
+
 ## [1.1.0] - 2026-11-28
 
 ### Highlights
