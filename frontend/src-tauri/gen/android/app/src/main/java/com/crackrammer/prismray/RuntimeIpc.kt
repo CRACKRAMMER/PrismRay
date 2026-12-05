@@ -196,9 +196,45 @@ internal object RuntimeIpc {
         return arr
     }
 
+    private fun sortedJsonStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim()
+            if (s.isNotEmpty()) list.add(s)
+        }
+        return list.sorted()
+    }
+
+    internal fun computeNetworkSyncSignature(servers: List<String>, interfaces: JSONArray): String {
+        val sortedServers = servers.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+        val ifaceKeys = mutableListOf<String>()
+        for (i in 0 until interfaces.length()) {
+            val obj = interfaces.optJSONObject(i) ?: continue
+            val name = obj.optString("name", "").trim()
+            if (name.isEmpty()) continue
+            val type = obj.optString("type", "").trim().lowercase()
+            val isDefault = obj.optBoolean("is_default", false)
+            val addrs = sortedJsonStringList(obj.optJSONArray("addresses")).joinToString(",")
+            val gws = sortedJsonStringList(obj.optJSONArray("gateways")).joinToString(",")
+            val dns = sortedJsonStringList(obj.optJSONArray("dns_servers")).joinToString(",")
+            ifaceKeys.add("$name|$type|$isDefault|$addrs|$gws|$dns")
+        }
+        ifaceKeys.sort()
+        return sortedServers.joinToString(",") + "||" + ifaceKeys.joinToString(";")
+    }
+
     fun syncSystemDns(context: Context): Boolean {
+        return syncSystemDns(context, null).first
+    }
+
+    fun syncSystemDns(context: Context, lastSignature: String?): Pair<Boolean, String> {
         val servers = collectSystemDnsServers(context)
         val interfaces = collectNetworkInterfaces(context)
+        val sig = computeNetworkSyncSignature(servers, interfaces)
+        if (lastSignature != null && lastSignature == sig) {
+            return Pair(true, sig)
+        }
         val payload = JSONObject()
             .put("servers", JSONArray(servers))
             .put("interfaces", interfaces)
@@ -207,8 +243,9 @@ internal object RuntimeIpc {
         val ok = res != null && res.statusCode in 200..299
         if (ok) {
             Log.i(TAG, "Synced Android DNS ($servers) & ${interfaces.length()} interface(s) to backend")
+            return Pair(true, sig)
         }
-        return ok
+        return Pair(false, lastSignature ?: "")
     }
 
     fun reportVpnError(context: Context, message: String) {

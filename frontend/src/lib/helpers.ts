@@ -494,3 +494,81 @@ export function isRoutingProfileEqual(a: RoutingProfileLike, b: RoutingProfileLi
   });
   return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
 }
+
+export function formatHostPort(
+  host: string | undefined | null,
+  port: number | undefined | null,
+  fallbackHost = "127.0.0.1",
+  fallbackPort = 10808,
+): string {
+  const cleanHost = (host || "").trim().replace(/^\[+|\]+$/g, "") || fallbackHost;
+  const effectivePort = port && port > 0 ? port : fallbackPort;
+  const formattedHost = cleanHost.includes(":") ? `[${cleanHost}]` : cleanHost;
+  return `${formattedHost}:${effectivePort}`;
+}
+
+function parseIPv4ToUint32(raw: string): number | null {
+  const parts = raw.trim().split(".");
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    acc = (acc * 256 + n) >>> 0;
+  }
+  return acc >>> 0;
+}
+
+function uint32ToIPv4(n: number): string {
+  return `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+}
+
+export function computeIPv4RangeCIDRs(startRaw: string, endRaw: string, lanSubnet = ""): string[] {
+  const sTrim = startRaw.trim();
+  const eTrim = endRaw.trim();
+  if (!sTrim && !eTrim) return [];
+  let sVal = parseIPv4ToUint32(sTrim);
+  const eVal = parseIPv4ToUint32(eTrim);
+  if (sVal === null || eVal === null || sVal > eVal) return [];
+
+  const subTrim = lanSubnet.trim();
+  if (subTrim) {
+    const [netStr, maskStr] = subTrim.split("/");
+    const netIP = netStr ? parseIPv4ToUint32(netStr) : null;
+    const maskLen = maskStr !== undefined ? Number(maskStr) : NaN;
+    if (netIP !== null && Number.isInteger(maskLen) && maskLen >= 0 && maskLen <= 32) {
+      const mask = maskLen === 0 ? 0 : (0xffffffff << (32 - maskLen)) >>> 0;
+      const netBase = (netIP & mask) >>> 0;
+      if (sVal === ((netBase + 1) >>> 0)) {
+        sVal = netBase;
+      }
+    }
+  }
+
+  const out: string[] = [];
+  let cur = sVal;
+  while (cur <= eVal) {
+    let tz = 0;
+    if (cur === 0) {
+      tz = 32;
+    } else {
+      let x = cur;
+      while ((x & 1) === 0 && tz < 32) {
+        x >>>= 1;
+        tz += 1;
+      }
+    }
+    let block = Math.pow(2, tz);
+    const remaining = eVal - cur + 1;
+    while (block > remaining) {
+      block /= 2;
+      tz -= 1;
+    }
+    const prefix = 32 - tz;
+    out.push(`${uint32ToIPv4(cur)}/${prefix}`);
+    if (cur + block > 0xffffffff) break;
+    cur = (cur + block) >>> 0;
+  }
+  return out;
+}

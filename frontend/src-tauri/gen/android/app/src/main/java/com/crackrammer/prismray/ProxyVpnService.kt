@@ -41,6 +41,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -49,9 +52,12 @@ class ProxyVpnService : VpnService() {
         private const val TAG = "PrismRayVPN"
         const val ACTION_START = "com.crackrammer.prismray.action.START_VPN"
         const val ACTION_STOP = "com.crackrammer.prismray.action.STOP_VPN"
+        const val ACTION_REFRESH_NOTIFICATION = "com.crackrammer.prismray.action.REFRESH_NOTIFICATION"
+        const val ACTION_APPLY_NOTIFICATION_PREF = "com.crackrammer.prismray.action.APPLY_NOTIFICATION_PREF"
         const val EXTRA_CONFIG_JSON = "config_json"
+        const val EXTRA_TARGET_LABEL = "target_label"
 
-        private const val CHANNEL_ID = "prismray_vpn"
+        const val CHANNEL_ID = "prismray_vpn"
         private const val NOTIFICATION_ID = 21780
 
         @Volatile
@@ -84,10 +90,28 @@ class ProxyVpnService : VpnService() {
         Thread(r, "prismray-vpn-lifecycle").apply { isDaemon = true }
     }
 
-    // Bounded worker pool for protect.sock / owner.sock requests so one slow client never head-of-line blocks VpnService.protect().
+    // Dedicated worker pools so persistent owner.sock readers can never starve VpnService.protect().
     private val socketWorkerPool: ExecutorService = Executors.newFixedThreadPool(4) { r ->
-        Thread(r, "prismray-vpn-sock").apply { isDaemon = true }
+        Thread(r, "prismray-vpn-protect").apply { isDaemon = true }
     }
+    private val ownerSocketPool: ExecutorService = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "prismray-vpn-owner").apply { isDaemon = true }
+    }
+
+    // Dedicated coalescing scheduler for ConnectivityManager updates so HTTP IPC never stalls protect.sock workers.
+    private val networkSyncExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "prismray-net-sync").apply { isDaemon = true }
+    }
+
+    private val networkSyncLock = Any()
+
+    @Volatile
+    private var pendingNetworkSync: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var lastSyncedNetworkSignature: String = ""
+
+    private val hevLock = Any()
 
     private val cachedOpenPendingIntent: PendingIntent by lazy {
         val openIntent = Intent(this, MainActivity::class.java).apply {
@@ -127,11 +151,18 @@ class ProxyVpnService : VpnService() {
     private val underlyingNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         private fun triggerSync() {
             if (!running.get()) return
-            try {
-                socketWorkerPool.execute {
-                    RuntimeIpc.syncSystemDns(this@ProxyVpnService)
+            synchronized(networkSyncLock) {
+                pendingNetworkSync?.cancel(false)
+                try {
+                    pendingNetworkSync = networkSyncExecutor.schedule({
+                        if (!running.get()) return@schedule
+                        val (ok, sig) = RuntimeIpc.syncSystemDns(this@ProxyVpnService, lastSyncedNetworkSignature)
+                        if (ok && sig.isNotEmpty()) {
+                            lastSyncedNetworkSignature = sig
+                        }
+                    }, 800L, TimeUnit.MILLISECONDS)
+                } catch (_: RejectedExecutionException) {
                 }
-            } catch (_: RejectedExecutionException) {
             }
         }
 
@@ -179,6 +210,18 @@ class ProxyVpnService : VpnService() {
     @Volatile
     private var statsThread: Thread? = null
 
+    @Volatile
+    private var notificationEnabled: Boolean = true
+
+    @Volatile
+    private var forceImmediateRefresh: Boolean = false
+
+    @Volatile
+    private var lastRenderedSpeedLine: String = ""
+
+    @Volatile
+    private var lastRenderedBigSpeed: String? = null
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         when (intent?.action) {
@@ -187,12 +230,73 @@ class ProxyVpnService : VpnService() {
                 scheduleStopVpnSession(notifyBackend = true, expectedGen = stopGen, stopStartId = startId)
                 return START_NOT_STICKY
             }
+            ACTION_REFRESH_NOTIFICATION -> {
+                notificationEnabled = AndroidBackendLauncher.isVpnNotificationEnabled(this)
+                if (!running.get() && !isVpnRunning) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                val hint = intent.getStringExtra(EXTRA_TARGET_LABEL)?.trim().orEmpty()
+                if (hint.isNotEmpty() && hint != activeTargetLabel) {
+                    activeTargetLabel = hint
+                    requestTileRefresh()
+                    val speed = lastRenderedSpeedLine.ifBlank { formatSplitSpeed(0L, 0L, 0L, 0L).first }
+                    if (notificationEnabled) {
+                        updateNotification(notificationTitle(hint), speed, lastRenderedBigSpeed)
+                    }
+                    VpnWidgetProvider.updateAllWidgets(
+                        this,
+                        running = true,
+                        connecting = false,
+                        nodeName = hint,
+                        speedText = speed,
+                        throttleStats = false,
+                    )
+                }
+                forceImmediateRefresh = true
+                synchronized(screenWakeMonitor) {
+                    screenWakeMonitor.notifyAll()
+                }
+                return START_STICKY
+            }
+            ACTION_APPLY_NOTIFICATION_PREF -> {
+                val enabled = AndroidBackendLauncher.isVpnNotificationEnabled(this)
+                notificationEnabled = enabled
+                if (!running.get() && !isVpnRunning) {
+                    if (!enabled) {
+                        hideForegroundNotification()
+                    }
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (enabled) {
+                    val speed = lastRenderedSpeedLine.ifBlank { formatSplitSpeed(0L, 0L, 0L, 0L).first }
+                    startForegroundWithNotification(
+                        notificationTitle(activeTargetLabel),
+                        speed,
+                        lastRenderedBigSpeed,
+                        deferred = false,
+                    )
+                    forceImmediateRefresh = true
+                } else {
+                    hideForegroundNotification()
+                }
+                synchronized(screenWakeMonitor) {
+                    screenWakeMonitor.notifyAll()
+                }
+                return START_STICKY
+            }
             else -> {
                 val configJson = intent?.getStringExtra(EXTRA_CONFIG_JSON)
                 val startGen = startGeneration.incrementAndGet()
                 stopping.set(false)
                 lastError = null
-                startForegroundWithNotification("PrismRay", "Connecting...")
+                notificationEnabled = AndroidBackendLauncher.isVpnNotificationEnabled(this)
+                startForegroundWithNotification(
+                    "PrismRay",
+                    "Connecting...",
+                    deferred = !notificationEnabled,
+                )
                 try {
                     VpnWidgetProvider.updateAllWidgets(this, running = false, connecting = true)
                 } catch (_: Throwable) {
@@ -226,6 +330,8 @@ class ProxyVpnService : VpnService() {
         scheduleStopVpnSession(notifyBackend = false, expectedGen = startGeneration.get())
         sessionExecutor.shutdown()
         socketWorkerPool.shutdownNow()
+        ownerSocketPool.shutdownNow()
+        networkSyncExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -347,7 +453,7 @@ class ProxyVpnService : VpnService() {
                     continue
                 }
                 try {
-                    socketWorkerPool.execute {
+                    ownerSocketPool.execute {
                         try {
                             client.soTimeout = 30_000
                             val reader = BufferedReader(InputStreamReader(client.inputStream))
@@ -429,7 +535,12 @@ class ProxyVpnService : VpnService() {
         notificationChannelReady = true
     }
 
-    private fun buildNotification(title: String, text: String, bigText: String? = null): Notification {
+    private fun buildNotification(
+        title: String,
+        text: String,
+        bigText: String? = null,
+        deferred: Boolean = false,
+    ): Notification {
         ensureNotificationChannel()
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_prismray_tile)
@@ -439,14 +550,22 @@ class ProxyVpnService : VpnService() {
             .setOnlyAlertOnce(true)
             .setContentIntent(cachedOpenPendingIntent)
             .addAction(cachedDisconnectAction)
+        if (deferred && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
+        }
         if (!bigText.isNullOrBlank()) {
             builder.style = Notification.BigTextStyle().bigText(bigText)
         }
         return builder.build()
     }
 
-    private fun startForegroundWithNotification(title: String, text: String, bigText: String? = null) {
-        val notif = buildNotification(title, text, bigText)
+    private fun startForegroundWithNotification(
+        title: String,
+        text: String,
+        bigText: String? = null,
+        deferred: Boolean = false,
+    ) {
+        val notif = buildNotification(title, text, bigText, deferred = deferred)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -458,7 +577,19 @@ class ProxyVpnService : VpnService() {
         }
     }
 
+    private fun hideForegroundNotification() {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
+        try {
+            getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun updateNotification(title: String, text: String, bigText: String? = null) {
+        if (!notificationEnabled) return
         val nm = getSystemService(NotificationManager::class.java) ?: return
         nm.notify(NOTIFICATION_ID, buildNotification(title, text, bigText))
     }
@@ -593,7 +724,11 @@ class ProxyVpnService : VpnService() {
         }
 
         // Push current active network DNS before establishing VPN so backend DNS uses live ISP/Wi-Fi resolvers.
-        RuntimeIpc.syncSystemDns(this)
+        lastSyncedNetworkSignature = ""
+        val (initialSyncOk, initialSyncSig) = RuntimeIpc.syncSystemDns(this, null)
+        if (initialSyncOk && initialSyncSig.isNotEmpty()) {
+            lastSyncedNetworkSignature = initialSyncSig
+        }
 
         val protectSockFile = File(RuntimeIpc.dataDirectory(this), "protect.sock")
         try {
@@ -805,13 +940,17 @@ class ProxyVpnService : VpnService() {
         vpnInterface = established
         val useHev = tunEngine == "hev" && TProxyService.libraryLoaded && mixedPort > 0
         if (useHev) {
-            val cfgFile = writeHevTunnelConfig(mixedPort, tunMtu)
-            hevConfigFile = cfgFile
-            val startedOk = try {
-                TProxyService.TProxyStartService(cfgFile.absolutePath, established.fd)
-            } catch (err: Throwable) {
-                Log.e(TAG, "hev-socks5-tunnel JNI start failed: ${err.message}", err)
-                false
+            val startedOk = synchronized(hevLock) {
+                val cfgFile = writeHevTunnelConfig(mixedPort, tunMtu)
+                hevConfigFile = cfgFile
+                val ok = try {
+                    TProxyService.TProxyStartService(cfgFile.absolutePath, established.fd)
+                } catch (err: Throwable) {
+                    Log.e(TAG, "hev-socks5-tunnel JNI start failed: ${err.message}", err)
+                    false
+                }
+                hevTunnelActive = ok
+                ok
             }
             if (!startedOk) {
                 val msg = getString(R.string.vpn_err_hev_start, mixedPort, tunMtu)
@@ -819,7 +958,6 @@ class ProxyVpnService : VpnService() {
                 failVpnStart(msg, notifyBackend = true, expectedGen = startGen)
                 return
             }
-            hevTunnelActive = true
             Log.i(TAG, "Started native C/lwIP hev-socks5-tunnel (mtu=$tunMtu, socks5=127.0.0.1:$mixedPort)")
         } else {
             try {
@@ -847,6 +985,10 @@ class ProxyVpnService : VpnService() {
         stateListener?.invoke(true, null)
         val initialTitle = notificationTitle(initialNodeName)
         val (initialSpeed, initialBigSpeed) = formatSplitSpeed(0L, 0L, 0L, 0L)
+        lastRenderedSpeedLine = initialSpeed
+        lastRenderedBigSpeed = initialBigSpeed
+        val showInitialNotif = AndroidBackendLauncher.isVpnNotificationEnabled(this)
+        notificationEnabled = showInitialNotif
         VpnWidgetProvider.updateAllWidgets(
             this,
             running = true,
@@ -854,7 +996,11 @@ class ProxyVpnService : VpnService() {
             nodeName = initialNodeName,
             speedText = initialSpeed,
         )
-        updateNotification(initialTitle, initialSpeed, initialBigSpeed)
+        if (showInitialNotif) {
+            updateNotification(initialTitle, initialSpeed, initialBigSpeed)
+        } else {
+            hideForegroundNotification()
+        }
 
         statsThread = Thread({
             var lastUp = 0L
@@ -865,6 +1011,11 @@ class ProxyVpnService : VpnService() {
             var lastNotifText = initialSpeed
             var lastNotifBigText: String? = initialBigSpeed
             var wasScreenOff = false
+            var lastSingBoxPid = 0
+            var hevRestartAttempts = 0
+            var lastHevFailureMs = 0L
+            var hevStableSinceMs = System.currentTimeMillis()
+            var hevExhaustedReported = false
             while (running.get() && sessionSeq.get() == mySeq && startGeneration.get() == startGen) {
                 // Zero-wakeup screen-off sleep: park completely until ACTION_SCREEN_ON or service stop.
                 if (!isScreenInteractive()) {
@@ -881,11 +1032,15 @@ class ProxyVpnService : VpnService() {
                     continue
                 }
 
+                var triggeredImmediately = false
                 try {
                     synchronized(screenWakeMonitor) {
-                        if (running.get() && sessionSeq.get() == mySeq && startGeneration.get() == startGen && isScreenInteractive()) {
-                            screenWakeMonitor.wait(3000L)
+                        val pollIntervalMs = if (notificationEnabled) 2000L else 10000L
+                        if (running.get() && sessionSeq.get() == mySeq && startGeneration.get() == startGen && isScreenInteractive() && !forceImmediateRefresh) {
+                            screenWakeMonitor.wait(pollIntervalMs)
                         }
+                        triggeredImmediately = forceImmediateRefresh
+                        forceImmediateRefresh = false
                     }
                 } catch (_: InterruptedException) {
                     break
@@ -904,9 +1059,16 @@ class ProxyVpnService : VpnService() {
                     lastTickMs = System.currentTimeMillis()
                 }
 
+                val notifOnNow = notificationEnabled
                 var speedLine: String? = null
                 var speedBigText: String? = null
-                val tel = queryAndroidTelemetry(includeTraffic = true)
+                var labelChanged = false
+                val hintedLabel = activeTargetLabel.trim()
+                if (hintedLabel.isNotBlank() && hintedLabel != activeLabel) {
+                    activeLabel = hintedLabel
+                    labelChanged = true
+                }
+                val tel = queryAndroidTelemetry(includeTraffic = notifOnNow, readTimeoutMs = 3000)
                 if (tel != null) {
                     if (!tel.optBoolean("running", true)) {
                         scheduleStopVpnSession(notifyBackend = false, expectedGen = startGen)
@@ -916,9 +1078,10 @@ class ProxyVpnService : VpnService() {
                     if (label.isNotBlank() && label != activeLabel) {
                         activeLabel = label
                         activeTargetLabel = label
+                        labelChanged = true
                         requestTileRefresh()
                     }
-                    if (tel.optBoolean("has_split_rates", false)) {
+                    if (notifOnNow && tel.optBoolean("has_split_rates", false)) {
                         val proxyUp = tel.optLong("proxy_up_rate", 0L).coerceAtLeast(0L)
                         val proxyDown = tel.optLong("proxy_down_rate", 0L).coerceAtLeast(0L)
                         val directUp = tel.optLong("direct_up_rate", 0L).coerceAtLeast(0L)
@@ -929,8 +1092,64 @@ class ProxyVpnService : VpnService() {
                     }
                 }
 
+                if (useHev && running.get() && sessionSeq.get() == mySeq && startGeneration.get() == startGen) {
+                    val sbPid = tel?.optInt("singbox_pid", 0) ?: 0
+                    val nowMs = System.currentTimeMillis()
+                    val hevAlive = synchronized(hevLock) {
+                        if (!hevTunnelActive) {
+                            true
+                        } else {
+                            try {
+                                TProxyService.TProxyIsRunning()
+                            } catch (_: Throwable) {
+                                true
+                            }
+                        }
+                    }
+                    if (!hevAlive) {
+                        hevStableSinceMs = 0L
+                        if (lastHevFailureMs == 0L || nowMs - lastHevFailureMs > 60_000L) {
+                            hevRestartAttempts = 0
+                            hevExhaustedReported = false
+                        }
+                        lastHevFailureMs = nowMs
+                        if (hevRestartAttempts < 3) {
+                            hevRestartAttempts += 1
+                            val reason = "hev-socks5-tunnel unexpectedly stopped (attempt $hevRestartAttempts/3)"
+                            Log.w(TAG, reason)
+                            RuntimeIpc.reportVpnError(this, reason)
+                            if (restartHevTunnelIfNeeded(mixedPort, tunMtu, reason)) {
+                                hevStableSinceMs = System.currentTimeMillis()
+                            }
+                        } else if (!hevExhaustedReported) {
+                            hevExhaustedReported = true
+                            val reason = "hev-socks5-tunnel repeatedly stopped; please toggle VPN"
+                            Log.e(TAG, reason)
+                            RuntimeIpc.reportVpnError(this, reason)
+                        }
+                    } else {
+                        if (lastSingBoxPid > 0 && sbPid > 0 && sbPid != lastSingBoxPid) {
+                            val reason = "sing-box restarted pid $lastSingBoxPid -> $sbPid"
+                            Log.i(TAG, reason)
+                            restartHevTunnelIfNeeded(mixedPort, tunMtu, reason)
+                        }
+                        if (hevRestartAttempts > 0) {
+                            if (hevStableSinceMs == 0L) {
+                                hevStableSinceMs = nowMs
+                            } else if (nowMs - hevStableSinceMs >= 60_000L) {
+                                hevRestartAttempts = 0
+                                hevExhaustedReported = false
+                                hevStableSinceMs = 0L
+                            }
+                        }
+                    }
+                    if (sbPid > 0) {
+                        lastSingBoxPid = sbPid
+                    }
+                }
+
                 // Fallback to total byte counters when split telemetry is unavailable.
-                if (speedLine == null) {
+                if (notifOnNow && speedLine == null) {
                     var upTotal = -1L
                     var downTotal = -1L
                     if (useHev) {
@@ -959,27 +1178,72 @@ class ProxyVpnService : VpnService() {
                     }
                 }
 
-                if (speedLine != null) {
-                    val nextTitle = notificationTitle(activeLabel)
-                    if (nextTitle != lastNotifTitle || speedLine != lastNotifText || speedBigText != lastNotifBigText) {
+                val effectiveSpeed = speedLine ?: lastNotifText
+                val effectiveBigText = if (speedLine != null) speedBigText else lastNotifBigText
+                val nextTitle = notificationTitle(activeLabel)
+                if (notifOnNow) {
+                    if (triggeredImmediately || nextTitle != lastNotifTitle || effectiveSpeed != lastNotifText || effectiveBigText != lastNotifBigText) {
                         lastNotifTitle = nextTitle
-                        lastNotifText = speedLine
-                        lastNotifBigText = speedBigText
-                        updateNotification(nextTitle, speedLine, speedBigText)
+                        lastNotifText = effectiveSpeed
+                        lastNotifBigText = effectiveBigText
+                        lastRenderedSpeedLine = effectiveSpeed
+                        lastRenderedBigSpeed = effectiveBigText
+                        updateNotification(nextTitle, effectiveSpeed, effectiveBigText)
                         VpnWidgetProvider.updateAllWidgets(
                             this,
                             running = true,
                             connecting = false,
                             nodeName = activeLabel,
-                            speedText = speedLine,
-                            throttleStats = true,
+                            speedText = effectiveSpeed,
+                            throttleStats = !(labelChanged || triggeredImmediately),
                         )
                     }
+                } else if (labelChanged || triggeredImmediately) {
+                    lastNotifTitle = nextTitle
+                    VpnWidgetProvider.updateAllWidgets(
+                        this,
+                        running = true,
+                        connecting = false,
+                        nodeName = activeLabel,
+                        speedText = lastRenderedSpeedLine.ifBlank { effectiveSpeed },
+                        throttleStats = false,
+                    )
                 }
             }
         }, "prismray-vpn-stats").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    private fun restartHevTunnelIfNeeded(mixedPort: Int, mtu: Int, reason: String): Boolean {
+        synchronized(hevLock) {
+            if (!running.get() || mixedPort <= 0) return false
+            val pfd = vpnInterface ?: return false
+            Log.i(TAG, "Restarting hev-socks5-tunnel: $reason")
+            val wasRunning = try {
+                TProxyService.TProxyIsRunning()
+            } catch (_: Throwable) {
+                false
+            }
+            if (wasRunning || hevTunnelActive) {
+                hevTunnelActive = false
+                try {
+                    TProxyService.TProxyStopService()
+                } catch (_: Throwable) {
+                }
+            }
+            if (!running.get() || vpnInterface !== pfd) return false
+            val cfgFile = writeHevTunnelConfig(mixedPort, mtu)
+            hevConfigFile = cfgFile
+            val ok = try {
+                TProxyService.TProxyStartService(cfgFile.absolutePath, pfd.fd)
+            } catch (err: Throwable) {
+                Log.e(TAG, "hev-socks5-tunnel restart failed: ${err.message}", err)
+                false
+            }
+            hevTunnelActive = ok
+            return ok
         }
     }
 
@@ -996,7 +1260,9 @@ class ProxyVpnService : VpnService() {
               udp: 'udp'
             misc:
               tcp-read-write-timeout: 300000
-              udp-read-write-timeout: 30000
+              udp-read-write-timeout: 15000
+              max-session-count: 1024
+              limit-nofile: 65535
               log-level: warn
         """.trimIndent()
         cfgFile.writeText(yaml, Charsets.UTF_8)
@@ -1005,16 +1271,23 @@ class ProxyVpnService : VpnService() {
 
     private fun closeSocketsAndInterface() {
         running.set(false)
+        synchronized(networkSyncLock) {
+            pendingNetworkSync?.cancel(false)
+            pendingNetworkSync = null
+            lastSyncedNetworkSignature = ""
+        }
         unregisterUnderlyingNetworkCallback()
         synchronized(screenWakeMonitor) {
             screenWakeMonitor.notifyAll()
         }
         // Stop native hev-socks5-tunnel BEFORE closing vpnInterface so C worker thread exits cleanly first.
-        if (hevTunnelActive || (TProxyService.libraryLoaded && try { TProxyService.TProxyIsRunning() } catch (_: Throwable) { false })) {
-            hevTunnelActive = false
-            try {
-                TProxyService.TProxyStopService()
-            } catch (_: Throwable) {
+        synchronized(hevLock) {
+            if (hevTunnelActive || (TProxyService.libraryLoaded && try { TProxyService.TProxyIsRunning() } catch (_: Throwable) { false })) {
+                hevTunnelActive = false
+                try {
+                    TProxyService.TProxyStopService()
+                } catch (_: Throwable) {
+                }
             }
         }
         try {
@@ -1108,9 +1381,9 @@ class ProxyVpnService : VpnService() {
         }
     }
 
-    private fun queryAndroidTelemetry(includeTraffic: Boolean): JSONObject? {
+    private fun queryAndroidTelemetry(includeTraffic: Boolean, readTimeoutMs: Int = 5000): JSONObject? {
         val path = if (includeTraffic) "/api/vpn/android/telemetry?include_traffic=1" else "/api/vpn/android/telemetry?include_traffic=0"
-        val res = RuntimeIpc.request(this, "GET", path) ?: return null
+        val res = RuntimeIpc.request(this, "GET", path, readTimeoutMs = readTimeoutMs) ?: return null
         if (res.statusCode !in 200..299) return null
         return try {
             JSONObject(res.body)

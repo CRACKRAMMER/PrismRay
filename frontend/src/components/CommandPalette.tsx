@@ -36,6 +36,7 @@ export function CommandPalette() {
     commandPaletteOpen,
     setCommandPaletteOpen,
     setActiveTab,
+    navigateTo,
     dispatchTabAction,
     status,
     isProxyRunning,
@@ -157,6 +158,58 @@ export function CommandPalette() {
         keywords: "settings logs inbound gpu 设置 日志 入站",
         run: () => setActiveTab("settings"),
       },
+      ...(status?.capabilities?.router_tproxy?.supported
+        ? [
+            {
+              id: "nav:tproxy",
+              group: navGroup,
+              label: tr("cmd.navTproxy"),
+              icon: Shield,
+              keywords: "tproxy tun gvisor system router transparent bypass mtkhnat 透明代理 路由 绕过",
+              run: () => navigateTo("settings", "settings-tproxy"),
+            },
+          ]
+        : []),
+      {
+        id: "nav:rules",
+        group: navGroup,
+        label: tr("cmd.navRules"),
+        icon: Split,
+        keywords: "custom rules visual preset steam ai google github 自定义 规则 预设 分流",
+        run: () => navigateTo("routing", "routing-rules"),
+      },
+      {
+        id: "nav:dns-diag",
+        group: navGroup,
+        label: tr("cmd.navDnsDiag"),
+        icon: Compass,
+        keywords: "dns diagnostics leak lookup 诊断 泄漏 解析",
+        run: () => navigateTo("routing", "routing-dns-diag"),
+      },
+      {
+        id: "nav:listeners",
+        group: navGroup,
+        label: tr("cmd.navListeners"),
+        icon: Server,
+        keywords: "listeners inbound socks http port lan 入站 监听 端口",
+        run: () => navigateTo("settings", "settings-listeners"),
+      },
+      {
+        id: "nav:security",
+        group: navGroup,
+        label: tr("cmd.navSecurity"),
+        icon: Shield,
+        keywords: "security password lock idle biometric appliance 安全 密码 锁屏 指纹",
+        run: () => navigateTo("settings", "settings-security"),
+      },
+      {
+        id: "nav:logs",
+        group: navGroup,
+        label: tr("cmd.navLogs"),
+        icon: Activity,
+        keywords: "logs debug error runtime sing-box 日志 排错",
+        run: () => navigateTo("settings", "settings-logs"),
+      },
       {
         id: "act:connect",
         group: actGroup,
@@ -166,16 +219,20 @@ export function CommandPalette() {
         keywords: "connect disconnect toggle start stop 连接 断开 开关",
         run: () => toggleConnect(),
       },
-      {
-        id: "act:tun",
-        group: actGroup,
-        label: tr("cmd.actionToggleTun"),
-        meta: isTunActive ? "ON" : "OFF",
-        icon: Shield,
-        keywords: "tun virtual nic 虚拟网卡 接管",
-        run: () => toggleTUN(!isTunActive),
-      },
-      ...(!isAndroidClient()
+      ...(isAndroidClient() || status?.capabilities?.tun?.supported !== false
+        ? [
+            {
+              id: "act:tun",
+              group: actGroup,
+              label: tr("cmd.actionToggleTun"),
+              meta: isTunActive ? "ON" : "OFF",
+              icon: Shield,
+              keywords: "tun virtual nic 虚拟网卡 接管",
+              run: () => toggleTUN(!isTunActive),
+            },
+          ]
+        : []),
+      ...(!isAndroidClient() && status?.capabilities?.system_proxy?.supported !== false
         ? [
             {
               id: "act:sysproxy",
@@ -269,6 +326,8 @@ export function CommandPalette() {
     groups,
     nodes,
     setActiveTab,
+    navigateTo,
+    dispatchTabAction,
     toggleConnect,
     toggleTUN,
     toggleSystemProxy,

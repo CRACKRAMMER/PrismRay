@@ -98,6 +98,8 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
   const [stateInit, setStateInit] = useState(false);
   const [tsStatus, setTsStatus] = useState<TailscaleRuntimeStatus | null>(null);
   const [sysTailscale, setSysTailscale] = useState<SystemTailscaleInfo | null>(null);
+  const [apiSupported, setApiSupported] = useState<boolean>(true);
+  const [apiUnsupportedReason, setApiUnsupportedReason] = useState<string>("");
   const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [authKeyInput, setAuthKeyInput] = useState("");
   const [clearAuthKey, setClearAuthKey] = useState(false);
@@ -139,6 +141,12 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
       setStateInit(Boolean(res.state_initialized));
       setTsStatus(res.status || null);
       setSysTailscale(res.system_tailscale || null);
+      if (typeof res.supported === "boolean") {
+        setApiSupported(res.supported);
+      }
+      if (typeof res.unsupported_reason === "string") {
+        setApiUnsupportedReason(res.unsupported_reason);
+      }
       if (!onlyStatus) {
         setCfg(res.config);
         setSavedCfgBaseline(
@@ -431,15 +439,25 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
     return null;
   };
 
+  const tailscaleUnsupported = status?.capabilities?.tailscale?.supported === false || !apiSupported;
+  const tailscaleUnsupportedReason =
+    status?.capabilities?.tailscale?.reason || apiUnsupportedReason || tr("overview.featureUnsupported");
+
   return (
-    <Card>
+    <Card className={tailscaleUnsupported ? "opacity-85" : ""}>
       <CardHeader className="pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
-              <Network className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+              <Network className={`h-4 w-4 shrink-0 ${tailscaleUnsupported ? "text-muted-foreground" : "text-primary"}`} aria-hidden="true" />
               <CardTitle className="text-base">{tr("tailscale.title")}</CardTitle>
-              {renderStatusBadge()}
+              {tailscaleUnsupported ? (
+                <span className="badge-radius border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {tr("overview.featureUnsupported")}
+                </span>
+              ) : (
+                renderStatusBadge()
+              )}
               {stateInit ? (
                 <span className="badge-radius border border-border bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                   {tr("tailscale.stateReadyBadge")}
@@ -452,11 +470,17 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
               ) : null}
             </div>
             <CardDescription className="text-xs leading-relaxed">{tr("tailscale.subtitle")}</CardDescription>
+            {tailscaleUnsupported ? (
+              <p className="pt-1 text-xs leading-snug text-amber-700 dark:text-amber-300">
+                {tailscaleUnsupportedReason}
+              </p>
+            ) : null}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <Switch
               aria-label={tr("tailscale.enable")}
-              checked={cfg.enabled}
+              checked={tailscaleUnsupported ? false : cfg.enabled}
+              disabled={tailscaleUnsupported}
               onCheckedChange={(checked) => {
                 setCfg((prev) => ({ ...prev, enabled: checked }));
                 if (checked) setExpanded(true);
@@ -466,11 +490,12 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
               type="button"
               variant="ghost"
               size="icon"
+              disabled={tailscaleUnsupported}
               onClick={() => setExpanded((v) => !v)}
-              aria-expanded={expanded}
+              aria-expanded={tailscaleUnsupported ? false : expanded}
               aria-label={expanded ? "Collapse Tailscale settings" : "Expand Tailscale settings"}
             >
-              <ChevronDown className={`h-4 w-4 transition-transform ${expanded ? "rotate-180" : ""}`} />
+              <ChevronDown className={`h-4 w-4 transition-transform ${expanded && !tailscaleUnsupported ? "rotate-180" : ""}`} />
             </Button>
           </div>
         </div>

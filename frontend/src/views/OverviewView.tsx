@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ChevronDown,
   Copy,
   Globe,
   Network,
@@ -24,6 +25,9 @@ import {
   formatApiError,
   isAndroidClient,
   type ListenConfig,
+  type RouterTProxyConfig,
+  type RouterTProxyStatus,
+  type RouterTransparentMode,
   type RoutingProfile,
   type SystemTailscaleInfo,
   type TailscaleConfig,
@@ -32,7 +36,7 @@ import {
   type TailscaleRuntimeStatus,
   type TrafficHistoryResponse,
 } from "../lib/api.ts";
-import { formatBytes, formatRate } from "../lib/helpers.ts";
+import { formatBytes, formatHostPort, formatRate } from "../lib/helpers.ts";
 import { useAppStore, useTrafficTelemetry } from "../store/appStore.ts";
 import { ProfileSwitcher } from "../components/ProfileSwitcher.tsx";
 import { Button } from "../components/ui/button.tsx";
@@ -56,6 +60,29 @@ const DEFAULT_ROUTING_BASE: RoutingProfile = {
   custom_rules: [],
 };
 
+const TAILSCALE_PEERS_EXPANDED_KEY = "prismray-overview-tailscale-peers-expanded";
+const TAILSCALE_ENABLED_HINT_KEY = "prismray-tailscale-enabled";
+
+let cachedTailscaleOverview: {
+  config: TailscaleConfig | null;
+  stateInit: boolean;
+  status: TailscaleRuntimeStatus | null;
+  sysTailscale: SystemTailscaleInfo | null;
+} = {
+  config: null,
+  stateInit: false,
+  status: null,
+  sysTailscale: null,
+};
+
+function persistTailscaleEnabledHint(enabled: boolean) {
+  try {
+    window.localStorage.setItem(TAILSCALE_ENABLED_HINT_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
   const {
     tr,
@@ -69,6 +96,8 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     routing,
     tunState,
     systemProxyEnabled,
+    tailscaleEnabled,
+    tailscaleState,
     busy,
     toggleConnect,
     toggleTUN,
@@ -80,10 +109,20 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
   const { trafficNow, trafficHistory } = useTrafficTelemetry();
 
   const [authorizing, setAuthorizing] = useState(false);
-  const [tsConfig, setTsConfig] = useState<TailscaleConfig | null>(null);
-  const [tsStateInit, setTsStateInit] = useState(false);
-  const [tsStatus, setTsStatus] = useState<TailscaleRuntimeStatus | null>(null);
-  const [sysTailscale, setSysTailscale] = useState<SystemTailscaleInfo | null>(null);
+  const [routerTProxyCfg, setRouterTProxyCfg] = useState<RouterTProxyConfig | null>(null);
+  const [routerTProxyStatus, setRouterTProxyStatus] = useState<RouterTProxyStatus | null>(null);
+  const [routerTProxyBusy, setRouterTProxyBusy] = useState(false);
+  const [tsConfig, setTsConfig] = useState<TailscaleConfig | null>(() => cachedTailscaleOverview.config);
+  const [tsStateInit, setTsStateInit] = useState<boolean>(() => cachedTailscaleOverview.stateInit);
+  const [tsStatus, setTsStatus] = useState<TailscaleRuntimeStatus | null>(() => cachedTailscaleOverview.status);
+  const [sysTailscale, setSysTailscale] = useState<SystemTailscaleInfo | null>(() => cachedTailscaleOverview.sysTailscale);
+  const [tsPeersExpanded, setTsPeersExpanded] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" && window.localStorage.getItem(TAILSCALE_PEERS_EXPANDED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [tsBusy, setTsBusy] = useState(false);
   const [tsRefreshing, setTsRefreshing] = useState(false);
   const [exitNodeBusyId, setExitNodeBusyId] = useState<string | null>(null);
@@ -155,14 +194,45 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     }
   };
 
+  const applyTailscaleSnapshot = (res: {
+    config: TailscaleConfig;
+    state_initialized?: boolean;
+    status?: TailscaleRuntimeStatus | null;
+    system_tailscale?: SystemTailscaleInfo | null;
+  }) => {
+    const nextStateInit = Boolean(res.state_initialized);
+    const nextStatus = res.status || null;
+    const nextSys = res.system_tailscale || null;
+    cachedTailscaleOverview = {
+      config: res.config,
+      stateInit: nextStateInit,
+      status: nextStatus,
+      sysTailscale: nextSys,
+    };
+    setTsConfig(res.config);
+    setTsStateInit(nextStateInit);
+    setTsStatus(nextStatus);
+    setSysTailscale(nextSys);
+    persistTailscaleEnabledHint(Boolean(res.config?.enabled));
+  };
+
+  const toggleTsPeersExpanded = () => {
+    setTsPeersExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(TAILSCALE_PEERS_EXPANDED_KEY, next ? "1" : "0");
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
+  };
+
   const refreshTailscaleNow = async () => {
     setTsRefreshing(true);
     try {
       const res = await api.getTailscale();
-      setTsConfig(res.config);
-      setTsStateInit(Boolean(res.state_initialized));
-      setTsStatus(res.status || null);
-      setSysTailscale(res.system_tailscale || null);
+      applyTailscaleSnapshot(res);
     } catch {
       // Ignore transient errors.
     } finally {
@@ -179,8 +249,12 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       const nextId = isCurrentExit ? "" : stableId;
       const nextVal = isCurrentExit ? "" : peer.ipv4 || peer.dns_name || peer.hostname || "";
       const res = await api.setTailscaleExitNode({ stable_id: nextId, exit_node: nextVal });
-      setTsConfig(res.config);
-      if (res.status) setTsStatus(res.status);
+      applyTailscaleSnapshot({
+        config: res.config,
+        state_initialized: tsStateInit,
+        status: res.status || tsStatus,
+        system_tailscale: sysTailscale,
+      });
       notify(isCurrentExit ? tr("tailscale.exitNodeCleared") : tr("tailscale.exitNodeSwitched"));
     } catch (err) {
       notify(formatApiError(err), "error");
@@ -221,10 +295,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
         .getTailscale()
         .then((res) => {
           if (cancelled) return;
-          setTsConfig(res.config);
-          setTsStateInit(Boolean(res.state_initialized));
-          setTsStatus(res.status || null);
-          setSysTailscale(res.system_tailscale || null);
+          applyTailscaleSnapshot(res);
         })
         .catch(() => {
           // Ignore transient fetch errors while locked.
@@ -267,9 +338,12 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       delete payload.has_auth_key;
       delete payload.clear_auth_key;
       const res = await api.saveTailscale(payload);
-      setTsConfig(res.config);
-      setTsStateInit(Boolean(res.state_initialized));
-      setTsStatus(res.status || null);
+      applyTailscaleSnapshot({
+        config: res.config,
+        state_initialized: res.state_initialized,
+        status: res.status || null,
+        system_tailscale: sysTailscale,
+      });
       if (androidBridge.available()) {
         androidBridge.refreshQuickTiles();
         if (androidBridge.getVpnStatus()?.active && routing?.allow_lan_broadcast) {
@@ -290,9 +364,99 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     }
   };
 
+  const isAndroid = isAndroidClient();
+  const caps = status?.capabilities;
+  const routerTProxySupported = !isAndroid && Boolean(caps?.router_tproxy?.supported);
+  const tunUnsupported = !isAndroid && (caps?.tun?.supported === false || tunState?.supported === false);
+  const tunUnsupportedReason = caps?.tun?.reason || tunState?.unsupported_reason || "";
+  const sysProxyUnsupported = !isAndroid && caps?.system_proxy?.supported === false;
+  const sysProxyUnsupportedReason = caps?.system_proxy?.reason || "";
+  const tailscaleUnsupported = caps?.tailscale?.supported === false;
+  const tailscaleUnsupportedReason = caps?.tailscale?.reason || "";
+
+  useEffect(() => {
+    if (!isActive || !routerTProxySupported) return;
+    let cancelled = false;
+    api
+      .getRouterTProxy()
+      .then((res) => {
+        if (cancelled) return;
+        setRouterTProxyCfg(res.config);
+        setRouterTProxyStatus(res.status);
+      })
+      .catch(() => {
+        // Ignore transient fetch errors while locked.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, routerTProxySupported, status?.running, status?.tproxy_enabled, status?.tproxy_mode]);
+
+  const handleToggleRouterTProxy = async (enabled: boolean) => {
+    setRouterTProxyBusy(true);
+    try {
+      const res = await api.toggleRouterTProxy(enabled);
+      setRouterTProxyCfg(res.config);
+      setRouterTProxyStatus(res.status);
+      await refreshAll();
+      notify(enabled ? tr("overview.tproxyEnabledToast") : tr("overview.tproxyDisabledToast"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setRouterTProxyBusy(false);
+    }
+  };
+
+  const handleSwitchRouterMode = async (nextMode: RouterTransparentMode) => {
+    const curMode = (routerTProxyCfg?.mode || routerTProxyStatus?.mode || status?.tproxy_mode || "tproxy") as RouterTransparentMode;
+    if (curMode === nextMode) return;
+    setRouterTProxyBusy(true);
+    try {
+      const baseCfg = routerTProxyCfg || (await api.getRouterTProxy()).config;
+      const res = await api.saveRouterTProxy({ ...baseCfg, mode: nextMode });
+      setRouterTProxyCfg(res.config);
+      setRouterTProxyStatus(res.status);
+      await refreshAll();
+      const label =
+        nextMode === "tun-gvisor"
+          ? "TUN · gVisor"
+          : nextMode === "tun-system"
+            ? "TUN · system"
+            : nextMode === "tun-mixed"
+              ? "TUN · mixed"
+              : "TPROXY";
+      notify(tr("overview.tproxyModeSwitched", { mode: label }));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setRouterTProxyBusy(false);
+    }
+  };
+
+  const [tunStackBusy, setTunStackBusy] = useState(false);
+  const handleSwitchDesktopTunStack = async (stack: "system" | "gvisor" | "mixed") => {
+    if ((tunState?.stack || "mixed") === stack) return;
+    setTunStackBusy(true);
+    try {
+      await api.setTUN({ enabled: isTunActive, stack });
+      await refreshAll();
+      notify(tr("overview.tunStackSwitched", { stack }));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setTunStackBusy(false);
+    }
+  };
+  const effectiveTsEnabled = tailscaleUnsupported
+    ? false
+    : tsConfig !== null
+      ? Boolean(tsConfig.enabled)
+      : tailscaleEnabled;
+  const effectiveTsState = tsStatus?.state || tailscaleState;
+
   const tsDotClass = (() => {
-    if (!tsConfig?.enabled) return "bg-muted-foreground/50";
-    switch (tsStatus?.state) {
+    if (!effectiveTsEnabled) return "bg-muted-foreground/50";
+    switch (effectiveTsState) {
       case "connected":
         return "bg-emerald-500 status-radar-dot";
       case "connecting":
@@ -306,20 +470,20 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
   })();
 
   const tsSummaryText = (() => {
-    if (!tsConfig?.enabled) return tr("overview.tailscaleOff");
-    switch (tsStatus?.state) {
+    if (!effectiveTsEnabled) return tr("overview.tailscaleOff");
+    switch (effectiveTsState) {
       case "connected":
-        if (tsStatus.ipv4 && (tsStatus.peers_total ?? 0) > 0) {
+        if (tsStatus?.ipv4 && (tsStatus.peers_total ?? 0) > 0) {
           return tr("overview.tailscaleConnectedPeers", {
             ip: tsStatus.ipv4,
             online: tsStatus.peers_online ?? 0,
             total: tsStatus.peers_total ?? 0,
           });
         }
-        if (tsStatus.ipv4) {
+        if (tsStatus?.ipv4) {
           return `${tr("tailscale.statusConnected")} · ${tsStatus.ipv4}`;
         }
-        return tsStatus.hostname?.trim()
+        return tsStatus?.hostname?.trim()
           ? tr("overview.tailscaleOn", { name: tsStatus.hostname.trim() })
           : tr("tailscale.statusConnected");
       case "connecting":
@@ -331,13 +495,12 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       case "stopped":
         return tr("overview.tailscaleStandby");
       default:
-        return tsConfig.hostname?.trim()
+        return tsConfig?.hostname?.trim()
           ? tr("overview.tailscaleOn", { name: tsConfig.hostname.trim() })
           : tr("overview.tailscaleOnDefault");
     }
   })();
 
-  const isAndroid = isAndroidClient();
   const activeGroup = groups.find((g) => g.id === status?.active_group_id);
   const activeNode = nodes.find((n) => n.id === status?.active_node_id);
   const resolvedGroupMember =
@@ -430,8 +593,8 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     <div className="space-y-6">
       {/* Hero Control Card */}
       <Card className={`prism-hero-surface border-border ${isProxyRunning ? "is-running" : ""}`}>
-        <CardContent className="flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="min-w-0 space-y-2">
+        <CardContent className="flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between lg:gap-5">
+          <div className="min-w-0 shrink-0 space-y-2 lg:max-w-[23rem]">
             <div className="flex flex-wrap items-center gap-2">
               <span
                 className={[
@@ -496,60 +659,75 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
             </div>
           </div>
 
-          <div className="flex min-w-0 max-w-full flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
-            <ProfileSwitcher compact />
-            <div
-              role="group"
-              aria-label={tr("overview.mode")}
-              className="grid w-full grid-cols-3 rounded-[6px] border border-border bg-background p-0.5 text-xs sm:inline-flex sm:w-auto sm:flex-nowrap"
-            >
-              {(["rule", "global", "direct"] as const).map((m) => {
-                const selected = currentMode === m;
-                const fullLabel =
-                  m === "rule" ? tr("routing.modeRule") : m === "global" ? tr("routing.modeGlobal") : tr("routing.modeDirect");
-                const shortLabel =
-                  m === "rule"
-                    ? tr("routing.modeRuleShort")
-                    : m === "global"
-                      ? tr("routing.modeGlobalShort")
-                      : tr("routing.modeDirectShort");
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    disabled={busy}
-                    aria-pressed={selected}
-                    onClick={() =>
-                      void updateRoutingPatch(
-                        { mode: m },
-                        locale === "zh-CN" ? `路由模式已切换为 ${fullLabel}` : `Routing mode switched to ${fullLabel}`,
-                      )
-                    }
-                    className={[
-                      "rounded-[4px] px-2 py-1 text-center max-md:min-h-[var(--m-btn-sm-h)] sm:px-2.5 font-medium transition-colors whitespace-nowrap truncate",
-                      selected
-                        ? "bg-primary text-primary-foreground"
-                        : "text-muted-foreground hover:text-foreground",
-                    ].join(" ")}
-                  >
-                    <span className="sm:hidden">{shortLabel}</span>
-                    <span className="hidden sm:inline">{fullLabel}</span>
-                  </button>
-                );
-              })}
+          <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end sm:justify-end lg:flex-1">
+            {/* Group 1: Profile / Scene Switcher */}
+            <div className="flex min-w-0 flex-col gap-1.5 sm:min-w-[16rem] sm:max-w-[20rem] sm:flex-1">
+              <span className="text-[11px] font-medium text-muted-foreground">{tr("overview.heroColScene")}</span>
+              <ProfileSwitcher compact fullWidth />
             </div>
 
-            <Button
-              type="button"
-              size="lg"
-              variant={isProxyRunning ? "destructive" : "default"}
-              disabled={busy}
-              onClick={() => void toggleConnect()}
-              className="min-w-32 shrink-0 rounded-[6px]"
-            >
-              <Power className="mr-2 h-4 w-4" aria-hidden="true" />
-              {isProxyRunning ? tr("action.disconnect") : tr("action.connect")}
-            </Button>
+            {/* Group 2: Routing Mode */}
+            <div className="flex shrink-0 flex-col gap-1.5 sm:w-[10.5rem]">
+              <span className="text-[11px] font-medium text-muted-foreground">{tr("overview.heroColMode")}</span>
+              <div
+                role="group"
+                aria-label={tr("overview.mode")}
+                className="grid h-9 w-full grid-cols-3 rounded-[6px] border border-border bg-background p-0.5 text-xs"
+              >
+                {(["rule", "global", "direct"] as const).map((m) => {
+                  const selected = currentMode === m;
+                  const fullLabel =
+                    m === "rule" ? tr("routing.modeRule") : m === "global" ? tr("routing.modeGlobal") : tr("routing.modeDirect");
+                  const shortLabel =
+                    m === "rule"
+                      ? tr("routing.modeRuleShort")
+                      : m === "global"
+                        ? tr("routing.modeGlobalShort")
+                        : tr("routing.modeDirectShort");
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={selected}
+                      title={fullLabel}
+                      onClick={() =>
+                        void updateRoutingPatch(
+                          { mode: m },
+                          locale === "zh-CN" ? `路由模式已切换为 ${fullLabel}` : `Routing mode switched to ${fullLabel}`,
+                        )
+                      }
+                      className={[
+                        "rounded-[4px] px-1.5 py-1 text-center font-medium transition-colors whitespace-nowrap truncate",
+                        selected
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      ].join(" ")}
+                    >
+                      {shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Group 3: Primary Connect / Disconnect CTA (strictly right-aligned across all viewports) */}
+            <div className="flex shrink-0 flex-col items-end gap-1.5 self-end sm:ml-auto sm:items-stretch lg:ml-0">
+              <span className="hidden text-[11px] font-medium text-muted-foreground sm:block">
+                {tr("overview.heroColAction")}
+              </span>
+              <Button
+                type="button"
+                size="lg"
+                variant={isProxyRunning ? "destructive" : "default"}
+                disabled={busy}
+                onClick={() => void toggleConnect()}
+                className="h-9 min-w-[8.5rem] shrink-0 rounded-[6px] px-4"
+              >
+                <Power className="mr-2 h-4 w-4" aria-hidden="true" />
+                {isProxyRunning ? tr("action.disconnect") : tr("action.connect")}
+              </Button>
+            </div>
           </div>
         </CardContent>
 
@@ -590,14 +768,199 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
 
       {/* Quick Toggles Row: 3+2 balanced two-row layout on PC, 4-card grid on Android */}
       {(() => {
-        const tunCard = (
-          <Card className="prism-surface h-full">
+        const routerTProxyEnabled = Boolean(routerTProxyCfg?.enabled ?? status?.tproxy_enabled);
+        const routerTProxyLiveActive = Boolean(routerTProxyStatus?.active);
+        const bypassRangeLabel =
+          routerTProxyCfg?.bypass_start_ip && routerTProxyCfg?.bypass_end_ip
+            ? `${routerTProxyCfg.bypass_start_ip}–${routerTProxyCfg.bypass_end_ip}`
+            : ".1–.99";
+
+        const routerTProxyCard = (
+          <Card
+            className={`prism-surface h-full ${
+              routerTProxyLiveActive
+                ? "border-emerald-500/35"
+                : routerTProxyEnabled
+                  ? "border-amber-500/35"
+                  : ""
+            }`}
+          >
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <Shield className="h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
                   <div className="min-w-0">
-                    <CardTitle className="text-sm font-semibold">{tr("overview.tunVpn")}</CardTitle>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          routerTProxyLiveActive
+                            ? "bg-emerald-500 status-radar-dot"
+                            : routerTProxyEnabled
+                              ? "bg-amber-500 animate-pulse"
+                              : "bg-muted-foreground/45"
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <CardTitle className="text-sm font-semibold">{tr("overview.tproxyTitle")}</CardTitle>
+                      <button
+                        type="button"
+                        onClick={() => navigateTo("settings", "settings-tproxy")}
+                        className="text-[11px] font-medium text-primary hover:underline"
+                      >
+                        {tr("overview.tproxyConfigure")}
+                      </button>
+                    </div>
+                    <CardDescription className="truncate text-xs tabular-nums">
+                      {routerTProxyLiveActive
+                        ? tr("overview.tproxyActiveDesc", { range: bypassRangeLabel })
+                        : routerTProxyEnabled
+                          ? tr("overview.tproxyWaitingDesc")
+                          : tr("overview.tproxyOffDesc")}
+                    </CardDescription>
+                  </div>
+                </div>
+                <Switch
+                  aria-label={tr("overview.tproxyTitle")}
+                  checked={routerTProxyEnabled}
+                  disabled={busy || routerTProxyBusy}
+                  onCheckedChange={(checked) => void handleToggleRouterTProxy(checked)}
+                />
+              </div>
+            </CardHeader>
+            {routerTProxyStatus ? (
+              <CardContent className="space-y-2 pt-0 text-[10px]">
+                {/* Direct 4-Engine Segmented Switcher (TPROXY / TUN system / gVisor / mixed) */}
+                {(() => {
+                  const activeMode = (
+                    routerTProxyCfg?.mode ||
+                    routerTProxyStatus.mode ||
+                    status?.tproxy_mode ||
+                    "tproxy"
+                  ).toLowerCase() as RouterTransparentMode;
+                  const tunDevReady = routerTProxyStatus.has_tun_device !== false;
+                  const gvisorReady = routerTProxyStatus.has_gvisor !== false;
+                  const engineOpts: Array<{
+                    id: RouterTransparentMode;
+                    label: string;
+                    disabled: boolean;
+                    hint: string;
+                  }> = [
+                    {
+                      id: "tproxy",
+                      label: "TPROXY",
+                      disabled: false,
+                      hint: tr("settings.tproxyCardTproxyDesc"),
+                    },
+                    {
+                      id: "tun-system",
+                      label: "system",
+                      disabled: !tunDevReady,
+                      hint: !tunDevReady
+                        ? tr("settings.tproxyTunDeviceUnavailable")
+                        : tr("settings.tproxyCardSystemDesc"),
+                    },
+                    {
+                      id: "tun-gvisor",
+                      label: "gVisor",
+                      disabled: !tunDevReady || !gvisorReady,
+                      hint: !tunDevReady
+                        ? tr("settings.tproxyTunDeviceUnavailable")
+                        : !gvisorReady
+                          ? tr("settings.tproxyGvisorUnavailable")
+                          : tr("settings.tproxyCardGvisorDesc"),
+                    },
+                    {
+                      id: "tun-mixed",
+                      label: "mixed",
+                      disabled: !tunDevReady || !gvisorReady,
+                      hint: !tunDevReady
+                        ? tr("settings.tproxyTunDeviceUnavailable")
+                        : !gvisorReady
+                          ? tr("settings.tproxyGvisorUnavailable")
+                          : tr("settings.tproxyCardMixedDesc"),
+                    },
+                  ];
+                  return (
+                    <div
+                      role="radiogroup"
+                      aria-label={tr("settings.tproxyModeLabel")}
+                      className="grid grid-cols-4 gap-0.5 rounded-[7px] border border-border bg-muted/40 p-0.5"
+                    >
+                      {engineOpts.map((opt) => {
+                        const selected = activeMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            disabled={busy || routerTProxyBusy || opt.disabled}
+                            title={opt.hint}
+                            onClick={() => void handleSwitchRouterMode(opt.id)}
+                            className={[
+                              "min-h-6 truncate rounded-[5px] px-1 py-0.5 text-center font-mono text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                              selected
+                                ? "bg-primary text-primary-foreground shadow-xs"
+                                : "text-muted-foreground hover:bg-background/70 hover:text-foreground",
+                            ].join(" ")}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="badge-radius border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-muted-foreground">
+                    {(() => {
+                      const m = (routerTProxyCfg?.mode || routerTProxyStatus.mode || status?.tproxy_mode || "tproxy").toLowerCase();
+                      if (m.startsWith("tun-")) {
+                        return `prismray0 ${routerTProxyStatus.tun_ready ? "UP" : "--"}`;
+                      }
+                      return `:${routerTProxyCfg?.tproxy_port || status?.tproxy_port || 12345}`;
+                    })()}
+                  </span>
+                  {routerTProxyCfg?.dns_enabled !== false ? (
+                    <span className="badge-radius border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-muted-foreground">
+                      DNS :{routerTProxyCfg?.dns_port || 1053}
+                    </span>
+                  ) : null}
+                  {routerTProxyStatus.hwnat_present ? (
+                    <span
+                      className={`badge-radius border px-1.5 py-0.5 font-medium ${
+                        routerTProxyStatus.hwnat_enabled
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                          : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      }`}
+                    >
+                      {routerTProxyStatus.hwnat_enabled
+                        ? tr("overview.tproxyHwnatOnBadge")
+                        : tr("overview.tproxyHwnatOffBadge")}
+                    </span>
+                  ) : null}
+                </div>
+              </CardContent>
+            ) : null}
+          </Card>
+        );
+
+        const tunCard = (
+          <Card className={`prism-surface h-full ${tunUnsupported ? "opacity-80" : ""}`}>
+            <CardHeader className="pb-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <Shield className={`h-5 w-5 shrink-0 ${tunUnsupported ? "text-muted-foreground" : "text-primary"}`} aria-hidden="true" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <CardTitle className="text-sm font-semibold">{tr("overview.tunVpn")}</CardTitle>
+                      {tunUnsupported ? (
+                        <span className="badge-radius border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {tr("overview.featureUnsupported")}
+                        </span>
+                      ) : null}
+                    </div>
                     <CardDescription className="text-xs">
                       {isAndroid
                         ? "Android VpnService · Full TUN"
@@ -609,72 +972,114 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                 </div>
                 <Switch
                   aria-label={tr("overview.tunVpn")}
-                  checked={isTunActive}
-                  disabled={busy}
+                  checked={tunUnsupported ? false : isTunActive}
+                  disabled={busy || tunUnsupported}
                   onCheckedChange={(checked) => void toggleTUN(checked)}
                 />
               </div>
             </CardHeader>
-            {!isAndroid &&
-            (tunState?.privilege?.os === "linux" || tunState?.privilege?.os === "darwin") &&
-            !tunState.privilege.ready_without_password ? (
+            {tunUnsupported ? (
+              <CardContent className="pt-0">
+                <p className="text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                  {tunUnsupportedReason || tr("overview.featureUnsupported")}
+                </p>
+              </CardContent>
+            ) : !isAndroid ? (
               <CardContent className="space-y-2 pt-0">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={authorizing}
-                  onClick={() => void handleAuthorizeTun()}
+                <div
+                  role="radiogroup"
+                  aria-label="TUN stack"
+                  className="grid grid-cols-3 gap-0.5 rounded-[7px] border border-border bg-muted/40 p-0.5"
                 >
-                  <ShieldCheck className="mr-2 h-4 w-4" aria-hidden="true" />
-                  {tr("overview.authorizeTun")}
-                </Button>
-                {tunState.privilege.os === "darwin" ? (
+                  {(["system", "gvisor", "mixed"] as const).map((stk) => {
+                    const selected = (tunState?.stack || "mixed") === stk;
+                    return (
+                      <button
+                        key={stk}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        disabled={busy || tunStackBusy}
+                        onClick={() => void handleSwitchDesktopTunStack(stk)}
+                        className={[
+                          "min-h-6 truncate rounded-[5px] px-1 py-0.5 text-center font-mono text-[11px] font-medium transition-colors disabled:opacity-40",
+                          selected
+                            ? "bg-primary text-primary-foreground shadow-xs"
+                            : "text-muted-foreground hover:bg-background/70 hover:text-foreground",
+                        ].join(" ")}
+                      >
+                        {stk === "gvisor" ? "gVisor" : stk}
+                      </button>
+                    );
+                  })}
+                </div>
+                {(tunState?.privilege?.os === "linux" || tunState?.privilege?.os === "darwin") &&
+                !tunState.privilege.ready_without_password ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={authorizing}
+                    onClick={() => void handleAuthorizeTun()}
+                  >
+                    <ShieldCheck className="mr-2 h-4 w-4" aria-hidden="true" />
+                    {tr("overview.authorizeTun")}
+                  </Button>
+                ) : null}
+                {tunState?.privilege?.os === "darwin" ? (
                   <p className="text-[11px] leading-snug text-muted-foreground">
                     {tr("overview.macosUtunHint")}
                   </p>
+                ) : tunState?.privilege?.os === "windows" && !tunState.privilege.ready_without_password ? (
+                  <p className="text-[11px] leading-snug text-amber-600 dark:text-amber-400">
+                    {tr("overview.windowsAdminTunHint")}
+                  </p>
                 ) : null}
-              </CardContent>
-            ) : !isAndroid && tunState?.privilege?.os === "darwin" ? (
-              <CardContent className="pt-0">
-                <p className="text-[11px] leading-snug text-muted-foreground">
-                  {tr("overview.macosUtunHint")}
-                </p>
-              </CardContent>
-            ) : !isAndroid &&
-              tunState?.privilege?.os === "windows" &&
-              !tunState.privilege.ready_without_password ? (
-              <CardContent className="pt-0">
-                <p className="text-[11px] leading-snug text-amber-600 dark:text-amber-400">
-                  {tr("overview.windowsAdminTunHint")}
-                </p>
               </CardContent>
             ) : null}
           </Card>
         );
 
+        const mixedListenDisplay =
+          status?.mixed_listen && status.mixed_listen !== "127.0.0.1"
+            ? formatHostPort(status.mixed_listen, status?.mixed_port || 10808)
+            : `${tr("overview.mixedPort")}: ${status?.mixed_port || 10808}`;
+
         const sysProxyCard = (
-          <Card className="prism-surface h-full">
+          <Card className={`prism-surface h-full ${sysProxyUnsupported ? "opacity-80" : ""}`}>
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <Globe className="h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
+                  <Globe className={`h-5 w-5 shrink-0 ${sysProxyUnsupported ? "text-muted-foreground" : "text-primary"}`} aria-hidden="true" />
                   <div className="min-w-0">
-                    <CardTitle className="text-sm font-semibold">{tr("overview.systemProxy")}</CardTitle>
+                    <div className="flex items-center gap-1.5">
+                      <CardTitle className="text-sm font-semibold">{tr("overview.systemProxy")}</CardTitle>
+                      {sysProxyUnsupported ? (
+                        <span className="badge-radius border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {tr("overview.featureUnsupported")}
+                        </span>
+                      ) : null}
+                    </div>
                     <CardDescription className="text-xs tabular-nums">
-                      {tr("overview.mixedPort")}: {status?.mixed_port || 10808}
+                      {mixedListenDisplay}
                     </CardDescription>
                   </div>
                 </div>
                 <Switch
                   aria-label={tr("overview.systemProxy")}
-                  checked={systemProxyEnabled}
-                  disabled={busy}
+                  checked={sysProxyUnsupported ? false : systemProxyEnabled}
+                  disabled={busy || sysProxyUnsupported}
                   onCheckedChange={(checked) => void toggleSystemProxy(checked)}
                 />
               </div>
             </CardHeader>
-            {isTunActive && systemProxyEnabled ? (
+            {sysProxyUnsupported ? (
+              <CardContent className="pt-0">
+                <p className="text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                  {sysProxyUnsupportedReason || tr("overview.featureUnsupported")}
+                </p>
+              </CardContent>
+            ) : isTunActive && systemProxyEnabled ? (
               <CardContent className="pt-0">
                 <p className="text-[11px] leading-snug text-muted-foreground">
                   {tr("overview.tunAndSysProxyHint")}
@@ -744,62 +1149,74 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
         );
 
         const tailscaleCard = (
-          <Card className={`prism-surface h-full ${tsStatus?.state === "error" ? "border-destructive/50" : tsStatus?.state === "connected" ? "border-emerald-500/35" : ""}`}>
+          <Card className={`prism-surface h-full ${tailscaleUnsupported ? "opacity-80" : tsStatus?.state === "error" ? "border-destructive/50" : tsStatus?.state === "connected" ? "border-emerald-500/35" : ""}`}>
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <Network className="h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
+                  <Network className={`h-5 w-5 shrink-0 ${tailscaleUnsupported ? "text-muted-foreground" : "text-primary"}`} aria-hidden="true" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className={`h-2 w-2 shrink-0 rounded-full ${tsDotClass}`} aria-hidden="true" />
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${tailscaleUnsupported ? "bg-muted-foreground/40" : tsDotClass}`} aria-hidden="true" />
                       <CardTitle className="text-sm font-semibold">{tr("overview.tailscaleTitle")}</CardTitle>
-                      <button
-                        type="button"
-                        onClick={() => navigateTo("routing", "routing-tailscale")}
-                        className="text-[11px] font-medium text-primary hover:underline"
-                      >
-                        {tr("overview.tailscaleConfigure")}
-                      </button>
+                      {tailscaleUnsupported ? (
+                        <span className="badge-radius border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {tr("overview.featureUnsupported")}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => navigateTo("routing", "routing-tailscale")}
+                          className="text-[11px] font-medium text-primary hover:underline"
+                        >
+                          {tr("overview.tailscaleConfigure")}
+                        </button>
+                      )}
                     </div>
                     <CardDescription
-                      className={`truncate text-xs ${tsStatus?.state === "error" ? "cursor-pointer text-destructive" : tsStatus?.state === "needs_auth" ? "cursor-pointer text-amber-600 dark:text-amber-400" : tsStatus?.ipv4 ? "font-mono" : ""}`}
+                      className={`truncate text-xs ${tailscaleUnsupported ? "" : tsStatus?.state === "error" ? "cursor-pointer text-destructive" : tsStatus?.state === "needs_auth" ? "cursor-pointer text-amber-600 dark:text-amber-400" : tsStatus?.ipv4 ? "font-mono" : ""}`}
                       onClick={
-                        tsStatus?.state === "error" || tsStatus?.state === "needs_auth"
+                        !tailscaleUnsupported && (tsStatus?.state === "error" || tsStatus?.state === "needs_auth")
                           ? () => navigateTo("routing", "routing-tailscale")
                           : undefined
                       }
                     >
-                      {!tsConfig?.enabled && sysTailscale?.detected && routing?.bypass_system_tailscale !== false
-                        ? tr("overview.systemTailscaleBypassed", { iface: sysTailscale.interface || "tailscale0" })
-                        : tsSummaryText}
+                      {tailscaleUnsupported
+                        ? tr("overview.tailscaleOff")
+                        : !effectiveTsEnabled && sysTailscale?.detected && routing?.bypass_system_tailscale !== false
+                          ? tr("overview.systemTailscaleBypassed", { iface: sysTailscale.interface || "tailscale0" })
+                          : tsSummaryText}
                     </CardDescription>
                   </div>
                 </div>
                 <Switch
                   aria-label={tr("overview.tailscaleTitle")}
-                  checked={Boolean(tsConfig?.enabled)}
-                  disabled={busy || tsBusy}
+                  checked={tailscaleUnsupported ? false : effectiveTsEnabled}
+                  disabled={busy || tsBusy || tailscaleUnsupported}
                   onCheckedChange={(checked) => void handleToggleTailscale(checked)}
                 />
               </div>
             </CardHeader>
+            {tailscaleUnsupported ? (
+              <CardContent className="pt-0">
+                <p className="text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                  {tailscaleUnsupportedReason || tr("overview.featureUnsupported")}
+                </p>
+              </CardContent>
+            ) : null}
           </Card>
         );
 
-        if (isAndroid) {
-          return (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-              {tunCard}
-              {killSwitchCard}
-              {webrtcCard}
-              {tailscaleCard}
-            </div>
-          );
-        }
-        return (
+        const quickTogglesGrid = isAndroid ? (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+            {tunCard}
+            {killSwitchCard}
+            {webrtcCard}
+            {tailscaleCard}
+          </div>
+        ) : (
           <div className="space-y-4">
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              {tunCard}
+              {routerTProxySupported ? routerTProxyCard : tunCard}
               {sysProxyCard}
               {killSwitchCard}
             </div>
@@ -809,92 +1226,157 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
             </div>
           </div>
         );
-      })()}
 
-      {/* Tailscale Network Devices Card */}
-      {tsConfig?.enabled ? (
-        <Card>
-          <CardHeader className="pb-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <Network className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-                <CardTitle className="text-base">{tr("overview.tailscalePeersTitle")}</CardTitle>
-                {(tsStatus?.peers_total ?? 0) > 0 ? (
-                  <span className="badge-radius border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
-                    {tr("overview.tailscalePeersCount", {
-                      online: tsStatus?.peers_online ?? 0,
-                      total: tsStatus?.peers_total ?? 0,
-                    })}
-                  </span>
-                ) : null}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  disabled={tsRefreshing}
-                  onClick={() => void refreshTailscaleNow()}
-                  aria-label={tr("action.refresh")}
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${tsRefreshing ? "animate-spin" : ""}`} aria-hidden="true" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() => navigateTo("routing", "routing-tailscale")}
-                >
-                  {tr("overview.tailscaleConfigure")}
-                </Button>
-              </div>
-            </div>
+        return (
+          <div>
+            {quickTogglesGrid}
 
-            {tsStatus?.ipv4 || tsStatus?.dns_name ? (
-              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 overflow-hidden rounded-[8px] border border-primary/25 bg-primary/5 px-2.5 py-2 text-xs">
-                <span className="badge-radius inline-flex shrink-0 items-center gap-1.5 border border-primary/30 bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                  <span className={`h-1.5 w-1.5 rounded-full ${tsDotClass}`} aria-hidden="true" />
-                  {tr("overview.tailscalePeerSelf")}
-                </span>
-                {tsStatus.hostname ? (
-                  <span className="min-w-0 truncate font-medium text-foreground">{tsStatus.hostname}</span>
-                ) : null}
-                {tsStatus.ipv4 ? (
-                  <button
-                    type="button"
-                    onClick={() => void copyText(tsStatus.ipv4 || "")}
-                    title={tr("toast.clickToCopy")}
-                    className="inline-flex max-w-full min-w-0 items-center gap-1 font-mono text-foreground hover:text-primary"
-                  >
-                    <strong className="truncate">{tsStatus.ipv4}</strong>
-                    <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                  </button>
-                ) : null}
-                {tsStatus.dns_name ? (
-                  <button
-                    type="button"
-                    onClick={() => void copyText(tsStatus.dns_name || "")}
-                    title={`${tsStatus.dns_name} (${tr("toast.clickToCopy")})`}
-                    className="flex max-w-full min-w-0 items-center gap-1 overflow-hidden font-mono text-muted-foreground hover:text-primary"
-                  >
-                    <span className="min-w-0 flex-1 truncate text-left">{tsStatus.dns_name}</span>
-                    <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-          </CardHeader>
+            {/* Tailscale Network Devices Card: pre-rendered via cached enabled state & default-collapsed compact bar */}
+            <div
+              className="prism-collapsible"
+              data-open={effectiveTsEnabled ? "true" : "false"}
+              aria-hidden={!effectiveTsEnabled}
+              inert={!effectiveTsEnabled}
+            >
+              <div className="prism-collapsible-inner">
+                <div className="pt-6">
+                  <Card className="overflow-hidden">
+                    <CardHeader className="px-4 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                          <CardTitle className="text-sm font-semibold sm:text-base">
+                            <button
+                              type="button"
+                              aria-expanded={tsPeersExpanded}
+                              onClick={toggleTsPeersExpanded}
+                              className="inline-flex items-center gap-2 text-left transition-colors hover:text-primary"
+                            >
+                              <Network className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+                              <span>{tr("overview.tailscalePeersTitle")}</span>
+                            </button>
+                          </CardTitle>
+                          {(tsStatus?.peers_total ?? 0) > 0 ? (
+                            <span className="badge-radius inline-flex items-center gap-1.5 border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
+                              <span className={`h-1.5 w-1.5 rounded-full ${tsDotClass}`} aria-hidden="true" />
+                              {tr("overview.tailscalePeersCount", {
+                                online: tsStatus?.peers_online ?? 0,
+                                total: tsStatus?.peers_total ?? 0,
+                              })}
+                            </span>
+                          ) : !tsStatus ? (
+                            <span className="badge-radius inline-flex items-center gap-1.5 border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                              <span className={`h-1.5 w-1.5 rounded-full ${tsDotClass}`} aria-hidden="true" />
+                              {tr("overview.tailscalePeersLoading")}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center" aria-hidden="true">
+                              <span className={`h-2 w-2 rounded-full ${tsDotClass}`} />
+                            </span>
+                          )}
+                          {tsStatus?.ipv4 ? (
+                            <button
+                              type="button"
+                              onClick={() => void copyText(tsStatus.ipv4 || "")}
+                              title={tr("toast.clickToCopy")}
+                              className="badge-radius inline-flex max-w-full min-w-0 items-center gap-1 border border-primary/25 bg-primary/5 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                            >
+                              <span className="truncate font-medium">{tsStatus.ipv4}</span>
+                              <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                            </button>
+                          ) : null}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs"
+                            disabled={tsRefreshing}
+                            onClick={() => void refreshTailscaleNow()}
+                            aria-label={tr("action.refresh")}
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${tsRefreshing ? "animate-spin" : ""}`} aria-hidden="true" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() => navigateTo("routing", "routing-tailscale")}
+                          >
+                            {tr("overview.tailscaleConfigure")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+                            aria-expanded={tsPeersExpanded}
+                            aria-label={
+                              tsPeersExpanded
+                                ? tr("overview.tailscalePeersCollapse")
+                                : tr("overview.tailscalePeersExpand")
+                            }
+                            onClick={toggleTsPeersExpanded}
+                          >
+                            <ChevronDown
+                              className={`prism-collapsible-chevron h-4 w-4 ${tsPeersExpanded ? "rotate-180" : ""}`}
+                              aria-hidden="true"
+                            />
+                          </Button>
+                        </div>
+                      </div>
+                    </CardHeader>
 
-          <CardContent className="pt-0">
-            <input
-              ref={taildropInputRef}
-              type="file"
-              className="hidden"
-              onChange={(e) => void handlePeerTaildropFileSelected(e.target.files?.[0])}
-            />
-            {tsStatus?.peers && tsStatus.peers.length > 0 ? (
+                    <div
+                      className="prism-collapsible"
+                      data-open={tsPeersExpanded ? "true" : "false"}
+                      aria-hidden={!tsPeersExpanded}
+                      inert={!tsPeersExpanded}
+                    >
+                      <div className="prism-collapsible-inner">
+                        <CardContent className="space-y-3 border-t border-border/60 pt-3 pb-4">
+                          {tsStatus?.ipv4 || tsStatus?.dns_name ? (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 overflow-hidden rounded-[8px] border border-primary/25 bg-primary/5 px-2.5 py-2 text-xs">
+                              <span className="badge-radius inline-flex shrink-0 items-center gap-1.5 border border-primary/30 bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                                <span className={`h-1.5 w-1.5 rounded-full ${tsDotClass}`} aria-hidden="true" />
+                                {tr("overview.tailscalePeerSelf")}
+                              </span>
+                              {tsStatus.hostname ? (
+                                <span className="min-w-0 truncate font-medium text-foreground">{tsStatus.hostname}</span>
+                              ) : null}
+                              {tsStatus.ipv4 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void copyText(tsStatus.ipv4 || "")}
+                                  title={tr("toast.clickToCopy")}
+                                  className="inline-flex max-w-full min-w-0 items-center gap-1 font-mono text-foreground hover:text-primary"
+                                >
+                                  <strong className="truncate">{tsStatus.ipv4}</strong>
+                                  <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                                </button>
+                              ) : null}
+                              {tsStatus.dns_name ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void copyText(tsStatus.dns_name || "")}
+                                  title={`${tsStatus.dns_name} (${tr("toast.clickToCopy")})`}
+                                  className="flex max-w-full min-w-0 items-center gap-1 overflow-hidden font-mono text-muted-foreground hover:text-primary"
+                                >
+                                  <span className="min-w-0 flex-1 truncate text-left">{tsStatus.dns_name}</span>
+                                  <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          <input
+                            ref={taildropInputRef}
+                            type="file"
+                            className="hidden"
+                            onChange={(e) => void handlePeerTaildropFileSelected(e.target.files?.[0])}
+                          />
+                          {tsStatus?.peers && tsStatus.peers.length > 0 ? (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {tsStatus.peers.map((peer, idx) => {
                   const ip = peer.ipv4 || peer.tailscale_ips?.[0] || "";
@@ -1026,9 +1508,16 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                   : tr("overview.tailscalePeersEmpty")}
               </p>
             )}
-          </CardContent>
-        </Card>
-      ) : null}
+                        </CardContent>
+                      </div>
+                    </div>
+                  </Card>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Live Traffic + History Chart */}
       <Card>
@@ -1199,6 +1688,21 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       </Card>
 
       {/* Primary Exit & Multi-Inbound Mapping Matrix */}
+      {(() => {
+        const defaultMixedEndpoint = formatHostPort(status?.mixed_listen, status?.mixed_port || 10808);
+        const routerMode = (status?.tproxy_mode || routerTProxyCfg?.mode || "tproxy").toLowerCase();
+        const defaultInboundProtocolLabel = status?.tproxy_enabled
+          ? routerMode === "tun-gvisor"
+            ? `TUN (gVisor) / mixed · ${defaultMixedEndpoint}`
+            : routerMode === "tun-system"
+              ? `TUN (system) / mixed · ${defaultMixedEndpoint}`
+              : routerMode === "tun-mixed"
+                ? `TUN (mixed) / mixed · ${defaultMixedEndpoint}`
+                : `TPROXY :${status.tproxy_port || 12345} / mixed · ${defaultMixedEndpoint}`
+          : isTunActive || isAndroid
+            ? `TUN / mixed · ${defaultMixedEndpoint}`
+            : `mixed · ${defaultMixedEndpoint}`;
+        return (
       <Card>
         <CardHeader className="flex flex-col gap-2 pb-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
@@ -1233,7 +1737,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border/60 pt-2">
                 <span className="shrink-0 text-muted-foreground">{tr("overview.portProtocol")}</span>
                 <span className="mono-num text-right text-foreground break-all">
-                  TUN / mixed · 127.0.0.1:{status?.mixed_port || 10808}
+                  {defaultInboundProtocolLabel}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-3">
@@ -1267,7 +1771,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                 <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-2">
                   <span className="shrink-0 text-muted-foreground">{tr("overview.portProtocol")}</span>
                   <span className="truncate mono-num text-right text-foreground">
-                    {l.protocol} · {l.address}:{l.port}
+                    {l.protocol} · {formatHostPort(l.address, l.port)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-3">
@@ -1295,7 +1799,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                 <tr className="bg-accent/25">
                   <td className="px-3 py-2 font-semibold text-foreground whitespace-nowrap">{tr("overview.defaultExit")}</td>
                   <td className="px-3 py-2 mono-num text-muted-foreground whitespace-nowrap">
-                    TUN / mixed · 127.0.0.1:{status?.mixed_port || 10808}
+                    {defaultInboundProtocolLabel}
                   </td>
                   <td className="px-3 py-2">
                     <span className="inline-flex items-center badge-radius border border-primary/30 bg-primary/15 px-2 py-0.5 font-medium text-primary whitespace-nowrap">
@@ -1328,7 +1832,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       </div>
                     </td>
                     <td className="px-3 py-2 mono-num text-muted-foreground whitespace-nowrap">
-                      {l.protocol} · {l.address}:{l.port}
+                      {l.protocol} · {formatHostPort(l.address, l.port)}
                     </td>
                     <td className="px-3 py-2">
                       <span className="inline-flex items-center badge-radius border border-border bg-background px-2 py-0.5 font-medium text-foreground whitespace-nowrap">
@@ -1352,6 +1856,8 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
           </div>
         </CardContent>
       </Card>
+        );
+      })()}
     </div>
   );
 }

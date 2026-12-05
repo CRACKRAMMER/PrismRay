@@ -48,12 +48,21 @@ export function isAutoUpdateCheckEnabled(): boolean {
   }
 }
 
-export function loadCachedUpdateResult(): AppUpdateCheckResult | null {
+function normalizeVersion(raw?: string): string {
+  return (raw || "").trim().replace(/^v/i, "");
+}
+
+export function loadCachedUpdateResult(expectedVersion?: string): AppUpdateCheckResult | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage.getItem(LAST_UPDATE_RESULT_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as AppUpdateCheckResult;
+    const parsed = JSON.parse(raw) as AppUpdateCheckResult;
+    const want = normalizeVersion(expectedVersion);
+    if (want && normalizeVersion(parsed.current_version) !== want) {
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -94,13 +103,15 @@ async function openExternalLink(url: string): Promise<void> {
 }
 
 export function AppUpdateCard() {
-  const { tr, notify, pendingAction, consumePendingAction } = useAppStore();
+  const { status, tr, notify, pendingAction, consumePendingAction } = useAppStore();
+  const fallbackVersion = normalizeVersion(tr("app.version"));
+  const liveVersion = normalizeVersion(status?.app_version) || fallbackVersion;
   const [checking, setChecking] = useState(false);
   const [apkPhase, setApkPhase] = useState<string>("");
   const [apkProgress, setApkProgress] = useState<number>(0);
   const [includePrerelease, setIncludePrerelease] = useState(false);
   const [autoCheck, setAutoCheck] = useState<boolean>(() => isAutoUpdateCheckEnabled());
-  const [result, setResult] = useState<AppUpdateCheckResult | null>(() => loadCachedUpdateResult());
+  const [result, setResult] = useState<AppUpdateCheckResult | null>(() => loadCachedUpdateResult(liveVersion));
   const isAndroid = isAndroidClient();
 
   const runCheck = useCallback(
@@ -134,6 +145,18 @@ export function AppUpdateCard() {
     [includePrerelease, notify, tr]
   );
 
+  // Sync live backend version against cached check result; invalidate stale cache & re-check automatically.
+  useEffect(() => {
+    const backendVer = normalizeVersion(status?.app_version);
+    if (!backendVer) return;
+    if (result && normalizeVersion(result.current_version) !== backendVer) {
+      setResult(null);
+      if (autoCheck && !checking) {
+        void runCheck(true);
+      }
+    }
+  }, [status?.app_version, result, autoCheck, checking, runCheck]);
+
   useEffect(() => {
     if (pendingAction === "update-check" && consumePendingAction("update-check")) {
       void runCheck(false);
@@ -143,6 +166,12 @@ export function AppUpdateCard() {
   useEffect(() => {
     const onTrigger = () => {
       void runCheck(false);
+    };
+    const onBadgeUpdated = () => {
+      const fresh = loadCachedUpdateResult(liveVersion);
+      if (fresh) {
+        setResult(fresh);
+      }
     };
     const onApkProgress = (ev: Event) => {
       const detail = (
@@ -167,12 +196,14 @@ export function AppUpdateCard() {
       }
     };
     window.addEventListener(TRIGGER_UPDATE_CHECK_EVENT, onTrigger);
+    window.addEventListener(APP_UPDATE_BADGE_EVENT, onBadgeUpdated);
     window.addEventListener("prismray-apk-update-progress", onApkProgress);
     return () => {
       window.removeEventListener(TRIGGER_UPDATE_CHECK_EVENT, onTrigger);
+      window.removeEventListener(APP_UPDATE_BADGE_EVENT, onBadgeUpdated);
       window.removeEventListener("prismray-apk-update-progress", onApkProgress);
     };
-  }, [runCheck, notify, tr]);
+  }, [runCheck, notify, tr, liveVersion]);
 
   const assetSha256 = (result?.recommended_asset?.sha256 || "").trim().toLowerCase();
   const hasVerifiedApkSha = /^[a-f0-9]{64}$/.test(assetSha256);
@@ -211,7 +242,6 @@ export function AppUpdateCard() {
   const effectiveHasUpdate = Boolean(result?.has_update);
   const effectiveLatest = result?.latest_version || "";
   const effectiveNotes = result?.release_notes || "";
-  const fallbackVersion = tr("app.version").replace(/^v/i, "");
 
   return (
     <div className="space-y-3 rounded-[10px] border border-border bg-muted/30 p-3.5">
@@ -220,7 +250,7 @@ export function AppUpdateCard() {
           <ArrowUpCircle className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
           <span className="font-semibold text-foreground">{tr("update.title")}</span>
           <span className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-            v{result?.current_version || fallbackVersion}
+            v{liveVersion}
           </span>
           {result?.platform ? (
             <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">

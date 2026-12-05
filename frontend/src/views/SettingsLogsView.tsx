@@ -25,6 +25,7 @@ import {
   Save,
   ScrollText,
   Server,
+  Shield,
   ShieldAlert,
   Trash2,
   Upload,
@@ -38,6 +39,11 @@ import {
   type GpuStatus,
   type HealthSettings,
   type ListenConfig,
+  type NetworkInterfaceInfo,
+  type RouterTProxyConfig,
+  type RouterTProxyStatus,
+  type RouterTransparentMode,
+  type SessionPolicy,
   api,
   clearAndroidBiometricKey,
   enrollAndroidBiometricKey,
@@ -67,7 +73,7 @@ import {
   splitMilliseconds,
   splitSeconds,
 } from "../lib/duration.ts";
-import { formatBytes } from "../lib/helpers.ts";
+import { computeIPv4RangeCIDRs, formatBytes } from "../lib/helpers.ts";
 import { type TranslationKey } from "../lib/i18n.ts";
 import { RULE_SET_CATALOG, type RuleSetCatalogEntry } from "../lib/ruleSetCatalog.ts";
 import { ALL_CONNECTION_COLUMNS, type ConnectionColumnId, useAppStore, useLogsTelemetry } from "../store/appStore.ts";
@@ -77,7 +83,7 @@ import { AppUpdateCard } from "../components/AppUpdateCard.tsx";
 import { HelpTip } from "../components/HelpTip.tsx";
 import { type ListenerExitValue, NodeMultiSelectDropdown } from "../components/NodeMultiSelectDropdown.tsx";
 import { RoutingQrModal } from "../components/RoutingQrModal.tsx";
-import { SectionAnchorBar } from "../components/SectionAnchorBar.tsx";
+import { SectionAnchorBar, scrollToAnchorElement } from "../components/SectionAnchorBar.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card.tsx";
 import { Checkbox } from "../components/ui/checkbox.tsx";
@@ -104,6 +110,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     subscriptions,
     customNodeTabs,
     routing,
+    status,
     authStatus,
     setAuthStatus,
     listeners,
@@ -162,17 +169,40 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const [settingsDraft, setSettingsDraft] = useState<AppSettings | null>(null);
   const [settingsBaseline, setSettingsBaseline] = useState<AppSettings | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterfaceInfo[]>([]);
+  const [loadingInterfaces, setLoadingInterfaces] = useState(false);
   const [autostartState, setAutostartState] = useState<AutostartStatus | null>(null);
   const [savingAutostart, setSavingAutostart] = useState(false);
   const isAndroid = androidBridge.available();
   const [androidBootAutostart, setAndroidBootAutostart] = useState<boolean>(() =>
     androidBridge.available() ? androidBridge.getBootAutostart() : false,
   );
+  const [androidVpnNotification, setAndroidVpnNotification] = useState<boolean>(() =>
+    androidBridge.available() ? androidBridge.getVpnNotificationEnabled() : true,
+  );
 
   const [lockPassword, setLockPassword] = useState("");
   const [lockCurrentPassword, setLockCurrentPassword] = useState("");
   const [allowLanFetch, setAllowLanFetch] = useState(false);
   const [savingLanFetch, setSavingLanFetch] = useState(false);
+  const [sessionPolicy, setSessionPolicy] = useState<SessionPolicy>(() => ({
+    idle_lock_minutes: authStatus?.idle_lock_minutes ?? 15,
+    auto_start_proxy_when_locked: authStatus?.auto_start_proxy_when_locked ?? false,
+    biometric_auto_prompt: authStatus?.biometric_auto_prompt ?? true,
+  }));
+  const [savingSessionPolicy, setSavingSessionPolicy] = useState(false);
+  const [appliancePwOpen, setAppliancePwOpen] = useState(false);
+  const [appliancePw, setAppliancePw] = useState("");
+  const [savingAppliance, setSavingAppliance] = useState(false);
+
+  const routerTProxySupported = !isAndroid && Boolean(status?.capabilities?.router_tproxy?.supported);
+  const [tproxyDraft, setTproxyDraft] = useState<RouterTProxyConfig | null>(null);
+  const [tproxyStatus, setTproxyStatus] = useState<RouterTProxyStatus | null>(null);
+  const [tproxyExtraSrcText, setTproxyExtraSrcText] = useState("");
+  const [tproxyExtraDstText, setTproxyExtraDstText] = useState("");
+  const [savingTProxy, setSavingTProxy] = useState(false);
+  const [reloadingTProxy, setReloadingTProxy] = useState(false);
+  const [togglingHwnat, setTogglingHwnat] = useState(false);
   const [backupPassphrase, setBackupPassphrase] = useState("");
   const [pendingEncryptedImport, setPendingEncryptedImport] = useState<{
     mode: "restore" | "merge";
@@ -272,6 +302,19 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     notify(tr("settings.appearanceResetDone"), "success");
   };
 
+  const refreshNetworkInterfaces = async () => {
+    if (isAndroid) return;
+    setLoadingInterfaces(true);
+    try {
+      const list = await api.getNetworkInterfaces();
+      setNetworkInterfaces(list);
+    } catch {
+      // Ignore transient network interface lookup errors.
+    } finally {
+      setLoadingInterfaces(false);
+    }
+  };
+
   useEffect(() => {
     void api
       .getSettings()
@@ -280,6 +323,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
         setSettingsBaseline(s);
       })
       .catch(() => {});
+    if (!isAndroid) {
+      void api
+        .getNetworkInterfaces()
+        .then(setNetworkInterfaces)
+        .catch(() => {});
+    }
     void api
       .getHealthSettings()
       .then((h) => {
@@ -297,8 +346,13 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       .getSecurityPolicy()
       .then((p) => setAllowLanFetch(Boolean(p.allow_lan_subscription_fetch)))
       .catch(() => {});
+    void api
+      .getSessionPolicy()
+      .then((p) => setSessionPolicy(p))
+      .catch(() => {});
     if (androidBridge.available()) {
       setAndroidBootAutostart(androidBridge.getBootAutostart());
+      setAndroidVpnNotification(androidBridge.getVpnNotificationEnabled());
       void getBiometricStatus()
         .then(setBiometricStatus)
         .catch(() => {});
@@ -315,6 +369,24 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
         .catch(() => {});
     }
   }, []);
+
+  useEffect(() => {
+    if (!routerTProxySupported) return;
+    let cancelled = false;
+    api
+      .getRouterTProxy()
+      .then((res) => {
+        if (cancelled) return;
+        setTproxyDraft(res.config);
+        setTproxyStatus(res.status);
+        setTproxyExtraSrcText((res.config.extra_bypass_src || []).join(", "));
+        setTproxyExtraDstText((res.config.extra_bypass_dst || []).join(", "));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [routerTProxySupported, storeRevision]);
 
   const stripAnsiCodes = (raw: string): string =>
     raw
@@ -377,18 +449,30 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
 
   useEffect(() => {
     if (!isActive || !pendingAnchor || !pendingAnchor.startsWith("settings-")) return;
-    const anchor = consumePendingAnchor(pendingAnchor);
-    if (!anchor) return;
-    const timer = window.setTimeout(() => {
-      const el = document.getElementById(anchor);
-      if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "start" });
-        el.classList.add("ring-2", "ring-primary/50", "rounded-xl");
-        window.setTimeout(() => el.classList.remove("ring-2", "ring-primary/50", "rounded-xl"), 1500);
+    let cancelled = false;
+    let attempts = 0;
+    let retryTimer: number | undefined;
+    const tryJump = () => {
+      if (cancelled) return;
+      if (document.getElementById(pendingAnchor)) {
+        const anchor = consumePendingAnchor(pendingAnchor);
+        if (anchor) {
+          window.requestAnimationFrame(() => scrollToAnchorElement(anchor, true));
+        }
+        return;
       }
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [isActive, pendingAnchor, consumePendingAnchor]);
+      if (++attempts < 25) {
+        retryTimer = window.setTimeout(tryJump, 60);
+      } else {
+        consumePendingAnchor(pendingAnchor);
+      }
+    };
+    retryTimer = window.setTimeout(tryJump, 30);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
+  }, [isActive, pendingAnchor, consumePendingAnchor, tproxyDraft, settingsDraft]);
 
   useEffect(() => {
     if (!compiledConfigModal.open) return;
@@ -559,9 +643,17 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const handleEnsureCores = async () => {
     setEnsuringCores(true);
     try {
-      await api.ensureCores();
+      const res = await api.ensureCores();
       await refreshAll();
-      notify(locale === "zh-CN" ? "核心校验/补齐完成" : "Dual cores verified");
+      if (res?.xray_skipped) {
+        notify(
+          locale === "zh-CN"
+            ? "主核 sing-box 已就绪（单核模式跳过自动下载 Xray）"
+            : "Primary sing-box core ready (Xray skipped in single-core mode)",
+        );
+      } else {
+        notify(locale === "zh-CN" ? "核心校验/补齐完成" : "Dual cores verified");
+      }
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
@@ -615,22 +707,189 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   };
 
   const handleTogglePasswordLock = async (enable: boolean) => {
+    const newPw = lockPassword;
     try {
       await api.setPasswordLock({
         enabled: enable,
-        password: lockPassword,
+        password: newPw,
         current_password: lockCurrentPassword || undefined,
       });
       if (!enable && isAndroid) {
         clearAndroidBiometricKey();
       }
+      let autoBioBound = false;
+      // Automatically bind OS biometric unlock when enabling password lock on capable native hosts.
+      if (enable && (isDesktop || isAndroid) && biometricStatus?.available && newPw.length >= 8) {
+        try {
+          if (isAndroid) {
+            const res = await api.setBiometricUnlock({
+              enabled: true,
+              current_password: newPw,
+              hardware_wrap: true,
+            });
+            if (res.biometric_kek) {
+              try {
+                await enrollAndroidBiometricKey(
+                  res.biometric_kek,
+                  locale === "zh-CN"
+                    ? "验证指纹/面容以自动开启生物信息解锁"
+                    : "Verify biometrics to enable automatic biometric unlock",
+                );
+                autoBioBound = true;
+              } catch {
+                await api.setBiometricUnlock({ enabled: false }).catch(() => {});
+                clearAndroidBiometricKey();
+              }
+            }
+          } else {
+            await api.setBiometricUnlock({
+              enabled: true,
+              current_password: newPw,
+            });
+            autoBioBound = true;
+          }
+        } catch {
+          // Non-fatal: password lock succeeded; user can still enable biometric manually.
+        }
+      }
       setLockPassword("");
       setLockCurrentPassword("");
       const nextAuth = await api.getAuthStatus();
       setAuthStatus(nextAuth);
-      notify(locale === "zh-CN" ? "启动密码锁设置已更新" : "Password lock updated");
+      notify(
+        autoBioBound
+          ? tr("settings.biometricAutoEnrolledToast")
+          : locale === "zh-CN"
+            ? "启动密码锁设置已更新"
+            : "Password lock updated",
+      );
     } catch (err) {
       notify(formatApiError(err), "error");
+    }
+  };
+
+  const handleUpdateSessionPolicy = async (patch: Partial<SessionPolicy>) => {
+    setSavingSessionPolicy(true);
+    try {
+      const next = await api.saveSessionPolicy({ ...sessionPolicy, ...patch });
+      setSessionPolicy(next);
+      const nextAuth = await api.getAuthStatus();
+      setAuthStatus(nextAuth);
+      notify(tr("settings.sessionPolicySaved"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setSavingSessionPolicy(false);
+    }
+  };
+
+  const handleToggleApplianceAutoUnlock = async (enable: boolean) => {
+    if (enable) {
+      setAppliancePw("");
+      setAppliancePwOpen(true);
+      return;
+    }
+    setSavingAppliance(true);
+    try {
+      await api.setApplianceAutoUnlock({ enabled: false });
+      const [nextAuth, nextPolicy] = await Promise.all([api.getAuthStatus(), api.getSessionPolicy()]);
+      setAuthStatus(nextAuth);
+      setSessionPolicy(nextPolicy);
+      notify(tr("settings.applianceDisabledToast"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setSavingAppliance(false);
+    }
+  };
+
+  const handleConfirmApplianceAutoUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appliancePw.trim()) return;
+    setSavingAppliance(true);
+    try {
+      await api.setApplianceAutoUnlock({ enabled: true, current_password: appliancePw });
+      setAppliancePw("");
+      setAppliancePwOpen(false);
+      const [nextAuth, nextPolicy] = await Promise.all([api.getAuthStatus(), api.getSessionPolicy()]);
+      setAuthStatus(nextAuth);
+      setSessionPolicy(nextPolicy);
+      notify(tr("settings.applianceEnabledToast"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setSavingAppliance(false);
+    }
+  };
+
+  const splitTokenList = (raw: string): string[] =>
+    raw
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const handleSaveRouterTProxy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tproxyDraft) return;
+    setSavingTProxy(true);
+    try {
+      const payload: RouterTProxyConfig = {
+        ...tproxyDraft,
+        extra_bypass_src: splitTokenList(tproxyExtraSrcText),
+        extra_bypass_dst: splitTokenList(tproxyExtraDstText),
+      };
+      const res = await api.saveRouterTProxy(payload);
+      setTproxyDraft(res.config);
+      setTproxyStatus(res.status);
+      setTproxyExtraSrcText((res.config.extra_bypass_src || []).join(", "));
+      setTproxyExtraDstText((res.config.extra_bypass_dst || []).join(", "));
+      await refreshAll();
+      notify(tr("settings.tproxySaved"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setSavingTProxy(false);
+    }
+  };
+
+  const handleToggleRouterTProxyEnabled = async (enabled: boolean) => {
+    setSavingTProxy(true);
+    try {
+      const res = await api.toggleRouterTProxy(enabled);
+      setTproxyDraft(res.config);
+      setTproxyStatus(res.status);
+      await refreshAll();
+      notify(enabled ? tr("overview.tproxyEnabledToast") : tr("overview.tproxyDisabledToast"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setSavingTProxy(false);
+    }
+  };
+
+  const handleReloadRouterTProxy = async () => {
+    setReloadingTProxy(true);
+    try {
+      const res = await api.reloadRouterTProxy();
+      setTproxyStatus(res.status);
+      notify(tr("settings.tproxyReloaded"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setReloadingTProxy(false);
+    }
+  };
+
+  const handleToggleRouterHWNAT = async (enabled: boolean) => {
+    setTogglingHwnat(true);
+    try {
+      const res = await api.setRouterHWNAT(enabled);
+      setTproxyStatus(res.status);
+      notify(tr("settings.tproxyHwnatUpdated"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setTogglingHwnat(false);
     }
   };
 
@@ -953,12 +1212,18 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
             passphrase: backupPassphrase,
             include: selectedBackupKeys,
           });
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const jsonText = JSON.stringify(data, null, 2);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const fileName = plaintext ? `prismray-backup-v4-${dateStr}.json` : `prismray-backup-v5-${dateStr}.enc.json`;
+      if (androidBridge.available() && androidBridge.exportTextFile(fileName, jsonText, "application/json")) {
+        if (!plaintext) setBackupPassphrase("");
+        return;
+      }
+      const blob = new Blob([jsonText], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      const dateStr = new Date().toISOString().slice(0, 10);
-      a.download = plaintext ? `prismray-backup-v4-${dateStr}.json` : `prismray-backup-v5-${dateStr}.enc.json`;
+      a.download = fileName;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
       if (!plaintext) setBackupPassphrase("");
@@ -1051,7 +1316,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       const res = await api.saveSettings(settingsDraft);
       setSettingsDraft(res.saved);
       setSettingsBaseline(res.saved);
-      notify(res.restart_required ? tr("settings.restartNotice") : tr("action.save"));
+      if (res.applied_live) {
+        void refreshAll();
+        notify(tr("settings.appliedLiveNotice"));
+      } else {
+        notify(res.restart_required ? tr("settings.restartNotice") : tr("action.save"));
+      }
       return true;
     } catch (err) {
       notify(formatApiError(err), "error");
@@ -1153,11 +1423,21 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const handleExportLogs = async () => {
     try {
       const text = await api.fetchLogsText();
+      const fileName = `prismray-logs-${new Date().toISOString().slice(0, 10)}.txt`;
+      if (androidBridge.available()) {
+        if (androidBridge.exportTextFile(fileName, text, "text/plain")) {
+          return;
+        }
+        if (androidBridge.copyToClipboard(text)) {
+          notify(tr("settings.logCopied"));
+          return;
+        }
+      }
       const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `prismray-logs-${new Date().toISOString().slice(0, 10)}.txt`;
+      a.download = fileName;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1500);
     } catch (err) {
@@ -1168,7 +1448,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const handleLockOrLogout = async (logout: boolean) => {
     try {
       if (logout) await api.logoutAuth();
-      else await api.lockAuth();
+      else await api.lockSession();
       const next = await api.getAuthStatus();
       setAuthStatus(next);
     } catch (err) {
@@ -1180,12 +1460,13 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
 
   const anchorItems = [
     { id: "settings-appearance", label: tr("settings.anchorAppearance") },
+    ...(routerTProxySupported ? [{ id: "settings-tproxy", label: tr("settings.anchorTproxy") }] : []),
     { id: "settings-listeners", label: tr("settings.anchorListeners") },
     { id: "settings-health", label: tr("settings.healthAnchor") },
     { id: "settings-cores", label: tr("settings.anchorCores") },
     { id: "settings-backup", label: tr("settings.anchorBackup") },
     { id: "settings-security", label: tr("settings.anchorSecurity") },
-    ...(settingsDraft && !isAndroid ? [{ id: "settings-ports", label: tr("settings.anchorPorts") }] : []),
+    ...(!isAndroid ? [{ id: "settings-ports", label: tr("settings.anchorPorts") }] : []),
     { id: "settings-logs", label: tr("settings.anchorLogs") },
   ];
 
@@ -1537,43 +1818,81 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
             </div>
 
             {isAndroid ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-1.5">
-                    <label htmlFor={`${idPrefix}-android-autostart`} className="block text-xs font-medium text-foreground">
-                      {tr("settings.autostart")}
-                    </label>
-                    <HelpTip ariaLabel={tr("settings.autostart")} text={tr("settings.androidAutostartDesc")} />
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <label htmlFor={`${idPrefix}-android-autostart`} className="block text-xs font-medium text-foreground">
+                        {tr("settings.autostart")}
+                      </label>
+                      <HelpTip ariaLabel={tr("settings.autostart")} text={tr("settings.androidAutostartDesc")} />
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => androidBridge.openVpnSettings()}
+                    >
+                      {tr("settings.openVpnSettings")}
+                    </Button>
+                    <Switch
+                      id={`${idPrefix}-android-autostart`}
+                      checked={androidBootAutostart}
+                      onCheckedChange={(checked) => {
+                        setAndroidBootAutostart(checked);
+                        androidBridge.setBootAutostart(checked);
+                        notify(
+                          checked
+                            ? locale === "zh-CN"
+                              ? "已开启 Android 开机自动连接 VPN"
+                              : "Android boot autostart enabled"
+                            : locale === "zh-CN"
+                              ? "已关闭 Android 开机自启"
+                              : "Android boot autostart disabled",
+                        );
+                      }}
+                    />
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => androidBridge.openVpnSettings()}
-                  >
-                    {tr("settings.openVpnSettings")}
-                  </Button>
-                  <Switch
-                    id={`${idPrefix}-android-autostart`}
-                    checked={androidBootAutostart}
-                    onCheckedChange={(checked) => {
-                      setAndroidBootAutostart(checked);
-                      androidBridge.setBootAutostart(checked);
-                      notify(
-                        checked
-                          ? locale === "zh-CN"
-                            ? "已开启 Android 开机自动连接 VPN"
-                            : "Android boot autostart enabled"
-                          : locale === "zh-CN"
-                            ? "已关闭 Android 开机自启"
-                            : "Android boot autostart disabled",
-                      );
-                    }}
-                  />
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <label htmlFor={`${idPrefix}-android-vpn-notif`} className="block text-xs font-medium text-foreground">
+                        {tr("settings.androidVpnNotification")}
+                      </label>
+                      <HelpTip
+                        ariaLabel={tr("settings.androidVpnNotification")}
+                        text={tr("settings.androidVpnNotificationDesc")}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => androidBridge.openNotificationSettings()}
+                    >
+                      {tr("settings.openNotificationSettings")}
+                    </Button>
+                    <Switch
+                      id={`${idPrefix}-android-vpn-notif`}
+                      checked={androidVpnNotification}
+                      onCheckedChange={(checked) => {
+                        setAndroidVpnNotification(checked);
+                        androidBridge.setVpnNotificationEnabled(checked);
+                        notify(
+                          checked
+                            ? tr("settings.androidVpnNotificationEnabledToast")
+                            : tr("settings.androidVpnNotificationDisabledToast"),
+                        );
+                      }}
+                    />
+                  </div>
                 </div>
-              </div>
+              </>
             ) : autostartState && (autostartState.supported || autostartState.reason) ? (
               <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
                 <div className="min-w-0 space-y-0.5">
@@ -1721,6 +2040,520 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
           </CardContent>
         </Card>
       </section>
+
+      {/* Router Transparent Proxy (TPROXY / TUN) Management (OpenWrt / GL.iNet) */}
+      {routerTProxySupported ? (
+        <section id="settings-tproxy" tabIndex={-1} className="scroll-mt-24 outline-none">
+          {!tproxyDraft ? (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Shield className="h-5 w-5 text-primary" aria-hidden="true" />
+                  <span>{tr("settings.tproxyTitle")}</span>
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="text-xs text-muted-foreground">{tr("common.loadingView")}</CardContent>
+            </Card>
+          ) : (
+          <Card className={tproxyStatus?.active ? "border-emerald-500/35" : ""}>
+            <CardHeader className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Shield className="h-5 w-5 text-primary" aria-hidden="true" />
+                  <span>{tr("settings.tproxyTitle")}</span>
+                </CardTitle>
+                <p className="text-xs text-muted-foreground">{tr("settings.tproxyDesc")}</p>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={reloadingTProxy || savingTProxy}
+                  onClick={() => void handleReloadRouterTProxy()}
+                >
+                  <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${reloadingTProxy ? "animate-spin" : ""}`} aria-hidden="true" />
+                  {tr("settings.tproxyReload")}
+                </Button>
+                <Switch
+                  aria-label={tr("settings.tproxyTitle")}
+                  checked={Boolean(tproxyDraft.enabled)}
+                  disabled={savingTProxy}
+                  onCheckedChange={(checked) => void handleToggleRouterTProxyEnabled(checked)}
+                />
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4 text-xs">
+              {/* Live Diagnostics Strip */}
+              {tproxyStatus ? (
+                <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-border bg-muted/30 p-2.5">
+                  <span
+                    className={`badge-radius border px-2 py-0.5 font-medium ${
+                      tproxyStatus.active
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "border-border bg-background text-muted-foreground"
+                    }`}
+                  >
+                    {tproxyStatus.active ? tr("status.active") : tr("status.stopped")}
+                  </span>
+                  <span className="badge-radius border border-primary/35 bg-primary/10 px-2 py-0.5 font-mono font-medium text-primary">
+                    {((tproxyStatus.mode || tproxyDraft.mode || "tproxy") as string).toUpperCase()}
+                  </span>
+                  <span className="badge-radius border border-border bg-background px-2 py-0.5 font-mono text-muted-foreground">
+                    {tr("settings.tproxyStatusIptables", { count: tproxyStatus.iptables_rules })}
+                  </span>
+                  <span
+                    className={`badge-radius border px-2 py-0.5 font-medium ${
+                      tproxyStatus.ip_rule_present
+                        ? "border-primary/35 bg-primary/10 text-primary"
+                        : "border-border bg-background text-muted-foreground"
+                    }`}
+                  >
+                    {tr("settings.tproxyStatusIpRule")}: {tproxyStatus.ip_rule_present ? "OK" : "--"}
+                  </span>
+                  {(tproxyStatus.mode || tproxyDraft.mode || "tproxy").startsWith("tun-") ? (
+                    <span
+                      className={`badge-radius border px-2 py-0.5 font-medium ${
+                        tproxyStatus.tun_ready
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-border bg-background text-muted-foreground"
+                      }`}
+                    >
+                      {tr("settings.tproxyStatusTunReady")}: {tproxyStatus.tun_ready ? "UP" : "--"}
+                    </span>
+                  ) : null}
+                  <span
+                    className={`badge-radius border px-2 py-0.5 font-medium ${
+                      tproxyStatus.dnsmasq_active
+                        ? "border-primary/35 bg-primary/10 text-primary"
+                        : "border-border bg-background text-muted-foreground"
+                    }`}
+                  >
+                    {tr("settings.tproxyStatusDnsmasq")}: {tproxyStatus.dnsmasq_active ? "OK" : "--"}
+                  </span>
+                  <span
+                    className={`badge-radius border px-2 py-0.5 font-medium ${
+                      tproxyStatus.backup_present
+                        ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "border-border bg-background text-muted-foreground"
+                    }`}
+                  >
+                    {tr("settings.tproxyStatusBackup")}: {tproxyStatus.backup_present ? "OK" : "--"}
+                  </span>
+                  {tproxyStatus.last_error ? (
+                    <span className="text-destructive">{tproxyStatus.last_error}</span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Closed-Source mtkhnat Guardrail Strip */}
+              {tproxyStatus?.hwnat_present ? (
+                <div className="flex flex-col gap-2.5 rounded-[10px] border border-border bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2 font-semibold text-foreground">
+                      <span>{tr("settings.tproxyHwnatTitle")}</span>
+                      <span
+                        className={`badge-radius border px-1.5 py-0.5 text-[10px] font-medium ${
+                          tproxyStatus.hwnat_enabled
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                            : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        }`}
+                      >
+                        {tproxyStatus.hwnat_enabled
+                          ? tr("overview.tproxyHwnatOnBadge")
+                          : tr("overview.tproxyHwnatOffBadge")}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-snug text-muted-foreground">{tr("settings.tproxyHwnatHint")}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {tproxyStatus.hwnat_enabled ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={togglingHwnat}
+                        onClick={() => void handleToggleRouterHWNAT(false)}
+                      >
+                        {tr("settings.tproxyHwnatDisableBtn")}
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={togglingHwnat || Boolean(tproxyDraft.enabled)}
+                        title={
+                          tproxyDraft.enabled
+                            ? locale === "zh-CN"
+                              ? "请先关闭 TPROXY 后再恢复 mtkhnat"
+                              : "Disable TPROXY before restoring mtkhnat"
+                            : undefined
+                        }
+                        onClick={() => void handleToggleRouterHWNAT(true)}
+                      >
+                        {tr("settings.tproxyHwnatRestoreBtn")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* TPROXY / TUN Configuration Form */}
+              {(() => {
+                const currentMode: RouterTransparentMode =
+                  tproxyDraft.mode === "tun-system" ||
+                  tproxyDraft.mode === "tun-gvisor" ||
+                  tproxyDraft.mode === "tun-mixed"
+                    ? tproxyDraft.mode
+                    : "tproxy";
+                const isTunMode = currentMode !== "tproxy";
+                const tunDevReady = tproxyStatus?.has_tun_device !== false;
+                const gvisorReady = tproxyStatus?.has_gvisor !== false;
+                const previewCidrs = computeIPv4RangeCIDRs(
+                  tproxyDraft.bypass_start_ip,
+                  tproxyDraft.bypass_end_ip,
+                  tproxyDraft.lan_subnet,
+                );
+                return (
+                  <form onSubmit={(e) => void handleSaveRouterTProxy(e)} className="space-y-4">
+                    {/* Visual 4-Card Transparent Proxy Engine Selector */}
+                    <div className="space-y-2.5 rounded-[10px] border border-border bg-muted/20 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span id={`${idPrefix}-tproxy-mode-label`} className="font-semibold text-foreground">
+                          {tr("settings.tproxyModeLabel")}
+                        </span>
+                        {!tunDevReady ? (
+                          <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                            {tr("settings.tproxyTunDeviceUnavailable")}
+                          </span>
+                        ) : !gvisorReady ? (
+                          <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                            {tr("settings.tproxyGvisorUnavailable")}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div
+                        role="radiogroup"
+                        aria-labelledby={`${idPrefix}-tproxy-mode-label`}
+                        className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4"
+                      >
+                        {(
+                          [
+                            {
+                              id: "tproxy" as RouterTransparentMode,
+                              title: tr("settings.tproxyCardTproxyTitle"),
+                              badge: tr("settings.tproxyCardTproxyBadge"),
+                              desc: tr("settings.tproxyCardTproxyDesc"),
+                              disabled: false,
+                            },
+                            {
+                              id: "tun-system" as RouterTransparentMode,
+                              title: tr("settings.tproxyCardSystemTitle"),
+                              badge: tr("settings.tproxyCardSystemBadge"),
+                              desc: tr("settings.tproxyCardSystemDesc"),
+                              disabled: !tunDevReady,
+                            },
+                            {
+                              id: "tun-gvisor" as RouterTransparentMode,
+                              title: tr("settings.tproxyCardGvisorTitle"),
+                              badge: tr("settings.tproxyCardGvisorBadge"),
+                              desc: tr("settings.tproxyCardGvisorDesc"),
+                              disabled: !tunDevReady || !gvisorReady,
+                            },
+                            {
+                              id: "tun-mixed" as RouterTransparentMode,
+                              title: tr("settings.tproxyCardMixedTitle"),
+                              badge: tr("settings.tproxyCardMixedBadge"),
+                              desc: tr("settings.tproxyCardMixedDesc"),
+                              disabled: !tunDevReady || !gvisorReady,
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const selected = currentMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              disabled={opt.disabled || savingTProxy}
+                              onClick={() =>
+                                setTproxyDraft((prev) => (prev ? { ...prev, mode: opt.id } : prev))
+                              }
+                              className={[
+                                "flex flex-col items-start gap-1 rounded-[8px] border p-2.5 text-left transition-all disabled:cursor-not-allowed disabled:opacity-45",
+                                selected
+                                  ? "border-primary bg-primary/10 ring-1 ring-primary/30"
+                                  : "border-border bg-background hover:border-primary/40 hover:bg-muted/35",
+                              ].join(" ")}
+                            >
+                              <div className="flex w-full items-center justify-between gap-1.5">
+                                <span className={`font-mono text-xs font-semibold ${selected ? "text-primary" : "text-foreground"}`}>
+                                  {opt.title}
+                                </span>
+                                {selected ? (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                                ) : null}
+                              </div>
+                              <span
+                                className={[
+                                  "badge-radius border px-1.5 py-0.5 text-[10px] font-medium",
+                                  selected
+                                    ? "border-primary/35 bg-primary/15 text-primary"
+                                    : "border-border bg-muted/50 text-muted-foreground",
+                                ].join(" ")}
+                              >
+                                {opt.badge}
+                              </span>
+                              <span className="text-[11px] leading-snug text-muted-foreground">
+                                {opt.desc}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[11px] leading-snug text-muted-foreground">
+                        {tr("settings.tproxyModeHint")}
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-iface`} className="block text-muted-foreground">
+                          {tr("settings.tproxyLanIface")}
+                        </label>
+                        <Select
+                          id={`${idPrefix}-tproxy-iface`}
+                          size="sm"
+                          value={tproxyDraft.lan_iface}
+                          onChange={(e) => setTproxyDraft((prev) => (prev ? { ...prev, lan_iface: e.target.value } : prev))}
+                        >
+                          {!networkInterfaces.some((n) => n.name === tproxyDraft.lan_iface) ? (
+                            <option value={tproxyDraft.lan_iface}>{tproxyDraft.lan_iface}</option>
+                          ) : null}
+                          {networkInterfaces
+                            .filter((nic) => !nic.loopback)
+                            .map((nic) => (
+                              <option key={`tp-nic-${nic.name}`} value={nic.name}>
+                                {nic.name}
+                                {nic.ipv4?.[0] ? ` · ${nic.ipv4[0]}` : ""}
+                              </option>
+                            ))}
+                        </Select>
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-subnet`} className="block text-muted-foreground">
+                          {tr("settings.tproxyLanSubnet")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-subnet`}
+                          className="font-mono text-xs"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={tproxyDraft.lan_subnet}
+                          onChange={(e) => setTproxyDraft((prev) => (prev ? { ...prev, lan_subnet: e.target.value } : prev))}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-start`} className="block text-muted-foreground">
+                          {tr("settings.tproxyBypassStart")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-start`}
+                          className="font-mono text-xs"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={tproxyDraft.bypass_start_ip}
+                          onChange={(e) =>
+                            setTproxyDraft((prev) => (prev ? { ...prev, bypass_start_ip: e.target.value } : prev))
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-end`} className="block text-muted-foreground">
+                          {tr("settings.tproxyBypassEnd")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-end`}
+                          className="font-mono text-xs"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={tproxyDraft.bypass_end_ip}
+                          onChange={(e) =>
+                            setTproxyDraft((prev) => (prev ? { ...prev, bypass_end_ip: e.target.value } : prev))
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    {/* Live CIDR Decomposition Preview */}
+                    <div className="space-y-1.5 rounded-[8px] border border-primary/25 bg-primary/5 px-3 py-2">
+                      <div className="text-[11px] font-medium text-foreground">{tr("settings.tproxyCidrPreview")}</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {previewCidrs.length > 0 ? (
+                          previewCidrs.map((cidr) => (
+                            <span
+                              key={cidr}
+                              className="badge-radius border border-primary/30 bg-background px-2 py-0.5 font-mono text-[11px] text-primary"
+                            >
+                              {cidr}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-[11px] text-muted-foreground">--</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-extra-src`} className="block text-muted-foreground">
+                          {tr("settings.tproxyExtraBypassSrc")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-extra-src`}
+                          className="font-mono text-xs"
+                          placeholder="192.168.8.150/32"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={tproxyExtraSrcText}
+                          onChange={(e) => setTproxyExtraSrcText(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-extra-dst`} className="block text-muted-foreground">
+                          {tr("settings.tproxyExtraBypassDst")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-extra-dst`}
+                          className="font-mono text-xs"
+                          placeholder="198.51.100.0/24"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={tproxyExtraDstText}
+                          onChange={(e) => setTproxyExtraDstText(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-port`} className="block text-muted-foreground">
+                          {tr("settings.tproxyPort")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-port`}
+                          type="number"
+                          disabled={isTunMode}
+                          title={isTunMode ? tr("settings.tproxyPortUnusedInTun") : undefined}
+                          className="font-mono text-xs"
+                          value={tproxyDraft.tproxy_port}
+                          onChange={(e) =>
+                            setTproxyDraft((prev) =>
+                              prev ? { ...prev, tproxy_port: Number(e.target.value) } : prev,
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-dns-port`} className="block text-muted-foreground">
+                          {tr("settings.tproxyDnsPort")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-dns-port`}
+                          type="number"
+                          disabled={!tproxyDraft.dns_enabled}
+                          className="font-mono text-xs"
+                          value={tproxyDraft.dns_port}
+                          onChange={(e) =>
+                            setTproxyDraft((prev) =>
+                              prev ? { ...prev, dns_port: Number(e.target.value) } : prev,
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-fwmark`} className="block text-muted-foreground">
+                          {tr("settings.tproxyFwmark")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-fwmark`}
+                          className="font-mono text-xs"
+                          value={tproxyDraft.fwmark}
+                          onChange={(e) => setTproxyDraft((prev) => (prev ? { ...prev, fwmark: e.target.value } : prev))}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-table`} className="block text-muted-foreground">
+                          {tr("settings.tproxyRouteTable")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-table`}
+                          type="number"
+                          className="font-mono text-xs"
+                          value={tproxyDraft.route_table}
+                          onChange={(e) =>
+                            setTproxyDraft((prev) =>
+                              prev ? { ...prev, route_table: Number(e.target.value) } : prev,
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-pref`} className="block text-muted-foreground">
+                          {tr("settings.tproxyRoutePref")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-pref`}
+                          type="number"
+                          className="font-mono text-xs"
+                          value={tproxyDraft.route_pref}
+                          onChange={(e) =>
+                            setTproxyDraft((prev) =>
+                              prev ? { ...prev, route_pref: Number(e.target.value) } : prev,
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-border/70 bg-muted/20 px-3 py-2">
+                      <label htmlFor={`${idPrefix}-tproxy-dns-en`} className="font-medium text-foreground">
+                        {tr("settings.tproxyDnsEnabled")}
+                      </label>
+                      <Switch
+                        id={`${idPrefix}-tproxy-dns-en`}
+                        checked={Boolean(tproxyDraft.dns_enabled)}
+                        onCheckedChange={(checked) =>
+                          setTproxyDraft((prev) => (prev ? { ...prev, dns_enabled: checked } : prev))
+                        }
+                      />
+                    </div>
+
+                    <p className="rounded-[8px] border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-[11px] leading-snug text-emerald-700 dark:text-emerald-300">
+                      {tr("settings.tproxyFailOpenNote")}
+                    </p>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button type="submit" size="sm" disabled={savingTProxy}>
+                        <Save className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                        {tr("action.save")}
+                      </Button>
+                    </div>
+                  </form>
+                );
+              })()}
+            </CardContent>
+          </Card>
+          )}
+        </section>
+      ) : null}
 
       {/* Multi-Listener CRUD */}
       <section id="settings-listeners" tabIndex={-1} className="scroll-mt-20 outline-none">
@@ -2088,6 +2921,11 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 )}
               </div>
               <div className="font-mono text-muted-foreground break-words">{cores?.sing_box?.binary || "--"}</div>
+              {status?.capabilities?.openwrt ? (
+                <p className="text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                  {tr("settings.openwrtCoreUpdateCaution")}
+                </p>
+              ) : null}
               {!androidBundledCores ? (
                 <label className="flex cursor-pointer items-center gap-2">
                   <Checkbox
@@ -2100,6 +2938,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           xray: Boolean(cores?.auto_update?.xray),
                         })
                         .then(refreshAll)
+                        .catch((err) => notify(formatApiError(err), "error"))
                     }
                   />
                   <span>
@@ -2122,6 +2961,11 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       {cores.xray.version}
                     </span>
                   ) : null}
+                  {cores?.single_core_mode && !cores?.xray?.installed ? (
+                    <span className="badge-radius border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      {tr("settings.singleCoreBadge")}
+                    </span>
+                  ) : null}
                 </div>
                 {androidBundledCores ? (
                   <span className="badge-radius border border-primary/30 bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
@@ -2140,6 +2984,9 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 )}
               </div>
               <div className="font-mono text-muted-foreground break-words">{cores?.xray?.binary || "--"}</div>
+              {cores?.single_core_mode && !cores?.xray?.installed ? (
+                <p className="text-[11px] leading-snug text-muted-foreground">{tr("settings.singleCoreHint")}</p>
+              ) : null}
               {!androidBundledCores ? (
                 <label className="flex cursor-pointer items-center gap-2">
                   <Checkbox
@@ -2152,6 +2999,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           xray: e.target.checked,
                         })
                         .then(refreshAll)
+                        .catch((err) => notify(formatApiError(err), "error"))
                     }
                   />
                   <span>
@@ -2522,7 +3370,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
             </CardHeader>
             <CardContent className="space-y-4 text-xs">
 
-              {isDesktop ? (
+              {isDesktop || isAndroid ? (
                 <div className="space-y-2.5">
                   <div className="font-semibold text-foreground">{tr("settings.passwordLock")}</div>
                   {authStatus?.password_lock_enabled ? (
@@ -2677,6 +3525,135 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 </div>
               ) : null}
 
+              {/* Idle Auto-Lock, Background Proxy Policy & Auto-Biometric Prompt */}
+              {(() => {
+                const isWebMode = authStatus?.mode === "web" || (!isDesktop && !isAndroid);
+                const idleEligible = isWebMode || Boolean(authStatus?.password_lock_enabled);
+                const applianceSupported = Boolean(authStatus?.appliance_supported);
+                const autoStartChecked = applianceSupported
+                  ? Boolean(authStatus?.appliance_autounlock_enabled)
+                  : Boolean(sessionPolicy.auto_start_proxy_when_locked);
+                return (
+                  <div className="space-y-3 rounded-[10px] border border-border bg-muted/20 p-3">
+                    <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                      <Lock className="h-4 w-4 text-primary" aria-hidden="true" />
+                      <span>{tr("settings.sessionPolicyTitle")}</span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-0.5">
+                        <label htmlFor={`${idPrefix}-idle-lock`} className="block font-medium text-foreground">
+                          {tr("settings.idleLockLabel")}
+                        </label>
+                        {!idleEligible ? (
+                          <p className="text-[11px] leading-snug text-muted-foreground">
+                            {tr("settings.idleLockNeedPasswordLock")}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="w-28 shrink-0">
+                        <Select
+                          id={`${idPrefix}-idle-lock`}
+                          size="sm"
+                          disabled={!idleEligible || savingSessionPolicy}
+                          value={String(sessionPolicy.idle_lock_minutes ?? 15)}
+                          onChange={(e) =>
+                            void handleUpdateSessionPolicy({ idle_lock_minutes: Number(e.target.value) })
+                          }
+                        >
+                          <option value="0">{tr("settings.idleLockOff")}</option>
+                          <option value="5">{tr("settings.idleLockMinutes", { min: 5 })}</option>
+                          <option value="15">{tr("settings.idleLockMinutes", { min: 15 })}</option>
+                          <option value="30">{tr("settings.idleLockMinutes", { min: 30 })}</option>
+                          <option value="60">{tr("settings.idleLockMinutes", { min: 60 })}</option>
+                        </Select>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 border-t border-border/60 pt-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-medium text-foreground">{tr("settings.autoStartProxyLabel")}</div>
+                          <p className="text-[11px] leading-snug text-muted-foreground">
+                            {tr("settings.autoStartProxyHint")}
+                          </p>
+                        </div>
+                        <Switch
+                          aria-label={tr("settings.autoStartProxyLabel")}
+                          checked={autoStartChecked}
+                          disabled={savingSessionPolicy || savingAppliance || (!isWebMode && !authStatus?.password_lock_enabled)}
+                          onCheckedChange={(checked) => {
+                            if (applianceSupported) {
+                              void handleToggleApplianceAutoUnlock(checked);
+                            } else {
+                              void handleUpdateSessionPolicy({ auto_start_proxy_when_locked: checked });
+                            }
+                          }}
+                        />
+                      </div>
+
+                      {applianceSupported && appliancePwOpen ? (
+                        <form
+                          onSubmit={(e) => void handleConfirmApplianceAutoUnlock(e)}
+                          className="space-y-2 rounded-[8px] border border-primary/35 bg-primary/5 p-2.5"
+                        >
+                          <div className="text-[11px] font-medium text-foreground">
+                            {tr("settings.appliancePasswordPrompt")}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Input
+                              type="password"
+                              autoComplete="current-password"
+                              className="h-8 flex-1 text-xs"
+                              placeholder={tr("settings.currentPassword")}
+                              value={appliancePw}
+                              onChange={(e) => setAppliancePw(e.target.value)}
+                              required
+                            />
+                            <Button type="submit" size="sm" disabled={savingAppliance}>
+                              {tr("action.save")}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                setAppliancePwOpen(false);
+                                setAppliancePw("");
+                              }}
+                            >
+                              {tr("action.cancel")}
+                            </Button>
+                          </div>
+                        </form>
+                      ) : null}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-2.5">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 font-medium text-foreground">
+                          <Fingerprint className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                          <span>{tr("settings.biometricAutoPromptLabel")}</span>
+                        </div>
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          {isWebMode
+                            ? tr("settings.biometricWebUnsupportedHint")
+                            : tr("settings.biometricAutoPromptHint")}
+                        </p>
+                      </div>
+                      <Switch
+                        aria-label={tr("settings.biometricAutoPromptLabel")}
+                        checked={!isWebMode && Boolean(authStatus?.biometric_enabled) && sessionPolicy.biometric_auto_prompt !== false}
+                        disabled={isWebMode || !authStatus?.biometric_enabled || savingSessionPolicy}
+                        onCheckedChange={(checked) =>
+                          void handleUpdateSessionPolicy({ biometric_auto_prompt: checked })
+                        }
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="space-y-2.5 rounded-[10px] border border-border bg-muted/20 p-3">
                 <div className="flex items-center gap-1.5 font-semibold text-foreground">
                   <Network className="h-4 w-4 text-primary" aria-hidden="true" />
@@ -2714,25 +3691,36 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 ) : null}
 
                 {!isAndroid ? (
-                  <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-2.5">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="font-medium text-foreground">{tr("settings.tunStack")}</div>
-                      <p className="text-[11px] leading-snug text-muted-foreground">{tr("settings.tunStackHint")}</p>
-                    </div>
-                    <div className="w-28 shrink-0">
-                      <Select
-                        aria-label={tr("settings.tunStack")}
-                        size="sm"
-                        disabled={savingNetworkPolicy}
-                        value={tunState?.stack || "mixed"}
-                        onChange={(e) => void handleChangeTunStack(e.target.value)}
-                      >
-                        <option value="mixed">mixed</option>
-                        <option value="system">system</option>
-                        <option value="gvisor">gvisor</option>
-                      </Select>
-                    </div>
-                  </div>
+                  (() => {
+                    const tunUnsupported =
+                      tunState?.supported === false || status?.capabilities?.tun?.supported === false;
+                    const tunReason = tunState?.unsupported_reason || status?.capabilities?.tun?.reason || "";
+                    return (
+                      <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-2.5">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className={`font-medium ${tunUnsupported ? "text-muted-foreground" : "text-foreground"}`}>
+                            {tr("settings.tunStack")}
+                          </div>
+                          <p className={`text-[11px] leading-snug ${tunUnsupported ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground"}`}>
+                            {tunUnsupported && tunReason ? tunReason : tr("settings.tunStackHint")}
+                          </p>
+                        </div>
+                        <div className="w-28 shrink-0">
+                          <Select
+                            aria-label={tr("settings.tunStack")}
+                            size="sm"
+                            disabled={savingNetworkPolicy || tunUnsupported}
+                            value={tunState?.stack || "mixed"}
+                            onChange={(e) => void handleChangeTunStack(e.target.value)}
+                          >
+                            <option value="mixed">mixed</option>
+                            <option value="system">system</option>
+                            <option value="gvisor">gvisor</option>
+                          </Select>
+                        </div>
+                      </div>
+                    );
+                  })()
                 ) : null}
               </div>
 
@@ -2783,74 +3771,271 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
         </section>
       </div>
 
-      {/* Core Server Ports (Desktop / Headless only; Android binds ephemeral loopback ports) */}
-      {settingsDraft && !isAndroid ? (
-        <section id="settings-ports" tabIndex={-1} className="scroll-mt-20 outline-none">
+      {/* Core Server Ports & Network Bindings (Desktop / Headless only; Android binds ephemeral loopback ports) */}
+      {!isAndroid ? (
+        <section id="settings-ports" tabIndex={-1} className="scroll-mt-24 outline-none">
+          {!settingsDraft ? (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <FileArchive className="h-5 w-5 text-primary" aria-hidden="true" />
+                  {tr("settings.corePortsTitle")}
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="text-xs text-muted-foreground">{tr("common.loadingView")}</CardContent>
+            </Card>
+          ) : (
           <Card>
-            <CardHeader className="pb-3">
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
               <CardTitle className="flex items-center gap-2 text-base">
                 <FileArchive className="h-5 w-5 text-primary" aria-hidden="true" />
                 {tr("settings.corePortsTitle")}
               </CardTitle>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={loadingInterfaces}
+                onClick={() => void refreshNetworkInterfaces()}
+              >
+                <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${loadingInterfaces ? "animate-spin" : ""}`} aria-hidden="true" />
+                {tr("settings.refreshInterfaces")}
+              </Button>
             </CardHeader>
             <CardContent>
-              <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-3 text-xs">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <label className="text-muted-foreground">{tr("overview.mixedPort")}</label>
-                    <Input
-                      type="number"
-                      value={settingsDraft.sing_box.mixed_port}
-                      onChange={(e) =>
-                        setSettingsDraft((s) =>
-                          s ? { ...s, sing_box: { ...s.sing_box, mixed_port: Number(e.target.value) } } : s,
-                        )
-                      }
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-muted-foreground">{tr("overview.clashPort")}</label>
-                    <Input
-                      type="number"
-                      value={settingsDraft.sing_box.clash_api_port}
-                      onChange={(e) =>
-                        setSettingsDraft((s) =>
-                          s ? { ...s, sing_box: { ...s.sing_box, clash_api_port: Number(e.target.value) } } : s,
-                        )
-                      }
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-muted-foreground">{tr("settings.xraySocksPort")}</label>
-                    <Input
-                      type="number"
-                      value={settingsDraft.xray.socks_port}
-                      onChange={(e) =>
-                        setSettingsDraft((s) =>
-                          s ? { ...s, xray: { ...s.xray, socks_port: Number(e.target.value) } } : s,
-                        )
-                      }
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-muted-foreground">{tr("settings.controlPlanePort")}</label>
-                    <Input
-                      type="number"
-                      value={settingsDraft.server.port}
-                      onChange={(e) =>
-                        setSettingsDraft((s) =>
-                          s ? { ...s, server: { ...s.server, port: Number(e.target.value) } } : s,
-                        )
-                      }
-                    />
-                  </div>
-                </div>
-                <Button type="submit" size="sm" disabled={savingSettings}>
-                  {tr("action.save")}
-                </Button>
-              </form>
+              {(() => {
+                const isWebRuntime = authStatus?.mode === "web" || (!isDesktop && !isAndroid);
+                const bindAddressOptions: Array<{ label: string; value: string }> = [
+                  { label: "127.0.0.1 (Loopback IPv4)", value: "127.0.0.1" },
+                  { label: "0.0.0.0 (All IPv4)", value: "0.0.0.0" },
+                  { label: "::1 (Loopback IPv6)", value: "::1" },
+                  { label: ":: (All IPv6)", value: "::" },
+                ];
+                const seenBind = new Set(["127.0.0.1", "0.0.0.0", "::1", "::"]);
+                for (const nic of networkInterfaces) {
+                  for (const ip of [...(nic.ipv4 || []), ...(nic.ipv6 || [])]) {
+                    if (!ip || seenBind.has(ip)) continue;
+                    seenBind.add(ip);
+                    bindAddressOptions.push({
+                      label: `${nic.name} · ${ip}${nic.up ? "" : " (DOWN)"}`,
+                      value: ip,
+                    });
+                  }
+                }
+                const savedDefaultIface = (settingsDraft.sing_box.default_interface || "").trim();
+                const hasSavedIfaceInList =
+                  !savedDefaultIface || networkInterfaces.some((nic) => nic.name === savedDefaultIface);
+                const portEntries: Array<{ name: string; port: number }> = [
+                  { name: tr("overview.mixedPort"), port: settingsDraft.sing_box.mixed_port },
+                  { name: tr("overview.clashPort"), port: settingsDraft.sing_box.clash_api_port },
+                  { name: tr("settings.controlPlanePort"), port: settingsDraft.server.port },
+                ];
+                if (!cores?.single_core_mode && settingsDraft.xray.socks_port > 0) {
+                  portEntries.push({ name: tr("settings.xraySocksPort"), port: settingsDraft.xray.socks_port });
+                }
+                if (tproxyDraft?.enabled) {
+                  if ((!tproxyDraft.mode || tproxyDraft.mode === "tproxy") && tproxyDraft.tproxy_port > 0) {
+                    portEntries.push({ name: "TPROXY", port: tproxyDraft.tproxy_port });
+                  }
+                  if (tproxyDraft.dns_enabled && tproxyDraft.dns_port > 0) {
+                    portEntries.push({ name: "DNS", port: tproxyDraft.dns_port });
+                  }
+                }
+                const portCounts = new Map<number, string[]>();
+                for (const entry of portEntries) {
+                  if (!entry.port || entry.port < 1) continue;
+                  portCounts.set(entry.port, [...(portCounts.get(entry.port) || []), entry.name]);
+                }
+                const conflictingPorts = Array.from(portCounts.entries())
+                  .filter(([, names]) => names.length > 1)
+                  .map(([p, names]) => `${p} (${names.join(" / ")})`);
+                return (
+                  <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-4 text-xs">
+                    {conflictingPorts.length > 0 ? (
+                      <div
+                        role="alert"
+                        className="rounded-[8px] border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                      >
+                        {tr("settings.portConflictWarning", { ports: conflictingPorts.join(", ") })}
+                      </div>
+                    ) : null}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <label className="text-muted-foreground">{tr("settings.mixedListenHost")}</label>
+                          <HelpTip
+                            ariaLabel={tr("settings.mixedListenHost")}
+                            text={tr("settings.mixedListenHostHint")}
+                          />
+                        </div>
+                        <Input
+                          type="text"
+                          placeholder="127.0.0.1"
+                          className="font-mono text-xs"
+                          value={settingsDraft.sing_box.mixed_listen || ""}
+                          onChange={(e) =>
+                            setSettingsDraft((s) =>
+                              s ? { ...s, sing_box: { ...s.sing_box, mixed_listen: e.target.value } } : s,
+                            )
+                          }
+                        />
+                        <Select
+                          size="sm"
+                          aria-label={tr("settings.pickFromInterface")}
+                          value=""
+                          onChange={(e) => {
+                            if (!e.target.value) return;
+                            const chosen = e.target.value;
+                            setSettingsDraft((s) =>
+                              s ? { ...s, sing_box: { ...s.sing_box, mixed_listen: chosen } } : s,
+                            );
+                          }}
+                        >
+                          <option value="">{tr("settings.pickFromInterface")}</option>
+                          {bindAddressOptions.map((opt) => (
+                            <option key={`mixed-${opt.value}`} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </Select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <label className="text-muted-foreground">{tr("settings.controlPlaneHost")}</label>
+                          <HelpTip
+                            ariaLabel={tr("settings.controlPlaneHost")}
+                            text={tr("settings.controlPlaneHostHint")}
+                          />
+                        </div>
+                        <Input
+                          type="text"
+                          className="font-mono text-xs"
+                          disabled={!isWebRuntime}
+                          value={settingsDraft.server.host || "127.0.0.1"}
+                          onChange={(e) =>
+                            setSettingsDraft((s) =>
+                              s ? { ...s, server: { ...s.server, host: e.target.value } } : s,
+                            )
+                          }
+                        />
+                        {isWebRuntime ? (
+                          <Select
+                            size="sm"
+                            aria-label={tr("settings.pickFromInterface")}
+                            value=""
+                            onChange={(e) => {
+                              if (!e.target.value) return;
+                              const chosen = e.target.value;
+                              setSettingsDraft((s) =>
+                                s ? { ...s, server: { ...s.server, host: chosen } } : s,
+                              );
+                            }}
+                          >
+                            <option value="">{tr("settings.pickFromInterface")}</option>
+                            {bindAddressOptions.map((opt) => (
+                              <option key={`web-${opt.value}`} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </Select>
+                        ) : null}
+                      </div>
+
+                      <div className="space-y-1.5 sm:col-span-2">
+                        <div className="flex items-center gap-1.5">
+                          <label className="text-muted-foreground">{tr("settings.defaultInterface")}</label>
+                          <HelpTip
+                            ariaLabel={tr("settings.defaultInterface")}
+                            text={tr("settings.defaultInterfaceHint")}
+                          />
+                        </div>
+                        <Select
+                          aria-label={tr("settings.defaultInterface")}
+                          value={savedDefaultIface}
+                          onChange={(e) =>
+                            setSettingsDraft((s) =>
+                              s ? { ...s, sing_box: { ...s.sing_box, default_interface: e.target.value } } : s,
+                            )
+                          }
+                        >
+                          <option value="">{tr("settings.interfaceAutoDetect")}</option>
+                          {!hasSavedIfaceInList ? (
+                            <option value={savedDefaultIface}>{savedDefaultIface} (saved)</option>
+                          ) : null}
+                          {networkInterfaces
+                            .filter((nic) => !nic.loopback)
+                            .map((nic) => {
+                              const addrLabel =
+                                (nic.ipv4 && nic.ipv4[0]) || (nic.ipv6 && nic.ipv6[0]) || "no IP";
+                              return (
+                                <option key={`iface-${nic.name}`} value={nic.name}>
+                                  {nic.name} · {addrLabel}
+                                  {nic.up ? "" : " (DOWN)"}
+                                </option>
+                              );
+                            })}
+                        </Select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-muted-foreground">{tr("overview.mixedPort")}</label>
+                        <Input
+                          type="number"
+                          value={settingsDraft.sing_box.mixed_port}
+                          onChange={(e) =>
+                            setSettingsDraft((s) =>
+                              s ? { ...s, sing_box: { ...s.sing_box, mixed_port: Number(e.target.value) } } : s,
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-muted-foreground">{tr("overview.clashPort")}</label>
+                        <Input
+                          type="number"
+                          value={settingsDraft.sing_box.clash_api_port}
+                          onChange={(e) =>
+                            setSettingsDraft((s) =>
+                              s ? { ...s, sing_box: { ...s.sing_box, clash_api_port: Number(e.target.value) } } : s,
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-muted-foreground">{tr("settings.xraySocksPort")}</label>
+                        <Input
+                          type="number"
+                          value={settingsDraft.xray.socks_port}
+                          onChange={(e) =>
+                            setSettingsDraft((s) =>
+                              s ? { ...s, xray: { ...s.xray, socks_port: Number(e.target.value) } } : s,
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-muted-foreground">{tr("settings.controlPlanePort")}</label>
+                        <Input
+                          type="number"
+                          value={settingsDraft.server.port}
+                          onChange={(e) =>
+                            setSettingsDraft((s) =>
+                              s ? { ...s, server: { ...s.server, port: Number(e.target.value) } } : s,
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
+                    <Button type="submit" size="sm" disabled={savingSettings}>
+                      {tr("action.save")}
+                    </Button>
+                  </form>
+                );
+              })()}
             </CardContent>
           </Card>
+          )}
           </section>
         ) : null}
 

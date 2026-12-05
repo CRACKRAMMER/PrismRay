@@ -11,9 +11,10 @@ import { Select } from "./ui/select.tsx";
 
 export interface ProfileSwitcherProps {
   compact?: boolean;
+  fullWidth?: boolean;
 }
 
-export function ProfileSwitcher({ compact = false }: ProfileSwitcherProps) {
+export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileSwitcherProps) {
   const { tr, nodes, groups, routing, profiles, activeProfileId, tailscaleEnabled, refreshAll, notify } = useAppStore();
   const [switching, setSwitching] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
@@ -117,34 +118,52 @@ export function ProfileSwitcher({ compact = false }: ProfileSwitcherProps) {
 
   return (
     <>
-      <div className="inline-flex min-w-0 items-center gap-1.5">
+      <div
+        className={
+          fullWidth
+            ? "flex w-full min-w-0 items-center gap-1.5"
+            : "inline-flex min-w-0 items-center gap-1.5"
+        }
+      >
         <Layers className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-        <Select
-          size="sm"
-          aria-label={tr("profiles.title")}
-          disabled={switching}
-          value={activeId}
-          onChange={(e) => void handleSwitch(e.target.value)}
-          className={compact ? "h-8 min-w-[7.5rem] max-w-[11rem] text-xs" : "h-8 min-w-[8.5rem] max-w-[13rem] text-xs"}
-        >
-          {profiles.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name} ({p.mode})
-            </option>
-          ))}
-        </Select>
+        <div className={fullWidth ? "min-w-[9.5rem] flex-1" : "min-w-0"}>
+          <Select
+            size="sm"
+            aria-label={tr("profiles.title")}
+            disabled={switching}
+            value={activeId}
+            onChange={(e) => void handleSwitch(e.target.value)}
+            className={
+              fullWidth
+                ? "h-9 w-full min-w-[9.5rem] text-xs"
+                : compact
+                  ? "h-8 min-w-[7.5rem] max-w-[11rem] text-xs"
+                  : "h-8 min-w-[8.5rem] max-w-[13rem] text-xs"
+            }
+          >
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.mode})
+              </option>
+            ))}
+          </Select>
+        </div>
         <Button
           type="button"
           variant="outline"
           size="sm"
-          className="h-8 px-2 text-xs"
+          title={tr("profiles.manage")}
+          aria-label={tr("profiles.manage")}
+          className={fullWidth ? "h-9 shrink-0 px-2.5 text-xs whitespace-nowrap" : "h-8 shrink-0 px-2 text-xs whitespace-nowrap"}
           onClick={() => {
             void refreshAll();
             setManageOpen(true);
           }}
         >
           <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
-          <span className={compact ? "hidden sm:inline" : ""}>{tr("profiles.manage")}</span>
+          <span className={compact && !fullWidth ? "hidden sm:inline" : ""}>
+            {tr("profiles.manage")}
+          </span>
         </Button>
       </div>
 

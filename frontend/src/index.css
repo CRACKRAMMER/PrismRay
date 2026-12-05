@@ -40,6 +40,7 @@
 
 :root {
   color-scheme: dark;
+  interpolate-size: allow-keywords;
   --radius: 10px;
   --target-size: 24px;
   --m-btn-h: 36px;
@@ -1503,4 +1504,51 @@ input[type="number"] {
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
+}
+
+/* Smooth disclosure panels: grid-rows fallback for WebKitGTK/Safari + native block-size interpolation where supported */
+.prism-collapsible {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  overflow: clip;
+  contain: layout;
+  transition:
+    grid-template-rows 220ms var(--ease-snappy),
+    opacity 180ms ease;
+}
+
+.prism-collapsible[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.prism-collapsible > .prism-collapsible-inner {
+  min-height: 0;
+  overflow: clip;
+}
+
+@supports (interpolate-size: allow-keywords) {
+  .prism-collapsible {
+    display: block;
+    block-size: 0;
+    transition:
+      block-size 220ms var(--ease-snappy),
+      opacity 180ms ease;
+  }
+
+  .prism-collapsible[data-open="true"] {
+    block-size: auto;
+  }
+}
+
+.prism-collapsible-chevron {
+  transition: transform 200ms var(--ease-snappy);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prism-collapsible,
+  .prism-collapsible-chevron {
+    transition: none !important;
+  }
 }

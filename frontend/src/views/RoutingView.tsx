@@ -34,7 +34,7 @@ import { PerAppProxyCard } from "../components/PerAppProxyCard.tsx";
 import { ProfileSwitcher } from "../components/ProfileSwitcher.tsx";
 import { RoutingQrModal } from "../components/RoutingQrModal.tsx";
 import { RuleEditorForm } from "../components/RuleEditorModal.tsx";
-import { SectionAnchorBar } from "../components/SectionAnchorBar.tsx";
+import { SectionAnchorBar, scrollToAnchorElement } from "../components/SectionAnchorBar.tsx";
 import { SwipeActionRow } from "../components/SwipeActionRow.tsx";
 import { TailscaleCard } from "../components/TailscaleCard.tsx";
 import { Button } from "../components/ui/button.tsx";
@@ -95,6 +95,7 @@ function summarizeRuleConditions(rule: RoutingRule): string[] {
 export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   const {
     activeTab,
+    navigateTo,
     pendingAnchor,
     consumePendingAnchor,
     pendingAction,
@@ -122,28 +123,31 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   // Consume cross-tab anchor jumps (e.g. Overview "Configure Tailscale" -> #routing-tailscale)
   useEffect(() => {
     if (!isActive || !pendingAnchor || !pendingAnchor.startsWith("routing-")) return;
-    const anchor = consumePendingAnchor();
-    if (!anchor) return;
-    if (anchor === "routing-tailscale") {
-      setTailscaleExpandSignal((n) => n + 1);
-    }
+    let cancelled = false;
     let attempts = 0;
-    const scrollToTarget = () => {
-      const el = document.getElementById(anchor);
-      if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "start" });
-        el.focus?.({ preventScroll: true });
-        el.classList.add("ring-2", "ring-primary/50", "rounded-[12px]");
-        window.setTimeout(() => {
-          el.classList.remove("ring-2", "ring-primary/50", "rounded-[12px]");
-        }, 1600);
+    let retryTimer: number | undefined;
+    const tryJump = () => {
+      if (cancelled) return;
+      if (document.getElementById(pendingAnchor)) {
+        const anchor = consumePendingAnchor(pendingAnchor);
+        if (!anchor) return;
+        if (anchor === "routing-tailscale") {
+          setTailscaleExpandSignal((n) => n + 1);
+        }
+        window.requestAnimationFrame(() => scrollToAnchorElement(anchor, true));
         return;
       }
-      if (++attempts < 10) {
-        window.requestAnimationFrame(scrollToTarget);
+      if (++attempts < 25) {
+        retryTimer = window.setTimeout(tryJump, 60);
+      } else {
+        consumePendingAnchor(pendingAnchor);
       }
     };
-    window.requestAnimationFrame(scrollToTarget);
+    retryTimer = window.setTimeout(tryJump, 30);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
   }, [isActive, pendingAnchor, consumePendingAnchor]);
 
   const adsRuleReady = useMemo(() => isRuleSetReady(ruleSets, "geosite-category-ads-all"), [ruleSets]);
@@ -448,177 +452,380 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     notify(tr("routing.resetDone"));
   };
 
-  const applyRulePreset = (preset: "steam" | "cdn" | "google") => {
-    setPresetsOpen(false);
+  type RulePresetId = "all" | "ai" | "google" | "github" | "steam" | "social" | "apple_cn" | "cdn";
+
+  const buildRulePreset = (preset: Exclude<RulePresetId, "all">): { rules: RoutingRule[]; replaceIds: string[] } => {
+    if (preset === "ai") {
+      return {
+        replaceIds: ["preset-ai-services", "preset-google-ai"],
+        rules: [
+          {
+            id: "preset-ai-services",
+            name:
+              locale === "zh-CN"
+                ? "AI 服务（OpenAI / Claude / Gemini / Cursor / Antigravity）"
+                : "AI Services (OpenAI / Claude / Gemini / Cursor / Antigravity)",
+            enabled: true,
+            domain_suffix: [
+              "openai.com",
+              "chatgpt.com",
+              "oaistatic.com",
+              "oaiusercontent.com",
+              "anthropic.com",
+              "claude.ai",
+              "claude.com",
+              "gemini.google.com",
+              "aistudio.google.com",
+              "generativelanguage.googleapis.com",
+              "deepmind.google",
+              "notebooklm.google.com",
+              "labs.google",
+              "antigravity.google",
+              "antigravity.google.com",
+              "jetski-webchannel.googleapis.com",
+              "aicode.googleapis.com",
+              "cloudcode-pa.googleapis.com",
+              "daily-cloudcode-pa.googleapis.com",
+              "cursor.sh",
+              "cursor.com",
+              "perplexity.ai",
+              "x.ai",
+              "grok.com",
+              "githubcopilot.com",
+              "poe.com",
+            ],
+            outbound: "proxy",
+          },
+        ],
+      };
+    }
+
     if (preset === "google") {
-      // Ordered from most-specific subdomains (AI / Play / YouTube) to broad core domains
+      // Ordered from most-specific subdomains (Play / YouTube) to broad core domains
       // so users can route AI or Play to dedicated nodes/groups without being shadowed by google.com.
-      const googleRules: RoutingRule[] = [
-        {
-          id: "preset-google-ai",
-          name: locale === "zh-CN" ? "Google AI / Gemini (代理)" : "Google AI / Gemini (Proxy)",
-          enabled: true,
-          domain_suffix: [
-            "gemini.google.com",
-            "aistudio.google.com",
-            "generativelanguage.googleapis.com",
-            "ai.google.dev",
-            "deepmind.google",
-            "ai.dev",
-            "notebooklm.google.com",
-            "labs.google",
-            "antigravity.google",
-            "antigravity.google.com",
-            "jetski-webchannel.googleapis.com",
-            "aicode.googleapis.com",
-            "cloudcode-pa.googleapis.com",
-            "daily-cloudcode-pa.googleapis.com",
-          ],
-          outbound: "proxy",
-        },
-        {
-          id: "preset-google-play",
-          name: locale === "zh-CN" ? "Google Play 商店与下载 (代理)" : "Google Play Store & Downloads (Proxy)",
-          enabled: true,
-          domain_suffix: [
-            "play.google.com",
-            "play.googleapis.com",
-            "play-fe.googleapis.com",
-            "playatoms-pa.googleapis.com",
-            "play-lh.googleusercontent.com",
-            "android.clients.google.com",
-            "android.googleapis.com",
-            "android.com",
-            "gvt1.com",
-            "gvt2.com",
-            "gvt3.com",
-            "gvt1-cn.com",
-            "gvt2-cn.com",
-            "xn--ngstr-lra8j.com",
-            "dl.google.com",
-            "services.googleapis.cn",
-            "payments.google.com",
-            "pay.google.com",
-          ],
-          outbound: "proxy",
-        },
-        {
-          id: "preset-google-youtube",
-          name: locale === "zh-CN" ? "YouTube 流媒体 (代理)" : "YouTube Streaming (Proxy)",
-          enabled: true,
-          domain_suffix: [
-            "youtube.com",
-            "youtu.be",
-            "googlevideo.com",
-            "ytimg.com",
-            "ggpht.com",
-          ],
-          outbound: "proxy",
-        },
-        {
-          id: "preset-google-core",
-          name: locale === "zh-CN" ? "Google 核心与账号 (代理)" : "Google Core & Account (Proxy)",
-          enabled: true,
-          domain_suffix: [
-            "google.com",
-            "google.com.hk",
-            "googleapis.com",
-            "gstatic.com",
-            "googleusercontent.com",
-            "gmail.com",
-            "googlemail.com",
-            "g.co",
-            "goo.gl",
-          ],
-          outbound: "proxy",
-        },
-      ];
-      const googlePresetIds = new Set([
-        "preset-google-proxy",
-        "preset-google-ai",
-        "preset-google-play",
-        "preset-google-youtube",
-        "preset-google-core",
-      ]);
-      setDraft((prev) => {
-        const filtered = prev.custom_rules.filter((r) => !r.id || !googlePresetIds.has(r.id));
-        return { ...prev, custom_rules: [...googleRules, ...filtered] };
-      });
-      notify(tr("routing.presetAdded", { name: tr("routing.presetGoogle") }));
-      return;
+      return {
+        replaceIds: [
+          "preset-google-proxy",
+          "preset-google-play",
+          "preset-google-youtube",
+          "preset-google-core",
+        ],
+        rules: [
+          {
+            id: "preset-google-play",
+            name: locale === "zh-CN" ? "Google Play 商店与下载（代理）" : "Google Play Store & Downloads (Proxy)",
+            enabled: true,
+            domain_suffix: [
+              "play.google.com",
+              "play.googleapis.com",
+              "play-fe.googleapis.com",
+              "playatoms-pa.googleapis.com",
+              "play-lh.googleusercontent.com",
+              "android.clients.google.com",
+              "android.googleapis.com",
+              "android.com",
+              "gvt1.com",
+              "gvt2.com",
+              "gvt3.com",
+              "gvt1-cn.com",
+              "gvt2-cn.com",
+              "xn--ngstr-lra8j.com",
+              "dl.google.com",
+              "services.googleapis.cn",
+              "payments.google.com",
+              "pay.google.com",
+            ],
+            outbound: "proxy",
+          },
+          {
+            id: "preset-google-youtube",
+            name: locale === "zh-CN" ? "YouTube 流媒体（代理）" : "YouTube Streaming (Proxy)",
+            enabled: true,
+            domain_suffix: [
+              "youtube.com",
+              "youtu.be",
+              "googlevideo.com",
+              "ytimg.com",
+              "ggpht.com",
+            ],
+            outbound: "proxy",
+          },
+          {
+            id: "preset-google-core",
+            name: locale === "zh-CN" ? "Google 核心与 Firebase（代理）" : "Google Core & Firebase (Proxy)",
+            enabled: true,
+            domain_suffix: [
+              "google.com",
+              "google.com.hk",
+              "googleapis.com",
+              "gstatic.com",
+              "googleusercontent.com",
+              "gmail.com",
+              "googlemail.com",
+              "firebaseio.com",
+              "firebaseapp.com",
+              "g.co",
+              "goo.gl",
+            ],
+            outbound: "proxy",
+          },
+        ],
+      };
+    }
+
+    if (preset === "github") {
+      return {
+        replaceIds: ["preset-github-dev"],
+        rules: [
+          {
+            id: "preset-github-dev",
+            name: locale === "zh-CN" ? "GitHub 与开发者生态（代理）" : "GitHub & Developer Ecosystem (Proxy)",
+            enabled: true,
+            domain_suffix: [
+              "github.com",
+              "githubusercontent.com",
+              "githubassets.com",
+              "github.io",
+              "ghcr.io",
+              "docker.io",
+              "docker.com",
+              "huggingface.co",
+              "hf.co",
+              "npmjs.org",
+              "npmjs.com",
+              "pypi.org",
+              "files.pythonhosted.org",
+              "crates.io",
+              "pkg.go.dev",
+              "proxy.golang.org",
+              "stackoverflow.com",
+              "vercel.com",
+            ],
+            outbound: "proxy",
+          },
+        ],
+      };
     }
 
     if (preset === "steam") {
-      const steamRules: RoutingRule[] = [
-        {
-          id: "preset-steam-download-direct",
-          name: locale === "zh-CN" ? "Steam 下载与本地 CDN (直连)" : "Steam Downloads & CDN (Direct)",
-          enabled: true,
-          domain_suffix: [
-            "steamserver.net",
-            "steamcontent.com",
-            "dl.steam.clngaa.com",
-            "st.dl.eccdnx.com",
-            "st.dl.bscstorage.net",
-            "steampipe.akamaized.net",
-          ],
-          port_range: ["27015:27050"],
-          outbound: "direct",
-        },
-        {
-          id: "preset-steam-store-proxy",
-          name: locale === "zh-CN" ? "Steam 登录/商店/社区 (代理)" : "Steam Login/Store/Community (Proxy)",
-          enabled: true,
-          domain_suffix: [
-            "steampowered.com",
-            "steamcommunity.com",
-            "steamstatic.com",
-            "steamcommunity-a.akamaihd.net",
-            "steamgames.com",
-            "steamusercontent.com",
-            "s.team",
-          ],
-          outbound: "proxy",
-        },
-      ];
-      setDraft((prev) => {
-        const filtered = prev.custom_rules.filter(
-          (r) => r.id !== "preset-steam-download-direct" && r.id !== "preset-steam-store-proxy",
-        );
-        return { ...prev, custom_rules: [...steamRules, ...filtered] };
-      });
-      notify(tr("routing.presetAdded", { name: tr("routing.presetSteam") }));
-      return;
+      return {
+        replaceIds: ["preset-steam-download-direct", "preset-steam-store-proxy"],
+        rules: [
+          {
+            id: "preset-steam-download-direct",
+            name: locale === "zh-CN" ? "Steam 下载与本地 CDN（直连）" : "Steam Downloads & CDN (Direct)",
+            enabled: true,
+            domain_suffix: [
+              "steamserver.net",
+              "steamcontent.com",
+              "dl.steam.clngaa.com",
+              "st.dl.eccdnx.com",
+              "st.dl.bscstorage.net",
+              "steampipe.akamaized.net",
+            ],
+            port_range: ["27015:27050"],
+            outbound: "direct",
+          },
+          {
+            id: "preset-steam-store-proxy",
+            name: locale === "zh-CN" ? "Steam 登录 / 商店 / 社区（代理）" : "Steam Login/Store/Community (Proxy)",
+            enabled: true,
+            domain_suffix: [
+              "steampowered.com",
+              "steamcommunity.com",
+              "steamstatic.com",
+              "steamcommunity-a.akamaihd.net",
+              "steamgames.com",
+              "steamusercontent.com",
+              "s.team",
+            ],
+            outbound: "proxy",
+          },
+        ],
+      };
+    }
+
+    if (preset === "social") {
+      return {
+        replaceIds: ["preset-social-streaming"],
+        rules: [
+          {
+            id: "preset-social-streaming",
+            name:
+              locale === "zh-CN"
+                ? "通讯与海外流媒体（Telegram / Discord / Netflix / Spotify / X）"
+                : "Messaging & Streaming (Telegram / Discord / Netflix / Spotify / X)",
+            enabled: true,
+            domain_suffix: [
+              "t.me",
+              "telegram.org",
+              "telegram.me",
+              "telegra.ph",
+              "telesco.pe",
+              "discord.com",
+              "discord.gg",
+              "discordapp.com",
+              "discordapp.net",
+              "discord.media",
+              "netflix.com",
+              "netflix.net",
+              "nflxvideo.net",
+              "nflximg.net",
+              "nflxso.net",
+              "spotify.com",
+              "scdn.co",
+              "spotifycdn.com",
+              "x.com",
+              "twitter.com",
+              "twimg.com",
+              "t.co",
+            ],
+            ip_cidr: [
+              "91.108.4.0/22",
+              "91.108.8.0/22",
+              "91.108.12.0/22",
+              "91.108.16.0/22",
+              "91.108.20.0/22",
+              "91.108.56.0/22",
+              "149.154.160.0/20",
+            ],
+            outbound: "proxy",
+          },
+        ],
+      };
+    }
+
+    if (preset === "apple_cn") {
+      return {
+        replaceIds: ["preset-apple-ms-cn-direct"],
+        rules: [
+          {
+            id: "preset-apple-ms-cn-direct",
+            name:
+              locale === "zh-CN"
+                ? "Apple / Microsoft 下载与国内常用直连"
+                : "Apple / Microsoft Downloads & CN Direct",
+            enabled: true,
+            domain_suffix: [
+              "mzstatic.com",
+              "apple-dns.net",
+              "cdn-apple.com",
+              "itunes.apple.com",
+              "updates.cdn-apple.com",
+              "swcdn.apple.com",
+              "icloud-content.com",
+              "push.apple.com",
+              "windowsupdate.com",
+              "update.microsoft.com",
+              "download.microsoft.com",
+              "msftconnecttest.com",
+              "msftncsi.com",
+              "dl.delivery.mp.microsoft.com",
+              "alipay.com",
+              "alicdn.com",
+              "weixin.qq.com",
+              "qq.com",
+              "taobao.com",
+              "jd.com",
+              "bilibili.com",
+              "hdslb.com",
+              "12306.cn",
+              "gov.cn",
+            ],
+            outbound: "direct",
+          },
+        ],
+      };
     }
 
     const lbGroup = groups.find((g) => {
       const s = (g.strategy || "").trim().toLowerCase();
       return s === "loadbalance" || s === "load-balance" || s === "hash";
     });
-    const cdnRule: RoutingRule = {
-      id: "preset-cdn-loadbalance",
-      name: locale === "zh-CN" ? "CDN 与开源镜像并发均衡" : "CDN & Open-Source Mirrors (LB)",
-      enabled: true,
-      domain_suffix: [
-        "jsdelivr.net",
-        "unpkg.com",
-        "cdnjs.cloudflare.com",
-        "raw.githubusercontent.com",
-        "objects.githubusercontent.com",
-        "pypi.org",
-        "files.pythonhosted.org",
-        "registry.npmjs.org",
-        "crates.io",
-        "static.crates.io",
+    return {
+      replaceIds: ["preset-cdn-loadbalance"],
+      rules: [
+        {
+          id: "preset-cdn-loadbalance",
+          name: locale === "zh-CN" ? "CDN 与开源镜像并发均衡" : "CDN & Open-Source Mirrors (LB)",
+          enabled: true,
+          domain_suffix: [
+            "jsdelivr.net",
+            "unpkg.com",
+            "cdnjs.cloudflare.com",
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "pypi.org",
+            "files.pythonhosted.org",
+            "registry.npmjs.org",
+            "crates.io",
+            "static.crates.io",
+          ],
+          outbound: lbGroup ? lbGroup.id : "proxy",
+        },
       ],
-      outbound: lbGroup ? lbGroup.id : "proxy",
     };
-    setDraft((prev) => {
-      const filtered = prev.custom_rules.filter((r) => r.id !== "preset-cdn-loadbalance");
-      return { ...prev, custom_rules: [cdnRule, ...filtered] };
-    });
-    notify(tr("routing.presetAdded", { name: tr("routing.presetCdnLb") }));
   };
+
+  const applyRulePreset = (preset: RulePresetId) => {
+    setPresetsOpen(false);
+    if (preset === "all") {
+      const suites: Array<Exclude<RulePresetId, "all">> = [
+        "ai",
+        "google",
+        "github",
+        "steam",
+        "social",
+        "apple_cn",
+      ];
+      const allRules: RoutingRule[] = [];
+      const replaceIds = new Set<string>();
+      for (const s of suites) {
+        const built = buildRulePreset(s);
+        allRules.push(...built.rules);
+        for (const id of built.replaceIds) replaceIds.add(id);
+      }
+      setDraft((prev) => {
+        const filtered = prev.custom_rules.filter((r) => !r.id || !replaceIds.has(r.id));
+        return { ...prev, custom_rules: [...allRules, ...filtered] };
+      });
+      notify(tr("routing.presetAdded", { name: tr("routing.presetAllCommon") }));
+      return;
+    }
+
+    const built = buildRulePreset(preset);
+    const replaceIds = new Set(built.replaceIds);
+    setDraft((prev) => {
+      const filtered = prev.custom_rules.filter((r) => !r.id || !replaceIds.has(r.id));
+      return { ...prev, custom_rules: [...built.rules, ...filtered] };
+    });
+    const labelMap: Record<Exclude<RulePresetId, "all">, string> = {
+      ai: tr("routing.presetAi"),
+      google: tr("routing.presetGoogle"),
+      github: tr("routing.presetGithubDev"),
+      steam: tr("routing.presetSteam"),
+      social: tr("routing.presetSocialStreaming"),
+      apple_cn: tr("routing.presetAppleMsDirect"),
+      cdn: tr("routing.presetCdnLb"),
+    };
+    notify(tr("routing.presetAdded", { name: labelMap[preset] }));
+  };
+
+  const rulePresetMenuItems: Array<{ id: RulePresetId; title: string; desc: string; highlight?: boolean }> = [
+    {
+      id: "all",
+      title: tr("routing.presetAllCommon"),
+      desc: tr("routing.presetAllCommonDesc"),
+      highlight: true,
+    },
+    { id: "ai", title: tr("routing.presetAi"), desc: tr("routing.presetAiDesc") },
+    { id: "google", title: tr("routing.presetGoogle"), desc: tr("routing.presetGoogleDesc") },
+    { id: "github", title: tr("routing.presetGithubDev"), desc: tr("routing.presetGithubDevDesc") },
+    { id: "steam", title: tr("routing.presetSteam"), desc: tr("routing.presetSteamDesc") },
+    { id: "social", title: tr("routing.presetSocialStreaming"), desc: tr("routing.presetSocialStreamingDesc") },
+    { id: "apple_cn", title: tr("routing.presetAppleMsDirect"), desc: tr("routing.presetAppleMsDirectDesc") },
+    { id: "cdn", title: tr("routing.presetCdnLb"), desc: tr("routing.presetCdnLbDesc") },
+  ];
 
   const anchorItems = [
     { id: "routing-mode", label: tr("routing.anchorMode") },
@@ -718,17 +925,28 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                     <span className="min-w-0 flex-1 leading-snug text-amber-700 dark:text-amber-300">
                       {tr("routing.srsSyncNeededDesc")}
                     </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={syncingRuleSets}
-                      onClick={() => void handleQuickSyncRuleSets()}
-                      className="h-7 shrink-0 border-amber-500/40 bg-background/80 px-2.5 text-[11px]"
-                    >
-                      <RefreshCw className={`mr-1.5 h-3 w-3 ${syncingRuleSets ? "animate-spin" : ""}`} aria-hidden="true" />
-                      {syncingRuleSets ? tr("routing.syncingSrs") : tr("routing.syncSrsNow")}
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => navigateTo("settings", "settings-cores")}
+                        className="h-7 shrink-0 px-2 text-[11px] text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                      >
+                        {tr("routing.manageRulesetsBtn")}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={syncingRuleSets}
+                        onClick={() => void handleQuickSyncRuleSets()}
+                        className="h-7 shrink-0 border-amber-500/40 bg-background/80 px-2.5 text-[11px]"
+                      >
+                        <RefreshCw className={`mr-1.5 h-3 w-3 ${syncingRuleSets ? "animate-spin" : ""}`} aria-hidden="true" />
+                        {syncingRuleSets ? tr("routing.syncingSrs") : tr("routing.syncSrsNow")}
+                      </Button>
+                    </div>
                   </div>
                 ) : null}
                 <div className="flex items-center justify-between gap-2 text-sm">
@@ -939,20 +1157,34 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-3 text-sm">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span>{tr("routing.fakeIp")}</span>
-                  <HelpTip ariaLabel={tr("routing.fakeIp")} text={tr("routing.fakeIpHint")} />
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-3 text-sm">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className={status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled ? "text-muted-foreground" : ""}>
+                      {tr("routing.fakeIp")}
+                    </span>
+                    <HelpTip ariaLabel={tr("routing.fakeIp")} text={tr("routing.fakeIpHint")} />
+                  </div>
+                  <Switch
+                    className="shrink-0"
+                    aria-label={tr("routing.fakeIp")}
+                    disabled={Boolean(status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled)}
+                    checked={
+                      status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled
+                        ? false
+                        : Boolean(draft.fake_ip)
+                    }
+                    onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, fake_ip: checked }))}
+                  />
                 </div>
-                <Switch
-                  className="shrink-0"
-                  aria-label={tr("routing.fakeIp")}
-                  checked={Boolean(draft.fake_ip)}
-                  onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, fake_ip: checked }))}
-                />
+                {status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled ? (
+                  <p className="rounded-[8px] border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                    {tr("routing.fakeIpDisabledByTproxy")}
+                  </p>
+                ) : null}
               </div>
 
-              {draft.fake_ip ? (
+              {draft.fake_ip && !(status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled) ? (
                 <div className="space-y-2.5">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div className="space-y-1">
@@ -1090,35 +1322,28 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
               {presetsOpen ? (
                 <div
                   role="menu"
-                  className="hidden md:block absolute right-0 top-full z-30 mt-1 w-80 max-w-[calc(100vw-24px)] rounded-[10px] border border-border bg-popover p-1.5 text-popover-foreground shadow-sm"
+                  className="hidden md:block absolute right-0 top-full z-30 mt-1 max-h-[70vh] w-96 max-w-[calc(100vw-24px)] overflow-y-auto rounded-[10px] border border-border bg-popover p-1.5 text-popover-foreground shadow-sm"
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => applyRulePreset("google")}
-                    className="w-full rounded-[6px] px-2.5 py-2 text-left transition-colors hover:bg-muted"
-                  >
-                    <div className="text-xs font-semibold text-foreground">{tr("routing.presetGoogle")}</div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">{tr("routing.presetGoogleDesc")}</div>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => applyRulePreset("steam")}
-                    className="mt-0.5 w-full rounded-[6px] px-2.5 py-2 text-left transition-colors hover:bg-muted"
-                  >
-                    <div className="text-xs font-semibold text-foreground">{tr("routing.presetSteam")}</div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">{tr("routing.presetSteamDesc")}</div>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => applyRulePreset("cdn")}
-                    className="mt-0.5 w-full rounded-[6px] px-2.5 py-2 text-left transition-colors hover:bg-muted"
-                  >
-                    <div className="text-xs font-semibold text-foreground">{tr("routing.presetCdnLb")}</div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">{tr("routing.presetCdnLbDesc")}</div>
-                  </button>
+                  {rulePresetMenuItems.map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => applyRulePreset(item.id)}
+                      className={[
+                        "w-full rounded-[6px] px-2.5 py-2 text-left transition-colors",
+                        idx > 0 ? "mt-0.5" : "",
+                        item.highlight
+                          ? "border border-primary/30 bg-primary/10 hover:bg-primary/15"
+                          : "hover:bg-muted",
+                      ].join(" ")}
+                    >
+                      <div className={`text-xs font-semibold ${item.highlight ? "text-primary" : "text-foreground"}`}>
+                        {item.title}
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{item.desc}</div>
+                    </button>
+                  ))}
                 </div>
               ) : null}
               <BottomSheetDialog
@@ -1126,37 +1351,25 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                 title={tr("routing.presetsBtn")}
                 onClose={() => setPresetsOpen(false)}
               >
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => applyRulePreset("google")}
-                    className="w-full rounded-[8px] border border-border bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted"
-                  >
-                    <div className="text-xs font-semibold text-foreground">{tr("routing.presetGoogle")}</div>
-                    <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                      {tr("routing.presetGoogleDesc")}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyRulePreset("steam")}
-                    className="w-full rounded-[8px] border border-border bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted"
-                  >
-                    <div className="text-xs font-semibold text-foreground">{tr("routing.presetSteam")}</div>
-                    <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                      {tr("routing.presetSteamDesc")}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyRulePreset("cdn")}
-                    className="w-full rounded-[8px] border border-border bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted"
-                  >
-                    <div className="text-xs font-semibold text-foreground">{tr("routing.presetCdnLb")}</div>
-                    <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                      {tr("routing.presetCdnLbDesc")}
-                    </div>
-                  </button>
+                <div className="max-h-[65vh] space-y-2 overflow-y-auto pr-0.5">
+                  {rulePresetMenuItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => applyRulePreset(item.id)}
+                      className={[
+                        "w-full rounded-[8px] border px-3 py-2.5 text-left transition-colors",
+                        item.highlight
+                          ? "border-primary/40 bg-primary/10 hover:bg-primary/15"
+                          : "border-border bg-card hover:bg-muted",
+                      ].join(" ")}
+                    >
+                      <div className={`text-xs font-semibold ${item.highlight ? "text-primary" : "text-foreground"}`}>
+                        {item.title}
+                      </div>
+                      <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{item.desc}</div>
+                    </button>
+                  ))}
                 </div>
               </BottomSheetDialog>
             </div>
@@ -1173,9 +1386,15 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
             </div>
           ) : null}
           {draft.custom_rules.length === 0 ? (
-            <p className="py-4 text-center text-xs text-muted-foreground">
-              {locale === "zh-CN" ? "暂无自定义规则，将按内置规则与 DNS 策略执行。" : "No custom rules configured."}
-            </p>
+            <div className="flex flex-col items-center gap-2.5 py-5 text-center">
+              <p className="text-xs text-muted-foreground">
+                {locale === "zh-CN" ? "暂无自定义规则，将按内置规则与 DNS 策略执行。" : "No custom rules configured."}
+              </p>
+              <Button type="button" variant="outline" size="sm" onClick={() => applyRulePreset("all")}>
+                <Sparkles className="mr-1.5 h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                {tr("routing.presetAllCommon")}
+              </Button>
+            </div>
           ) : (
             <div
               ref={listRef}

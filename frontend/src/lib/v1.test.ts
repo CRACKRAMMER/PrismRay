@@ -36,9 +36,11 @@ import {
   buildApiUrl,
   buildNodeFilterTabs,
   buildWsUrl,
+  computeIPv4RangeCIDRs,
   formatBytes,
   formatDurationShort,
   formatExpiryDays,
+  formatHostPort,
   formatLatency,
   formatRate,
   formatSpeedMbps,
@@ -448,5 +450,20 @@ describe("v1.0.0 frontend modules", () => {
       decodeRoutingShareInput(ROUTING_SHARE_GZIP_PREFIX + b64url),
       /safety limit/i,
     );
+  });
+
+  it("formats IPv4/IPv6 host:port cleanly and decomposes .1-.99 bypass range into exact CIDRs", () => {
+    assert.equal(formatHostPort("192.168.8.1", 10808), "192.168.8.1:10808");
+    assert.equal(formatHostPort("::1", 10808), "[::1]:10808");
+    assert.equal(formatHostPort("[fd00::1]", 2178), "[fd00::1]:2178");
+    assert.equal(formatHostPort("", 0), "127.0.0.1:10808");
+
+    assert.deepEqual(computeIPv4RangeCIDRs("192.168.8.1", "192.168.8.99", "192.168.8.0/24"), [
+      "192.168.8.0/26",
+      "192.168.8.64/27",
+      "192.168.8.96/30",
+    ]);
+    assert.deepEqual(computeIPv4RangeCIDRs("192.168.8.10", "192.168.8.10", "192.168.8.0/24"), ["192.168.8.10/32"]);
+    assert.deepEqual(computeIPv4RangeCIDRs("192.168.8.100", "192.168.8.50", "192.168.8.0/24"), []);
   });
 });

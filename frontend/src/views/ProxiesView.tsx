@@ -32,7 +32,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { type GroupConfig, type NodeConfig, type ProbeMode, api, formatApiError } from "../lib/api.ts";
+import { type GroupConfig, type NodeConfig, type ProbeMode, androidBridge, api, formatApiError } from "../lib/api.ts";
 import {
   ALL_PROTOCOLS,
   type NodeFilterTab,
@@ -829,6 +829,21 @@ export function ProxiesView() {
   const handleSelectGroupNode = async (groupId: string, nodeId: string, auto = false) => {
     try {
       await api.selectGroupNode(groupId, nodeId, auto);
+      if (androidBridge.available() && status?.active_group_id === groupId) {
+        let hint = "";
+        if (!auto && nodeId) {
+          const grp = groups.find((g) => g.id === groupId);
+          const nd = nodes.find((n) => n.id === nodeId);
+          const grpName = grp?.name?.trim() || "";
+          const nodeName = (nd?.user_alias || nd?.name || "").trim();
+          if (grpName && nodeName && nodeName !== grpName) {
+            hint = `${grpName} → ${nodeName}`;
+          } else {
+            hint = grpName || nodeName;
+          }
+        }
+        androidBridge.refreshVpnNotification(hint);
+      }
       await refreshAll();
     } catch (err) {
       notify(formatApiError(err), "error");

@@ -626,7 +626,13 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [cores, setCores] = useState<CoresStatus | null>(null);
   const [healthSettings, setHealthSettings] = useState<HealthSettings | null>(null);
   const [systemProxyEnabled, setSystemProxyEnabled] = useState(false);
-  const [tailscaleEnabled, setTailscaleEnabled] = useState(false);
+  const [tailscaleEnabled, setTailscaleEnabled] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" && window.localStorage.getItem("prismray-tailscale-enabled") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [tailscaleState, setTailscaleState] = useState("");
   const [storeRevision, setStoreRevision] = useState(0);
   const [lastImportDiagnostic, setLastImportDiagnostic] = useState<SubscriptionImportResult | null>(null);
@@ -784,8 +790,14 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setHealthSettings(hsRes.value);
     }
     if (tsRes.status === "fulfilled") {
-      setTailscaleEnabled(Boolean(tsRes.value?.config?.enabled));
+      const enabled = Boolean(tsRes.value?.config?.enabled);
+      setTailscaleEnabled(enabled);
       setTailscaleState(tsRes.value?.status?.state || "");
+      try {
+        window.localStorage.setItem("prismray-tailscale-enabled", enabled ? "1" : "0");
+      } catch {
+        // Ignore storage errors.
+      }
     }
     if (profRes.status === "fulfilled") {
       setProfiles(profRes.value?.profiles || []);
@@ -836,7 +848,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const unlocked = Boolean(
-    authStatus && (!authStatus.authentication || (authStatus.authenticated && authStatus.unlocked)),
+    authStatus &&
+      authStatus.initialized &&
+      (!authStatus.authentication || (authStatus.authenticated && authStatus.unlocked && !authStatus.ui_locked)),
   );
 
   const syncRuntimeStatus = useCallback(async () => {
@@ -928,10 +942,31 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
           if (isProxyRunning && (target?.nodeId || target?.groupId)) {
             if (groupId) recordRecentTarget(`group:${groupId}`);
             else if (nodeId) recordRecentTarget(`node:${nodeId}`);
-            await api.connectProcess({
+            const nextStatus = await api.connectProcess({
               node_id: nodeId || undefined,
               group_id: groupId || undefined,
             });
+            setStatus(nextStatus);
+            const grpName =
+              nextStatus.active_group_name?.trim() ||
+              (nextStatus.active_group_id
+                ? groups.find((g) => g.id === nextStatus.active_group_id)?.name?.trim() || ""
+                : "");
+            const resolvedName = nextStatus.active_resolved_node_name?.trim() || "";
+            const nodeName =
+              nextStatus.active_node_name?.trim() ||
+              (nextStatus.active_node_id
+                ? (() => {
+                    const nd = nodes.find((item) => item.id === nextStatus.active_node_id);
+                    return nd ? (nd.user_alias || nd.name || "").trim() : "";
+                  })()
+                : "");
+            const nextLabel = grpName
+              ? resolvedName && resolvedName !== grpName
+                ? `${grpName} → ${resolvedName}`
+                : grpName
+              : nodeName;
+            androidBridge.refreshVpnNotification(nextLabel);
             await refreshAll();
             return;
           }
@@ -968,7 +1003,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
           });
         } else {
           const fallbackGroupId = status?.active_group_id || undefined;
-          const fallbackNodeId = status?.active_node_id || nodes[0]?.id || undefined;
+          const fallbackNodeId = fallbackGroupId
+            ? undefined
+            : status?.active_node_id || nodes[0]?.id || undefined;
           if (fallbackGroupId) recordRecentTarget(`group:${fallbackGroupId}`);
           else if (fallbackNodeId) recordRecentTarget(`node:${fallbackNodeId}`);
           await api.connectProcess({
@@ -983,8 +1020,38 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         setBusy(false);
       }
     },
-    [status, isProxyRunning, nodes, routing, locale, refreshAll, notify, recordRecentTarget],
+    [status, isProxyRunning, nodes, groups, routing, locale, refreshAll, notify, recordRecentTarget],
   );
+
+  const lastAndroidNotifLabelRef = useRef("");
+  useEffect(() => {
+    if (!androidBridge.available()) return;
+    if (!isProxyRunning || !status) {
+      lastAndroidNotifLabelRef.current = "";
+      return;
+    }
+    const grpName =
+      status.active_group_name?.trim() ||
+      (status.active_group_id ? groups.find((g) => g.id === status.active_group_id)?.name?.trim() || "" : "");
+    const resolvedName = status.active_resolved_node_name?.trim() || "";
+    const nodeName =
+      status.active_node_name?.trim() ||
+      (status.active_node_id
+        ? (() => {
+            const nd = nodes.find((item) => item.id === status.active_node_id);
+            return nd ? (nd.user_alias || nd.name || "").trim() : "";
+          })()
+        : "");
+    const nextLabel = grpName
+      ? resolvedName && resolvedName !== grpName
+        ? `${grpName} → ${resolvedName}`
+        : grpName
+      : nodeName;
+    if (nextLabel && nextLabel !== lastAndroidNotifLabelRef.current) {
+      lastAndroidNotifLabelRef.current = nextLabel;
+      androidBridge.refreshVpnNotification(nextLabel);
+    }
+  }, [isProxyRunning, status, nodes, groups]);
 
   const toggleTUN = useCallback(
     async (enabled: boolean) => {
@@ -1017,10 +1084,14 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
           window.setTimeout(() => void refreshAll(), 2000);
           return;
         }
+        const tunGroupId = status?.active_group_id || undefined;
+        const tunNodeId = tunGroupId
+          ? undefined
+          : status?.active_node_id || nodes[0]?.id || undefined;
         await api.setTUN({
           enabled,
-          node_id: status?.active_node_id || nodes[0]?.id || undefined,
-          group_id: status?.active_group_id || undefined,
+          node_id: tunNodeId,
+          group_id: tunGroupId,
           stack: tunState?.stack || undefined,
         });
         await refreshAll();

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { buildApiUrl, buildWsUrl } from "./helpers.ts";
 
 axios.defaults.withCredentials = true;
+axios.defaults.headers.common["X-PrismRay-CSRF"] = "1";
 
 export const isDesktop = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -18,6 +19,7 @@ export interface AndroidBridgeInterface {
   startQrScan?: () => boolean;
   applyInsetsNow?: () => boolean;
   copyToClipboard?: (text: string) => boolean;
+  exportTextFile?: (fileName: string, content: string, mimeType?: string) => boolean;
   getBiometricStatus?: () => string;
   enrollBiometricKey?: (kekBase64: string, reason: string) => boolean;
   clearBiometricKey?: () => boolean;
@@ -25,6 +27,10 @@ export interface AndroidBridgeInterface {
   getBootAutostart?: () => boolean;
   setBootAutostart?: (enabled: boolean) => boolean;
   openVpnSettings?: () => boolean;
+  getVpnNotificationEnabled?: () => boolean;
+  setVpnNotificationEnabled?: (enabled: boolean) => boolean;
+  openNotificationSettings?: () => boolean;
+  refreshVpnNotification?: (labelHint?: string) => boolean;
   refreshQuickTiles?: () => boolean;
   openExternalUrl?: (url: string) => boolean;
   listInstalledAppsAsync?: (requestId: string) => boolean;
@@ -309,6 +315,8 @@ export interface TailscaleResponse {
   state_initialized: boolean;
   status?: TailscaleRuntimeStatus;
   system_tailscale?: SystemTailscaleInfo;
+  supported?: boolean;
+  unsupported_reason?: string;
 }
 
 export interface RuleSetSpec {
@@ -508,8 +516,88 @@ export interface SubscriptionImportResult {
   };
 }
 
+export interface FeatureCapability {
+  supported: boolean;
+  reason?: string;
+}
+
+export interface RuntimeCapabilities {
+  system_proxy: FeatureCapability;
+  tun: FeatureCapability;
+  tailscale: FeatureCapability;
+  router_tproxy?: FeatureCapability;
+  single_core_mode?: boolean;
+  openwrt?: boolean;
+  singbox_tags?: string[];
+}
+
+export type RouterTransparentMode = "tproxy" | "tun-system" | "tun-gvisor" | "tun-mixed";
+
+export interface RouterTProxyConfig {
+  enabled: boolean;
+  mode?: RouterTransparentMode;
+  lan_iface: string;
+  lan_subnet: string;
+  bypass_start_ip: string;
+  bypass_end_ip: string;
+  bypass_src_cidrs: string[];
+  extra_bypass_src: string[];
+  extra_bypass_dst: string[];
+  tproxy_listen: string;
+  tproxy_port: number;
+  dns_enabled: boolean;
+  dns_listen: string;
+  dns_port: number;
+  fwmark: string;
+  outbound_mark: number;
+  route_table: number;
+  route_pref: number;
+  disable_hwnat: boolean;
+}
+
+export interface RouterTProxyStatus {
+  supported: boolean;
+  unsupported_reason?: string;
+  active: boolean;
+  mode?: RouterTransparentMode | string;
+  iptables_rules: number;
+  ip_rule_present: boolean;
+  dnsmasq_active: boolean;
+  hwnat_enabled: boolean;
+  hwnat_present: boolean;
+  backup_present: boolean;
+  singbox_listening: boolean;
+  tun_ready?: boolean;
+  has_gvisor?: boolean;
+  has_tun_device?: boolean;
+  dns_listening: boolean;
+  fakeip_disabled: boolean;
+  last_error?: string;
+}
+
+export interface RouterTProxyResponse {
+  config: RouterTProxyConfig;
+  status: RouterTProxyStatus;
+}
+
+export interface SessionPolicy {
+  idle_lock_minutes: number;
+  auto_start_proxy_when_locked: boolean;
+  biometric_auto_prompt: boolean;
+}
+
+export interface NetworkInterfaceInfo {
+  name: string;
+  up: boolean;
+  loopback: boolean;
+  ipv4?: string[];
+  ipv6?: string[];
+}
+
 export interface ProcessStatus {
   status: string;
+  app_version?: string;
+  capabilities?: RuntimeCapabilities;
   running: boolean;
   singbox_running: boolean;
   xray_running: boolean;
@@ -523,10 +611,14 @@ export interface ProcessStatus {
   live_group_nodes?: Record<string, string>;
   active_tag: string;
   tun_enabled: boolean;
+  tproxy_enabled?: boolean;
+  tproxy_port?: number;
+  tproxy_mode?: RouterTransparentMode | string;
   system_proxy_enabled?: boolean;
   system_proxy_wanted?: boolean;
   android_mode: boolean;
   android_vpn_active?: boolean;
+  mixed_listen?: string;
   mixed_port: number;
   clash_api_port: number;
   uptime_seconds: number;
@@ -543,13 +635,20 @@ export interface ProcessStatus {
 
 export interface AuthStatus {
   mode?: string;
+  app_version?: string;
   initialized: boolean;
   unlocked: boolean;
+  ui_locked?: boolean;
   authentication: boolean;
   authenticated: boolean;
   password_lock_enabled?: boolean;
   biometric_enabled?: boolean;
   bootstrap_token_required?: boolean;
+  idle_lock_minutes?: number;
+  auto_start_proxy_when_locked?: boolean;
+  biometric_auto_prompt?: boolean;
+  appliance_supported?: boolean;
+  appliance_autounlock_enabled?: boolean;
 }
 
 export interface BiometricStatus {
@@ -719,6 +818,8 @@ export interface TUNState {
   group_id: string;
   privilege: TUNPrivilege;
   sudo_cached: boolean;
+  supported?: boolean;
+  unsupported_reason?: string;
 }
 
 export interface AppUpdateAsset {
@@ -749,12 +850,16 @@ export interface AppUpdateCheckResult {
 
 export interface CoresStatus {
   managed_by_apk?: boolean;
+  single_core_mode?: boolean;
   sing_box: {
     installed: boolean;
     available: boolean;
     binary: string;
     version?: string;
     unified?: boolean;
+    tags?: string[];
+    has_gvisor?: boolean;
+    has_tailscale?: boolean;
     versions: string[];
     cronet_available: boolean;
   };
@@ -795,7 +900,9 @@ export interface AppSettings {
   sing_box: {
     binary_path: string;
     config_path: string;
+    mixed_listen?: string;
     mixed_port: number;
+    default_interface?: string;
     clash_api_port: number;
     clash_api_secret?: string;
     rule_set_dir: string;
@@ -1025,6 +1132,13 @@ export const androidBridge = {
       return false;
     }
   },
+  exportTextFile(fileName: string, content: string, mimeType = "text/plain"): boolean {
+    try {
+      return Boolean(window.PrismRayAndroid?.exportTextFile?.(fileName, content, mimeType));
+    } catch {
+      return false;
+    }
+  },
   openExternalUrl(url: string): boolean {
     try {
       return Boolean(window.PrismRayAndroid?.openExternalUrl?.(url));
@@ -1063,6 +1177,37 @@ export const androidBridge = {
       return false;
     }
   },
+  getVpnNotificationEnabled(): boolean {
+    try {
+      if (typeof window.PrismRayAndroid?.getVpnNotificationEnabled === "function") {
+        return Boolean(window.PrismRayAndroid.getVpnNotificationEnabled());
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  },
+  setVpnNotificationEnabled(enabled: boolean): boolean {
+    try {
+      return Boolean(window.PrismRayAndroid?.setVpnNotificationEnabled?.(enabled));
+    } catch {
+      return false;
+    }
+  },
+  openNotificationSettings(): boolean {
+    try {
+      return Boolean(window.PrismRayAndroid?.openNotificationSettings?.());
+    } catch {
+      return false;
+    }
+  },
+  refreshVpnNotification(labelHint = ""): boolean {
+    try {
+      return Boolean(window.PrismRayAndroid?.refreshVpnNotification?.(labelHint));
+    } catch {
+      return false;
+    }
+  },
   refreshQuickTiles(): boolean {
     try {
       return Boolean(window.PrismRayAndroid?.refreshQuickTiles?.());
@@ -1087,7 +1232,31 @@ export const api = {
     axios.post(apiUrl("/auth/initialize"), { password, bootstrap_token }).then((r) => r.data),
   loginAuth: (password: string) => axios.post(apiUrl("/auth/login"), { password }).then((r) => r.data),
   lockAuth: () => axios.post(apiUrl("/auth/lock")).then((r) => r.data),
+  lockSession: () =>
+    axios
+      .post<{ unlocked: boolean; ui_locked: boolean; proxy_kept_running: boolean }>(apiUrl("/auth/lock-session"))
+      .then((r) => r.data),
+  touchActivity: () => axios.post<{ ok: boolean }>(apiUrl("/auth/activity")).then((r) => r.data),
   logoutAuth: () => axios.post(apiUrl("/auth/logout")).then((r) => r.data),
+  setApplianceAutoUnlock: (payload: { enabled: boolean; current_password?: string }) =>
+    axios
+      .post<{ appliance_autounlock_enabled: boolean; auto_start_proxy_when_locked: boolean }>(
+        apiUrl("/auth/appliance-autounlock"),
+        payload,
+      )
+      .then((r) => r.data),
+  getSessionPolicy: () => axios.get<SessionPolicy>(apiUrl("/security/session-policy")).then((r) => r.data),
+  saveSessionPolicy: (policy: SessionPolicy) =>
+    axios.put<SessionPolicy>(apiUrl("/security/session-policy"), policy).then((r) => r.data),
+  getRouterTProxy: () => axios.get<RouterTProxyResponse>(apiUrl("/router/tproxy")).then((r) => r.data),
+  saveRouterTProxy: (cfg: RouterTProxyConfig) =>
+    axios.put<RouterTProxyResponse>(apiUrl("/router/tproxy"), cfg).then((r) => r.data),
+  toggleRouterTProxy: (enabled: boolean) =>
+    axios.post<RouterTProxyResponse>(apiUrl("/router/tproxy/toggle"), { enabled }).then((r) => r.data),
+  reloadRouterTProxy: () =>
+    axios.post<{ reloaded: boolean; status: RouterTProxyStatus }>(apiUrl("/router/tproxy/reload")).then((r) => r.data),
+  setRouterHWNAT: (enabled: boolean) =>
+    axios.post<{ status: RouterTProxyStatus }>(apiUrl("/router/tproxy/hwnat"), { enabled }).then((r) => r.data),
   setPasswordLock: (payload: { enabled: boolean; password: string; current_password?: string }) =>
     axios
       .post<{ password_lock_enabled: boolean; biometric_enabled?: boolean }>(apiUrl("/auth/password-lock"), payload)
@@ -1325,7 +1494,10 @@ export const api = {
   getAndroidVPNStatus: () => axios.get<AndroidVPNStatus>(apiUrl("/vpn/android/status")).then((r) => r.data),
   stopAndroidVPN: () => axios.post(apiUrl("/vpn/android/stop")).then((r) => r.data),
 
-  getSystemProxy: () => axios.get<{ enabled: boolean; port: number }>(apiUrl("/system-proxy")).then((r) => r.data),
+  getSystemProxy: () =>
+    axios
+      .get<{ enabled: boolean; port: number; supported?: boolean; unsupported_reason?: string }>(apiUrl("/system-proxy"))
+      .then((r) => r.data),
   setSystemProxy: (enabled: boolean) =>
     axios.put<{ enabled: boolean }>(apiUrl("/system-proxy"), { enabled }).then((r) => r.data),
 
@@ -1361,7 +1533,13 @@ export const api = {
 
   getSettings: () => axios.get<AppSettings>(apiUrl("/settings")).then((r) => r.data),
   saveSettings: (cfg: AppSettings) =>
-    axios.put<{ restart_required: boolean; saved: AppSettings }>(apiUrl("/settings"), cfg).then((r) => r.data),
+    axios
+      .put<{ restart_required: boolean; applied_live?: boolean; saved: AppSettings }>(apiUrl("/settings"), cfg)
+      .then((r) => r.data),
+  getNetworkInterfaces: () =>
+    axios
+      .get<{ interfaces: NetworkInterfaceInfo[] }>(apiUrl("/network/interfaces"))
+      .then((r) => r.data.interfaces || []),
 
   exportBackup: (include?: string[]) =>
     axios

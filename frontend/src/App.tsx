@@ -35,7 +35,7 @@ import { PrismRayLogo } from "./components/PrismRayLogo.tsx";
 import { Button } from "./components/ui/button.tsx";
 import { QrLinkImportModal } from "./components/QrLinkImportModal.tsx";
 import { StatusToast } from "./components/StatusToast.tsx";
-import { api, formatApiError } from "./lib/api.ts";
+import { api, formatApiError, isAndroidClient } from "./lib/api.ts";
 import {
   APPEARANCE_EVENT,
   BACKGROUND_PRESETS,
@@ -179,6 +179,7 @@ function Shell() {
   const {
     activeTab,
     setActiveTab,
+    pendingAnchor,
     dispatchTabAction,
     pendingTabSwitch,
     savingPendingTabSwitch,
@@ -212,6 +213,7 @@ function Shell() {
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const [qrScanModalOpen, setQrScanModalOpen] = useState(false);
+  const [tproxyBusy, setTproxyBusy] = useState(false);
   const [updateBadge, setUpdateBadge] = useState<{ hasUpdate: boolean; latestVersion: string }>(() => {
     const cached = loadCachedUpdateResult();
     return {
@@ -238,11 +240,13 @@ function Shell() {
     const scroller = scrollRootRef.current;
     if (scroller) {
       tabScrollPosRef.current[prevTabRef.current] = scroller.scrollTop;
-      const saved = tabScrollPosRef.current[activeTab] ?? 0;
-      scroller.scrollTo({ top: saved, behavior: "instant" as ScrollBehavior });
+      if (!pendingAnchor) {
+        const saved = tabScrollPosRef.current[activeTab] ?? 0;
+        scroller.scrollTo({ top: saved, behavior: "instant" as ScrollBehavior });
+      }
     }
     prevTabRef.current = activeTab;
-  }, [activeTab]);
+  }, [activeTab, pendingAnchor]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -319,12 +323,17 @@ function Shell() {
     };
   }, []);
 
-  // Silent 24-hour background app update check on startup
+  // Silent 24-hour background app update check on startup (invalidated immediately if backend version changed)
   useEffect(() => {
     if (typeof window === "undefined" || !isAutoUpdateCheckEnabled()) return;
+    const liveVer = (status?.app_version || "").trim().replace(/^v/i, "");
+    const cached = loadCachedUpdateResult(liveVer || undefined);
+    if (liveVer && !cached) {
+      setUpdateBadge({ hasUpdate: false, latestVersion: "" });
+    }
     try {
       const lastTs = Number(window.localStorage.getItem(LAST_UPDATE_CHECK_TS_KEY) || "0");
-      if (Number.isFinite(lastTs) && Date.now() - lastTs < 24 * 60 * 60 * 1000) {
+      if (cached && Number.isFinite(lastTs) && Date.now() - lastTs < 24 * 60 * 60 * 1000) {
         return;
       }
     } catch {
@@ -341,7 +350,7 @@ function Shell() {
         .catch(() => {});
     }, 3500);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [status?.app_version]);
 
   const openUpdateSection = () => {
     dispatchTabAction("settings", "update-check", "settings-cores");
@@ -461,7 +470,7 @@ function Shell() {
 
   const triggerQuickCreate = (targetTab: NavTab, action: "node" | "subscription" | "rule") => {
     setQuickCreateOpen(false);
-    dispatchTabAction(targetTab, `quick-create:${action}`);
+    dispatchTabAction(targetTab, `quick-create:${action}`, action === "rule" ? "routing-rules" : undefined);
   };
 
   const themeLabel =
@@ -470,6 +479,25 @@ function Shell() {
       : themeMode === "dark"
         ? tr("sidebar.themeDark")
         : tr("sidebar.themeSystem");
+
+  const sidebarCaps = status?.capabilities;
+  const sidebarRouterTProxySupported = Boolean(sidebarCaps?.router_tproxy?.supported);
+  const sidebarTProxyActive = Boolean(status?.tproxy_enabled);
+  const sidebarTunUnsupported = !isAndroidClient() && sidebarCaps?.tun?.supported === false;
+  const sidebarSysProxyUnsupported = !isAndroidClient() && sidebarCaps?.system_proxy?.supported === false;
+
+  const toggleSidebarTProxy = async (enabled: boolean) => {
+    setTproxyBusy(true);
+    try {
+      await api.toggleRouterTProxy(enabled);
+      await refreshAll();
+      notify(enabled ? tr("overview.tproxyEnabledToast") : tr("overview.tproxyDisabledToast"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setTproxyBusy(false);
+    }
+  };
 
   const renderTabComponent = (tab: NavTab, isActive: boolean) => {
     switch (tab) {
@@ -564,21 +592,28 @@ function Shell() {
                   <span className="truncate max-w-full text-[13px] font-bold tracking-tight text-foreground">
                     {tr("app.name")}
                   </span>
-                  <button
-                    type="button"
-                    onClick={openUpdateSection}
-                    title={
-                      updateBadge.hasUpdate
-                        ? tr("update.badgeTooltip", { version: updateBadge.latestVersion })
-                        : tr("update.versionTooltip", { version: tr("app.version") })
-                    }
-                    className="inline-flex shrink-0 items-center gap-1 rounded px-0.5 py-0.5 text-[10px] tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    <span>{tr("app.version")}</span>
-                    {updateBadge.hasUpdate ? (
-                      <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
-                    ) : null}
-                  </button>
+                  {(() => {
+                    const displayVersion = status?.app_version
+                      ? `v${status.app_version.replace(/^v/i, "")}`
+                      : tr("app.version");
+                    return (
+                      <button
+                        type="button"
+                        onClick={openUpdateSection}
+                        title={
+                          updateBadge.hasUpdate
+                            ? tr("update.badgeTooltip", { version: updateBadge.latestVersion })
+                            : tr("update.versionTooltip", { version: displayVersion })
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 rounded px-0.5 py-0.5 text-[10px] tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        <span>{displayVersion}</span>
+                        {updateBadge.hasUpdate ? (
+                          <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
+                        ) : null}
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             ) : (
@@ -809,33 +844,62 @@ function Shell() {
               <div className="space-y-1.5">
                 <SidebarTrafficRates />
                 <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums">
+                  {sidebarRouterTProxySupported ? (
+                    <button
+                      type="button"
+                      disabled={busy || tproxyBusy}
+                      onClick={() => void toggleSidebarTProxy(!sidebarTProxyActive)}
+                      title={sidebarTProxyActive ? tr("sidebar.tproxyOn") : tr("sidebar.tproxyOff")}
+                      className={[
+                        "min-h-0 truncate rounded-lg px-1.5 py-1.5 text-center font-medium leading-none transition-all active:scale-[0.97] disabled:opacity-50",
+                        sidebarTProxyActive
+                          ? "bg-primary/15 text-primary ring-1 ring-primary/30 hover:bg-primary/20"
+                          : "bg-background/75 text-muted-foreground hover:bg-background hover:text-foreground",
+                      ].join(" ")}
+                    >
+                      {sidebarTProxyActive ? tr("sidebar.tproxyOn") : tr("sidebar.tproxyOff")}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy || sidebarTunUnsupported}
+                      onClick={() => void toggleTUN(!isTunActive)}
+                      title={
+                        sidebarTunUnsupported
+                          ? sidebarCaps?.tun?.reason || tr("overview.featureUnsupported")
+                          : isTunActive
+                            ? tr("sidebar.tunOn")
+                            : tr("sidebar.tunOff")
+                      }
+                      className={[
+                        "min-h-0 truncate rounded-lg px-1.5 py-1.5 text-center font-medium leading-none transition-all active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45",
+                        !sidebarTunUnsupported && isTunActive
+                          ? "bg-primary/15 text-primary ring-1 ring-primary/30 hover:bg-primary/20"
+                          : "bg-background/75 text-muted-foreground hover:bg-background hover:text-foreground",
+                      ].join(" ")}
+                    >
+                      {!sidebarTunUnsupported && isTunActive ? tr("sidebar.tunOn") : tr("sidebar.tunOff")}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={busy}
-                    onClick={() => void toggleTUN(!isTunActive)}
-                    title={isTunActive ? tr("sidebar.tunOn") : tr("sidebar.tunOff")}
-                    className={[
-                      "min-h-0 truncate rounded-lg px-1.5 py-1.5 text-center font-medium leading-none transition-all active:scale-[0.97] disabled:opacity-50",
-                      isTunActive
-                        ? "bg-primary/15 text-primary ring-1 ring-primary/30 hover:bg-primary/20"
-                        : "bg-background/75 text-muted-foreground hover:bg-background hover:text-foreground",
-                    ].join(" ")}
-                  >
-                    {isTunActive ? tr("sidebar.tunOn") : tr("sidebar.tunOff")}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
+                    disabled={busy || sidebarSysProxyUnsupported}
                     onClick={() => void toggleSystemProxy(!systemProxyEnabled)}
-                    title={systemProxyEnabled ? tr("sidebar.sysOn") : tr("sidebar.sysOff")}
+                    title={
+                      sidebarSysProxyUnsupported
+                        ? sidebarCaps?.system_proxy?.reason || tr("overview.featureUnsupported")
+                        : systemProxyEnabled
+                          ? tr("sidebar.sysOn")
+                          : tr("sidebar.sysOff")
+                    }
                     className={[
-                      "min-h-0 truncate rounded-lg px-1.5 py-1.5 text-center font-medium leading-none transition-all active:scale-[0.97] disabled:opacity-50",
-                      systemProxyEnabled
+                      "min-h-0 truncate rounded-lg px-1.5 py-1.5 text-center font-medium leading-none transition-all active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45",
+                      !sidebarSysProxyUnsupported && systemProxyEnabled
                         ? "bg-primary/15 text-primary ring-1 ring-primary/30 hover:bg-primary/20"
                         : "bg-background/75 text-muted-foreground hover:bg-background hover:text-foreground",
                     ].join(" ")}
                   >
-                    {systemProxyEnabled ? tr("sidebar.sysOn") : tr("sidebar.sysOff")}
+                    {!sidebarSysProxyUnsupported && systemProxyEnabled ? tr("sidebar.sysOn") : tr("sidebar.sysOff")}
                   </button>
                 </div>
               </div>

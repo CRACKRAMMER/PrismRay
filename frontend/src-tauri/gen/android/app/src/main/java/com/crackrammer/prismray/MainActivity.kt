@@ -3,6 +3,8 @@ package com.crackrammer.prismray
 
 import android.Manifest
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -158,7 +160,9 @@ class MainActivity : TauriActivity() {
         onBackPressedDispatcher.addCallback(this, backPressedCallback)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            if (AndroidBackendLauncher.isVpnNotificationEnabled(this) &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
@@ -427,6 +431,60 @@ class MainActivity : TauriActivity() {
         fun isAndroid(): Boolean = true
 
         @JavascriptInterface
+        fun exportTextFile(fileName: String?, content: String?, mimeType: String?): Boolean {
+            val text = content ?: return false
+            return try {
+                val baseName = File(fileName?.trim().orEmpty()).name
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .trim('.')
+                    .ifEmpty { "prismray-export.txt" }
+                    .take(96)
+                val safeMime = when (mimeType?.trim()?.lowercase()) {
+                    "application/json" -> "application/json"
+                    else -> "text/plain"
+                }
+                val exportDir = File(cacheDir, "exports").apply { mkdirs() }
+                val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+                exportDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.lastModified() < cutoff) {
+                        try {
+                            f.delete()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                val outFile = File(exportDir, baseName)
+                outFile.writeText(text, Charsets.UTF_8)
+                val uri = FileProvider.getUriForFile(
+                    this@MainActivity,
+                    "$packageName.fileprovider",
+                    outFile
+                )
+                runOnUiThread {
+                    try {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = safeMime
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            putExtra(Intent.EXTRA_SUBJECT, baseName)
+                            clipData = ClipData.newRawUri(baseName, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        val chooser = Intent.createChooser(sendIntent, baseName).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(chooser)
+                    } catch (err: Throwable) {
+                        Log.w(TAG, "Failed to launch export share chooser: ${err.message}")
+                    }
+                }
+                true
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to export text file: ${err.message}")
+                false
+            }
+        }
+
+        @JavascriptInterface
         fun copyToClipboard(text: String?): Boolean {
             val value = text ?: return false
             if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -611,6 +669,104 @@ class MainActivity : TauriActivity() {
                 startActivity(intent)
                 true
             } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun getVpnNotificationEnabled(): Boolean {
+            return AndroidBackendLauncher.isVpnNotificationEnabled(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setVpnNotificationEnabled(enabled: Boolean): Boolean {
+            AndroidBackendLauncher.setVpnNotificationEnabled(this@MainActivity, enabled)
+            if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    runOnUiThread {
+                        try {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+            if (ProxyVpnService.isVpnRunning) {
+                try {
+                    val intent = Intent(this@MainActivity, ProxyVpnService::class.java).apply {
+                        action = ProxyVpnService.ACTION_APPLY_NOTIFICATION_PREF
+                    }
+                    startService(intent)
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Failed to apply VPN notification preference live: ${err.message}")
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun openNotificationSettings(): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    if (nm != null && nm.getNotificationChannel(ProxyVpnService.CHANNEL_ID) == null) {
+                        val ch = NotificationChannel(
+                            ProxyVpnService.CHANNEL_ID,
+                            "PrismRay VPN",
+                            NotificationManager.IMPORTANCE_LOW
+                        ).apply {
+                            description = "Active VPN proxy session & live throughput"
+                            setShowBadge(false)
+                        }
+                        nm.createNotificationChannel(ch)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            return try {
+                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        putExtra(Settings.EXTRA_CHANNEL_ID, ProxyVpnService.CHANNEL_ID)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                } else {
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                }
+                startActivity(intent)
+                true
+            } catch (_: Throwable) {
+                try {
+                    val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    startActivity(fallback)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun refreshVpnNotification(labelHint: String?): Boolean {
+            if (!ProxyVpnService.isVpnRunning) return false
+            return try {
+                val intent = Intent(this@MainActivity, ProxyVpnService::class.java).apply {
+                    action = ProxyVpnService.ACTION_REFRESH_NOTIFICATION
+                    val clean = labelHint?.trim().orEmpty()
+                    if (clean.isNotEmpty()) {
+                        putExtra(ProxyVpnService.EXTRA_TARGET_LABEL, clean)
+                    }
+                }
+                startService(intent)
+                true
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to refresh VPN notification: ${err.message}")
                 false
             }
         }

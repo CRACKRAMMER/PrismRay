@@ -8,6 +8,30 @@ export interface AnchorSectionItem {
   label: string;
 }
 
+export function scrollToAnchorElement(id: string, highlight = false): boolean {
+  if (typeof document === "undefined" || typeof window === "undefined") return false;
+  const target = document.getElementById(id);
+  if (!target) return false;
+  const rawMargin = parseFloat(window.getComputedStyle(target).scrollMarginTop || "0");
+  const headerOffset = Number.isFinite(rawMargin) && rawMargin > 0 ? rawMargin : 96;
+  const scrollRoot = document.getElementById("prismray-scroll-root");
+  if (scrollRoot && scrollRoot.scrollHeight > scrollRoot.clientHeight + 2) {
+    const rootRect = scrollRoot.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const nextTop = Math.max(0, scrollRoot.scrollTop + (targetRect.top - rootRect.top) - headerOffset);
+    scrollRoot.scrollTo({ top: nextTop, behavior: "smooth" });
+  } else {
+    const nextTop = Math.max(0, window.scrollY + target.getBoundingClientRect().top - headerOffset);
+    window.scrollTo({ top: nextTop, behavior: "smooth" });
+  }
+  target.focus?.({ preventScroll: true });
+  if (highlight) {
+    target.classList.add("ring-2", "ring-primary/50", "rounded-xl");
+    window.setTimeout(() => target.classList.remove("ring-2", "ring-primary/50", "rounded-xl"), 1600);
+  }
+  return true;
+}
+
 interface SectionAnchorBarProps {
   ariaLabel: string;
   items: AnchorSectionItem[];
@@ -106,10 +130,13 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
     const observerRoot =
       overflowY === "auto" || overflowY === "scroll" ? scrollContainer : null;
 
-    const elements = items
-      .map((item) => document.getElementById(item.id))
-      .filter((el): el is HTMLElement => el !== null);
-    if (elements.length === 0 || typeof IntersectionObserver === "undefined") return;
+    const bindElements = () => {
+      observer.disconnect();
+      const elements = items
+        .map((item) => document.getElementById(item.id))
+        .filter((el): el is HTMLElement => el !== null);
+      elements.forEach((el) => observer.observe(el));
+    };
 
     const visibleMap = new Map<string, number>();
     const observer = new IntersectionObserver(
@@ -133,8 +160,12 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
       },
     );
 
-    elements.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
+    bindElements();
+    const retryTimer = window.setTimeout(bindElements, 350);
+    return () => {
+      window.clearTimeout(retryTimer);
+      observer.disconnect();
+    };
   }, [idsKey]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
@@ -198,21 +229,7 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
       return;
     }
     setActiveId(id);
-    const target = document.getElementById(id);
-    if (!target) return;
-    const rawMargin = parseFloat(window.getComputedStyle(target).scrollMarginTop || "0");
-    const headerOffset = Number.isFinite(rawMargin) && rawMargin > 0 ? rawMargin : 96;
-    const scrollRoot = document.getElementById("prismray-scroll-root");
-    if (scrollRoot && scrollRoot.scrollHeight > scrollRoot.clientHeight + 2) {
-      const rootRect = scrollRoot.getBoundingClientRect();
-      const targetRect = target.getBoundingClientRect();
-      const nextTop = Math.max(0, scrollRoot.scrollTop + (targetRect.top - rootRect.top) - headerOffset);
-      scrollRoot.scrollTo({ top: nextTop, behavior: "smooth" });
-    } else {
-      const nextTop = Math.max(0, window.scrollY + target.getBoundingClientRect().top - headerOffset);
-      window.scrollTo({ top: nextTop, behavior: "smooth" });
-    }
-    target.focus({ preventScroll: true });
+    scrollToAnchorElement(id, false);
   };
 
   if (items.length === 0) return null;

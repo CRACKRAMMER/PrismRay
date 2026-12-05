@@ -11,6 +11,7 @@ internal object AndroidBackendLauncher {
     private const val TAG = "PrismRayBackend"
     private const val PREFS_NAME = "prismray_prefs"
     private const val KEY_BOOT_AUTOSTART = "boot_autostart"
+    private const val KEY_VPN_NOTIFICATION_ENABLED = "vpn_notification_enabled"
 
     private val lock = Any()
 
@@ -28,6 +29,20 @@ internal object AndroidBackendLauncher {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_BOOT_AUTOSTART, enabled)
+            .apply()
+    }
+
+    fun isVpnNotificationEnabled(context: Context): Boolean {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VPN_NOTIFICATION_ENABLED, true)
+    }
+
+    fun setVpnNotificationEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VPN_NOTIFICATION_ENABLED, enabled)
             .apply()
     }
 

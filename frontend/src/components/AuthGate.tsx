@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useCallback, useEffect, useState } from "react";
-import { Fingerprint, KeyRound, Loader2, Lock } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Fingerprint, KeyRound, Loader2, Lock, ShieldCheck } from "lucide-react";
 import {
   API_URL,
   AUTH_REQUIRED_EVENT,
@@ -33,6 +33,11 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const [submitting, setSubmitting] = useState(false);
   const [biometricInfo, setBiometricInfo] = useState<BiometricStatus | null>(null);
   const [bioUnlocking, setBioUnlocking] = useState(false);
+  const [idleLockedNotice, setIdleLockedNotice] = useState(false);
+  const autoBioTriggeredRef = useRef(false);
+  const lastActivityRef = useRef<number>(Date.now());
+  const lastTouchSentRef = useRef<number>(0);
+  const idleLockingRef = useRef(false);
 
   const loadStatus = useCallback(async () => {
     setChecking(true);
@@ -75,6 +80,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         await api.biometricUnlock({ challenge, signature: res.signature });
       }
       const next = await api.getAuthStatus();
+      setIdleLockedNotice(false);
       setAuthStatus(next);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : formatApiError(err));
@@ -82,6 +88,132 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       setBioUnlocking(false);
     }
   }, [locale, setAuthStatus]);
+
+  const isUnlocked = Boolean(
+    authStatus &&
+      authStatus.initialized &&
+      (!authStatus.authentication || (authStatus.authenticated && authStatus.unlocked && !authStatus.ui_locked)),
+  );
+  const initializing = Boolean(authStatus && !authStatus.initialized);
+
+  // Auto-prompt system biometric once per lock session when supported & enabled.
+  useEffect(() => {
+    if (isUnlocked) {
+      autoBioTriggeredRef.current = false;
+      return;
+    }
+    if (
+      initializing ||
+      !authStatus?.password_lock_enabled ||
+      !authStatus?.biometric_enabled ||
+      authStatus.biometric_auto_prompt === false ||
+      !biometricInfo?.available ||
+      bioUnlocking ||
+      submitting ||
+      autoBioTriggeredRef.current
+    ) {
+      return;
+    }
+    const triggerOnce = () => {
+      if (autoBioTriggeredRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      autoBioTriggeredRef.current = true;
+      void handleBiometricUnlock();
+    };
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+      document.addEventListener("visibilitychange", triggerOnce, { once: true });
+      return () => document.removeEventListener("visibilitychange", triggerOnce);
+    }
+    const timer = window.setTimeout(triggerOnce, 120);
+    return () => window.clearTimeout(timer);
+  }, [
+    isUnlocked,
+    initializing,
+    authStatus?.password_lock_enabled,
+    authStatus?.biometric_enabled,
+    authStatus?.biometric_auto_prompt,
+    biometricInfo?.available,
+    bioUnlocking,
+    submitting,
+    handleBiometricUnlock,
+  ]);
+
+  // Idle auto-lock monitor: locks UI/config access without interrupting running proxy.
+  useEffect(() => {
+    const idleMinutes = authStatus?.idle_lock_minutes ?? 0;
+    const lockApplicable =
+      isUnlocked &&
+      Boolean(authStatus?.authentication) &&
+      idleMinutes > 0 &&
+      (authStatus?.mode === "web" || Boolean(authStatus?.password_lock_enabled));
+    if (!lockApplicable || typeof window === "undefined") {
+      return;
+    }
+
+    const idleMs = idleMinutes * 60_000;
+    lastActivityRef.current = Date.now();
+    lastTouchSentRef.current = Date.now();
+    idleLockingRef.current = false;
+
+    const recordActivity = () => {
+      const now = Date.now();
+      lastActivityRef.current = now;
+      if (now - lastTouchSentRef.current >= 60_000) {
+        lastTouchSentRef.current = now;
+        void api.touchActivity().catch(() => {});
+      }
+    };
+
+    const checkIdle = () => {
+      if (idleLockingRef.current) return;
+      if (Date.now() - lastActivityRef.current < idleMs) return;
+      idleLockingRef.current = true;
+      void api
+        .lockSession()
+        .catch(() => {})
+        .then(() => api.getAuthStatus())
+        .then((next) => {
+          setIdleLockedNotice(true);
+          setAuthStatus(next);
+        })
+        .catch(() => {
+          setIdleLockedNotice(true);
+          void loadStatus();
+        })
+        .finally(() => {
+          idleLockingRef.current = false;
+        });
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        checkIdle();
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = ["pointerdown", "keydown", "wheel", "touchstart"];
+    for (const ev of events) {
+      window.addEventListener(ev, recordActivity, { passive: true });
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    const timer = window.setInterval(checkIdle, 15_000);
+
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, recordActivity);
+      }
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearInterval(timer);
+    };
+  }, [
+    isUnlocked,
+    authStatus?.authentication,
+    authStatus?.idle_lock_minutes,
+    authStatus?.mode,
+    authStatus?.password_lock_enabled,
+    setAuthStatus,
+    loadStatus,
+  ]);
 
   useEffect(() => {
     const onAuthRequired = () => {
@@ -119,13 +251,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     try {
       if (initializing) {
         await api.initializeAuth(password, bootstrapToken.trim());
-        await api.ensureCores().catch(() => {});
       } else {
         await api.loginAuth(password);
       }
       setPassword("");
       setConfirmPassword("");
       setBootstrapToken("");
+      setIdleLockedNotice(false);
       const next = await api.getAuthStatus();
       setAuthStatus(next);
     } catch (err) {
@@ -157,17 +289,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     );
   }
 
-  const isUnlocked = Boolean(
-    authStatus &&
-      authStatus.initialized &&
-      (!authStatus.authentication || (authStatus.authenticated && authStatus.unlocked)),
-  );
-
   if (isUnlocked) {
     return <>{children}</>;
   }
-
-  const initializing = Boolean(authStatus && !authStatus.initialized);
 
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center bg-background p-4">
@@ -175,7 +299,10 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         <div className="flex items-center gap-2 font-semibold text-foreground">
           <PrismRayLogo className="h-7 w-7 shrink-0 rounded-[7px]" />
           <span>
-            {tr("app.name")} <span className="text-xs font-normal text-muted-foreground">{tr("app.version")}</span>
+            {tr("app.name")}{" "}
+            <span className="text-xs font-normal text-muted-foreground">
+              {authStatus?.app_version ? `v${authStatus.app_version.replace(/^v/i, "")}` : tr("app.version")}
+            </span>
           </span>
         </div>
         <button
@@ -209,6 +336,19 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         </CardHeader>
 
         <CardContent className="space-y-4">
+          {!initializing && (authStatus?.auto_start_proxy_when_locked || authStatus?.ui_locked) ? (
+            <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{tr("auth.proxyKeptRunningBadge")}</span>
+            </div>
+          ) : null}
+
+          {!initializing && idleLockedNotice ? (
+            <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+              {tr("auth.idleLockedNotice")}
+            </div>
+          ) : null}
+
           {!initializing && authStatus?.password_lock_enabled && authStatus?.biometric_enabled && biometricInfo?.available ? (
             <div className="space-y-2 border-b border-border pb-4">
               <Button
