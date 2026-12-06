@@ -1,85 +1,95 @@
-# PrismRay v1.0.0
+<div align="center">
+  <img src="frontend/src-tauri/icons/128x128@2x.png" alt="PrismRay Logo" width="96" height="96" />
+  <h1>PrismRay</h1>
+  <p><strong>Cross-platform dual-core proxy client, transparent gateway &amp; OpenWrt appliance</strong></p>
+  <p>
+    Built with <strong>Go 1.26</strong> · <strong>React 19 + Tailwind CSS 4</strong> · <strong>Tauri v2</strong> · <strong>sing-box 1.14+</strong> · <strong>Xray-core v26+</strong>
+  </p>
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+  <p>
+    <a href="https://github.com/CRACKRAMMER/PrismRay/releases"><img src="https://img.shields.io/badge/version-v1.2.0-6366f1?style=flat-square" alt="Version v1.2.0" /></a>
+    <a href="https://github.com/CRACKRAMMER/PrismRay/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/CRACKRAMMER/PrismRay/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-10b981?style=flat-square" alt="License MPL-2.0" /></a>
+    <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20OpenWrt-0f172a?style=flat-square" alt="Supported Platforms" />
+  </p>
 
-**PrismRay** is a cross-platform, dual-core proxy client and headless gateway built with **Go 1.26**, **React 19 + Tailwind CSS 4**, and **Tauri v2** across **Headless Web**, **Desktop (Linux / Windows / macOS)**, and **Android (VpnService + Quick Settings Tile)**.
+  <p>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+  </p>
 
----
-
-## Architecture (`v1.0.0`)
-
-```
-                         ┌──────────────────────────────┐
-  Web / Desktop /        │   Go Control Plane (:2178    │
-  Android UI     ◄─────► │   Web, or dynamic loopback   │
-  (React 19 + TS)        │   Bearer + Android IPC)      │
-                         └──────────────┬───────────────┘
-                                        │
-                 ┌──────────────────────┴──────────────────────┐
-                 ▼                                             ▼
-┌─────────────────────────────────┐          ┌──────────────────────────────────┐
-│   sing-box 1.14+ (Primary)      │          │   Xray-core v26+ (Coprocessor)   │
-│  • Multi-inbound listeners      │  SOCKS5  │  • Spawned on demand only when   │
-│  • TUN / Android tun_fd (rev 1) │ ◄──────► │    active node uses XHTTP,       │
-│  • .srs Rule Sets + DNS Routing │  bridge  │    HTTPUpgrade, VLESS Encryption │
-│  • Clash API (/traffic, conns)  │          │    or REALITY ML-DSA-65 (`pqv`)  │
-└─────────────────────────────────┘          └──────────────────────────────────┘
-```
-
-### Core Capabilities
-
-1. **Dual-Core Data Plane**:
-   - **sing-box 1.14+** handles primary inbound listeners (Mixed/SOCKS/HTTP), policy groups (`selector` / `urltest`), DNS routing, `.srs` rule sets, system/gvisor TUN, Android `tun_fd` injection, and Clash API telemetry (`/traffic`, `/connections`, `/logs`).
-   - **Xray-core v26+** runs on demand as an authenticated loopback SOCKS coprocessor whenever selected nodes require Xray-exclusive features (`xhttp`, `httpupgrade`, `vless_encryption`, `mldsa65_verify`, or explicit `engine_pref: "xray"`).
-   - Automatic verified release installer downloads upstream binaries with SHA-256 verification (including Windows `.zip` extraction, desktop `sing-box` + `xray`, and mobile `.so` staging).
-2. **11 Protocols + Resilient Multi-Format Subscriptions**:
-   - **Protocols**: `VLESS` (Vision + REALITY + ML-DSA-65 + VLESS Encryption), `VMess`, `Trojan`, `Shadowsocks` (AEAD + SS2022 + UoT), `Hysteria2` (obfs + port hopping), `TUIC v5`, `AnyTLS`, `WireGuard` (endpoints), `NaiveProxy` (requires cronet-enabled build; skipped gracefully with UI warning otherwise), `SOCKS5`, and `HTTP/HTTPS`.
-   - **Subscription Formats**: Share links, Base64, Clash/Mihomo/Stash YAML, sing-box JSON (`outbounds` + `endpoints`), Xray/V2Ray JSON (single & batch), Shadowsocks SIP008 JSON, and WireGuard `.conf` INI.
-   - **Resilient Import & Diagnostics**: Valid nodes succeed while malformed/unsupported entries are collected into structured `skipped` & `warnings` diagnostics (`allow_insecure` warnings surfaced in UI without silently failing batches). User aliases (`user_alias`) and favorites are preserved across subscription refreshes.
-3. **Platform-Adaptive Storage & Auth (`SQLite v100`)**:
-   - Configuration, nodes, policy groups, multi-listeners, routing rules, rule-sets, subscriptions, and encrypted credentials live in `prismray.db` (Argon2id + AES-256-GCM data key).
-   - **Headless Web**: Bootstrap token on first run + password login + HttpOnly session cookie + CSRF/Origin guard.
-   - **Desktop / Android**: Auto-initialized with random loopback port + 256-bit Bearer token + parent-pipe/stdin lifecycle supervision, plus an optional Startup Password Lock toggle (`HTTP 423` while locked).
-4. **Cross-Platform System Integration**:
-   - **Desktop**: Native system tray icon, system proxy synchronization/restoration (`gsettings` GNOME, KDE `kwriteconfig`, Windows WinINET, macOS `networksetup`), AppImage core staging for persistent capabilities, and Linux `cap_net_admin` / `pkexec` / optional encrypted sudo TUN authorization.
-   - **Android**: Kotlin `ProxyVpnService` (`VpnService`), filesystem `LocalServerSocket` `SCM_RIGHTS` FD `protect()` bridge (`libprismray.so` / `libsingbox.so` / `libxray.so`), Android Quick Settings `ProxyTileService`, resizable Home Screen VPN widget, native `BiometricPrompt` lock, Boot Autostart, Per-App proxy (`All`, `Whitelist`, `Blacklist`), and optional LAN broadcast/multicast discovery bypass (for KDE Connect / mDNS / casting).
-5. **Adaptive UI**:
-   - Responsive mobile bottom bar + desktop sidebar across 6 modules: Overview, Proxies & Groups, Connections, Subscriptions, Routing & DNS (including custom rule ordering, Android Per-App selector, and LAN broadcast toggle), and Settings & Logs (`System` / `Light` / `Dark` color scheme + automatic system language `zh-CN` / `en-US`, Backup v4 export/restore).
+  <p>
+    <a href="#interface-preview">Screenshots</a> ·
+    <a href="#highlights">Highlights</a> ·
+    <a href="#installation">Installation</a> ·
+    <a href="#openwrt-router-deployment">OpenWrt</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="CHANGELOG.md">Changelog</a>
+  </p>
+</div>
 
 ---
 
-## Project Layout
+## Interface Preview
 
-```
-PrismRay/
-├── backend/                          # Go 1.26 control plane & dual-core orchestrator
-│   ├── cmd/server/main.go            # Entry point (--desktop, --config, --data-dir, --web-dir)
-│   └── internal/
-│       ├── androidvpn/               # Android Unix SCM_RIGHTS protect() & VPN bridge
-│       ├── api/                      # REST + WebSocket API server, auth, backup v4
-│       ├── config/                   # 11-protocol parser, WireGuard .conf, URI export
-│       ├── singbox/                  # sing-box 1.14 compiler, Clash API, .srs rulesets, installer
-│       ├── storage/                  # SQLite v100 encrypted persistence + migrations
-│       └── xray/                     # On-demand Xray v26 coprocessor & installer
-├── frontend/                         # React 19 + Vite 7 + Tailwind CSS 4 + Tauri v2
-│   ├── src/
-│   │   ├── components/               # AuthGate, NodeFormModal (<dialog>), StatusToast, UI primitives
-│   │   ├── lib/                      # api.ts, helpers.ts, i18n.ts, theme.ts, v1.test.ts
-│   │   ├── store/appStore.ts         # Unified state + WebSocket streams + Android JS bridge
-│   │   └── views/                    # Overview, Proxies, Connections, Subscriptions, Routing, SettingsLogs
-│   └── src-tauri/                    # Tauri v2 desktop & mobile shell + Android Kotlin VPN/Tile
-├── packaging/                        # AUR PKGBUILDs, desktop entry, systemd user unit
-├── scripts/                          # Build, packaging, release & backend integration tests
-└── docs/                             # Feature, headless, subscription & release documentation
-```
+> Crisp Light & Dark adaptive UI across Desktop, Web, OpenWrt routers, and Android — all screenshots captured from a clean `v1.2.0` instance with synthetic demo data.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/overview-dark-en.png" alt="PrismRay Overview (Dark Mode)" />
+      <p align="center"><strong>Overview · Dark Mode</strong><br /><sub>Inline 4-mode TPROXY/TUN switcher, multi-NIC status badge, WebRTC &amp; Tailscale cards, and live dual-channel throughput chart</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/nodes-light-en.png" alt="PrismRay Proxies & Policy Groups (Light Mode)" />
+      <p align="center"><strong>Proxies &amp; Policy Groups · Light Mode</strong><br /><sub>URLTest / Selector / Fallback policy groups with hybrid latency + speed scoring and 11-protocol node cards</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/routing-dark-en.png" alt="PrismRay Routing & DNS Policy (Dark Mode)" />
+      <p align="center"><strong>Routing, DNS &amp; Tailscale Mesh · Dark Mode</strong><br /><sub>DNS leak diagnostics, built-in parallel Tailscale/Headscale coexistence, and ordered custom rules with curated presets</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/settings-light-en.png" alt="PrismRay Transparent Proxy & Multi-NIC Settings (Light Mode)" />
+      <p align="center"><strong>Transparent Proxy &amp; Multi-NIC Guard · Light Mode</strong><br /><sub>Unified 4-card TPROXY / TUN engine selector, primary outbound NIC pinning, and automatic Fail-Open protection</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## Installation & Quick Start
+## Highlights
+
+| Capability | Details |
+| :--- | :--- |
+| **Dual-Core Data Plane** | **sing-box 1.14+** primary runtime (`with_tailscale`, `.srs` rule sets, Clash API, TUN/TPROXY) paired with an on-demand **Xray-core v26+** authenticated loopback coprocessor for `XHTTP`, `HTTPUpgrade`, `VLESS Encryption`, and post-quantum `REALITY ML-DSA-65`. |
+| **Unified 4-Mode Transparent Proxy** | Switch seamlessly between **`TPROXY`** (isolated `nftables` on Linux Desktop / `iptables` on OpenWrt), **`TUN · system`**, **`TUN · gVisor`**, and **`TUN · mixed`** with automatic **Fail-Open** teardown on stop or crash so connectivity never drops. |
+| **Multi-NIC Default-Route Guard** | Inspects physical default routes & metrics, detects dual-homed workstations, lets you pin the outbound interface in one click, and relaxes Linux desktop multi-NIC TUN `strict_route` to eliminate secondary-NIC socket resets. |
+| **OpenWrt Low-Memory Appliance** | Dedicated router deployment scripts ([deploy-openwrt.sh](scripts/deploy-openwrt.sh), [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)) with `.1–.99` exact CIDR source bypass, Fail-Open `dnsmasq -> :1053` real-IP split DNS (FakeIP disabled), `mtkhnat` offload control, and 512 MiB flash-friendly memory budgets (`GOMEMLIMIT`, bounded SQLite cache). |
+| **Tailscale & ZeroTier Coexistence** | IPv4/IPv6 `PRISMRAY_VPN_GUARD` firewall rules isolate LAN proxy ports from `tailscale0`/`zt+`, bypass UDP `41641`/`9993` P2P traffic, auto-detect host Tailscale MagicDNS, and support built-in `sing-box` `tsnet` parallel mesh (even on Android without a second VPN). |
+| **Lock UI Without Dropping Proxy** | Idle auto-lock and one-click Lock/Logout immediately block node/subscription APIs (`HTTP 401/423`) and revoke WebSocket streams while keeping active proxy cores and transparent proxy uninterrupted. |
+| **11 Protocols & Resilient Subscriptions** | `VLESS`, `VMess`, `Trojan`, `Shadowsocks` (AEAD / SS2022 / UoT), `Hysteria2`, `TUIC v5`, `AnyTLS`, `WireGuard`, `NaiveProxy`, `SOCKS5`, and `HTTP/HTTPS` across Share Links, Base64, Clash/Mihomo YAML, sing-box JSON, Xray JSON, SIP008, and WireGuard `.conf` — with structured skip diagnostics & alias preservation. |
+| **Visual Routing & Leak Protection** | 6 curated one-click routing rule presets (AI, Dev, Telegram, Google, Domestic Direct, Private/LAN), 13 built-in `.srs` rule sets, rule simulation & DNS leak checks, WebRTC guard, default-on IPv6 control, and proxy-only subscription fetching with SSRF protection. |
+| **Encrypted Vault & Native Apps** | **SQLite `v100`** encrypted with Argon2id + AES-256-GCM, Backup v4 encrypted export/restore, Desktop Tauri v2 native tray + biometric unlock, and full **Android ARM64** native `VpnService` (`SCM_RIGHTS` FD protect, Quick Settings Tile, Home Widget, Per-App proxy, QR scanner). |
+
+---
+
+## Installation
+
+### Package Matrix
+
+| Platform | Editions / Formats | Where to Get |
+| :--- | :--- | :--- |
+| **Linux (x64)** | Full (bundled `sing-box` + `Xray`, offline ready) & Lite (shell only): `.deb`, `.rpm`, `.AppImage` | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
+| **Arch Linux** | `prismray` (Desktop) & `prismray-server` (Headless Web + systemd) | [Pacman Repo](#arch-linux-pacman) / [AUR Recipes](packaging/aur/README.md) |
+| **Windows (x64)** | Full & Lite: `.exe` (NSIS) and `.msi` (WiX) | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
+| **macOS (ARM64)** | Full & Lite: `.dmg` (Apple Silicon, macOS 12+) | [Homebrew Tap](#macos-homebrew) / [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
+| **Headless Linux / Routers** | `x64` & `arm64` `.tar.gz` (embedded Go backend + Web UI) | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
+| **Android (ARM64)** | `.apk` (bundles `libprismray.so`, `libsingbox.so`, `libxray.so`, full TUN VPN) | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
+
+> Always verify downloaded packages against `SHA256SUMS.txt` attached to each release (`sha256sum -c SHA256SUMS.txt`).
 
 ### macOS (`Homebrew`)
-
-Install on Apple Silicon (`arm64`, macOS 12+) via the shared Homebrew Tap ([`CRACKRAMMER/homebrew-tap`](https://github.com/CRACKRAMMER/homebrew-tap)):
 
 ```sh
 # Full edition (bundled sing-box + Xray, ready offline out of the box)
@@ -89,11 +99,11 @@ brew install --cask --no-quarantine CRACKRAMMER/tap/prismray
 brew install --cask --no-quarantine CRACKRAMMER/tap/prismray-lite
 ```
 
-> Open-source builds are ad-hoc signed (without Apple Developer ID notarization). If installed without `--no-quarantine`, clear the quarantine attribute before first launch: `xattr -dr com.apple.quarantine "/Applications/PrismRay.app"`.
+> Open-source builds use ad-hoc signing (without Apple Developer ID notarization). If installed without `--no-quarantine`, clear quarantine before first launch: `xattr -dr com.apple.quarantine "/Applications/PrismRay.app"`.
 
 ### Arch Linux (`pacman`)
 
-Add the unified CRACKRAMMER Arch Linux Pacman repository ([`CRACKRAMMER/arch-repo`](https://github.com/CRACKRAMMER/arch-repo), built natively inside `archlinux:base-devel`) to `/etc/pacman.conf`:
+Add the [`CRACKRAMMER/arch-repo`](https://github.com/CRACKRAMMER/arch-repo) repository to `/etc/pacman.conf`:
 
 ```ini
 [crackrammer]
@@ -101,52 +111,105 @@ SigLevel = Optional TrustAll
 Server = https://crackrammer.github.io/arch-repo/arch/$arch
 ```
 
-Then install or upgrade with Pacman:
-
 ```sh
 sudo pacman -Syu prismray          # Desktop client (Tauri v2 + Go sidecar)
 sudo pacman -Syu prismray-server   # Optional headless Web server + systemd user unit
 ```
 
-See [packaging/aur/README.md](packaging/aur/README.md) for GPG signing setup, `pacman -U` Release installs, and local `makepkg -si` recipes.
+See [packaging/aur/README.md](packaging/aur/README.md) for GPG verification, direct `pacman -U`, and local `makepkg -si` recipes.
 
-### Prebuilt Release Installers
-
-GitHub Releases publish standalone installers directly in **Full** (bundled `sing-box` + `Xray`, works offline out of the box) and **Lite** (minimal shell, downloads cores on demand) editions:
-- **Linux x64**: `-full` / `-lite` `.deb`, `.rpm`, `.AppImage`, Arch `.pkg.tar.zst`, and Headless Web `.tar.gz` (`x64` / `arm64`)
-- **Windows x64**: `-full` / `-lite` `.exe` (NSIS) and `.msi` (WiX)
-- **macOS ARM64**: `-full` / `-lite` `.dmg`
-- **Android ARM64**: `.apk` (bundles `libprismray.so`, `libsingbox.so`, `libxray.so`, full-device TUN, and native QR scanner)
-
-### Prerequisites (From Source)
-
-- **Go** `1.26+`
-- **Node.js** `22+` & `npm`
-- **Rust** (`stable`) for Tauri desktop/mobile builds
-- **Desktop Linux system deps**: `webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator3`, `openssl`, `librsvg`
-- **Android APK deps (optional)**: JDK 21, Android SDK (`platforms;android-36`, `build-tools;35.0.0`), NDK `29.0.14206865`, Rust target `aarch64-linux-android`
-
-### Desktop Development
+### Headless Linux Web Server
 
 ```sh
-cd frontend
-npm install
-npm run desktop:dev
-```
-
-### Headless Web Build & Run (Linux)
-
-```sh
-python3 scripts/build_headless.py
-tar -xzf artifacts/headless/prismray-headless-linux-x64.tar.gz
+tar -xzf prismray-headless-linux-x64.tar.gz
 cd prismray-headless-linux-x64
 ./prismray-server
-# Open http://127.0.0.1:2178 and enter the bootstrap token printed in stderr
+# Open http://127.0.0.1:2178 and enter the one-time bootstrap token printed to stderr
 ```
 
-> Default desktop paths: configuration (`settings.json`, `prismray.db`) lives in `~/.config/prismray/` on Linux (`%APPDATA%\prismray\` on Windows, `~/Library/Application Support/prismray/` on macOS), while downloaded cores, `.srs` rulesets, and generated runtime files live in `~/.local/share/prismray/` (`%LOCALAPPDATA%\prismray\` on Windows). Android package ID: `com.crackrammer.prismray`.
+### OpenWrt Router Deployment
 
-### Android APK Build (`aarch64`)
+Deploy directly onto ARM64 OpenWrt routers (including 512 MiB NAND appliances) with automated `sing-box` cross-compilation, `tproxy-openwrt.sh` Fail-Open guards, low-memory tuning, and `PRISMRAY_VPN_GUARD` firewall rules:
+
+```sh
+./scripts/deploy-openwrt.sh root@<router-ip>
+```
+
+> Supports live UI switching across `TPROXY`, `TUN · system`, `TUN · gVisor`, and `TUN · mixed`, `.1–.99` LAN source bypass, and optional unattended boot unlock (`.appliance.key`). See [docs/HEADLESS.md](docs/HEADLESS.md) for details.
+
+---
+
+## Architecture
+
+```
+                         ┌────────────────────────────────────┐
+  Web / Desktop /        │   Go 1.26 Control Plane            │
+  OpenWrt / Android UI ◄─┤   • REST + WebSocket API           │
+  (React 19 + TS)        │   • Encrypted SQLite v100 Vault    │
+                         │   • Session Lock (Proxy Stays Up)  │
+                         └─────────────────┬──────────────────┘
+                                           │
+               ┌───────────────────────────┴───────────────────────────┐
+               ▼                                                       ▼
+┌─────────────────────────────────────┐         ┌──────────────────────────────────────┐
+│   sing-box 1.14+ (Primary Plane)    │         │   Xray-core v26+ (Coprocessor)       │
+│  • Linux nftables / OpenWrt TPROXY  │ SOCKS5  │  • Spawned on demand only when a     │
+│  • TUN (system / gVisor / mixed)    │◄───────►│    node uses XHTTP, HTTPUpgrade,     │
+│  • Android tun_fd (SCM_RIGHTS)      │ bridge  │    VLESS Encryption, or REALITY      │
+│  • Built-in Tailscale (tsnet)       │         │    ML-DSA-65 (`pqv`)                 │
+│  • .srs Rule Sets & Clash API       │         └──────────────────────────────────────┘
+└─────────────────────────────────────┘
+```
+
+<details>
+<summary><strong>Project Layout</strong></summary>
+
+```
+PrismRay/
+├── backend/                          # Go 1.26 control plane & dual-core orchestrator
+│   ├── cmd/server/main.go            # Entry point (--desktop, --config, --data-dir, --web-dir)
+│   └── internal/
+│       ├── androidvpn/               # Android Unix SCM_RIGHTS protect() & VPN bridge
+│       ├── api/                      # REST + WebSocket API, auth/session lock, Linux/OpenWrt TPROXY
+│       ├── config/                   # 11-protocol parser, WireGuard .conf, URI export
+│       ├── orchestrator/             # Dual-core lifecycle, Fail-Open watchdog, failover
+│       ├── singbox/                  # sing-box 1.14 compiler, Clash API, .srs rulesets, installer
+│       ├── storage/                  # SQLite v100 encrypted vault + migrations
+│       └── xray/                     # On-demand Xray v26 coprocessor & installer
+├── frontend/                         # React 19 + Vite 7 + Tailwind CSS 4 + Tauri v2
+│   ├── src/
+│   │   ├── components/               # AuthGate, NodeFormModal (<dialog>), ProfileSwitcher, UI kit
+│   │   ├── lib/                      # api.ts, helpers.ts, i18n.ts (EN/ZH), theme.ts
+│   │   ├── store/appStore.ts         # Unified state + WebSocket telemetry + Android bridge
+│   │   └── views/                    # Overview, Proxies, Connections, Subscriptions, Routing, Settings
+│   └── src-tauri/                    # Tauri v2 desktop & mobile shell + Android Kotlin VPN/Tile
+├── packaging/                        # AUR PKGBUILDs, desktop entry, systemd user unit
+├── scripts/                          # Build, OpenWrt deploy/TPROXY, release & integration tests
+└── docs/                             # Screenshots, feature matrix, headless & release guides
+```
+
+</details>
+
+<details>
+<summary><strong>Build From Source &amp; Verification Commands</strong></summary>
+
+### Prerequisites
+
+- **Go** `1.26+`, **Node.js** `22+`, **Rust** (`stable`)
+- **Linux Desktop deps**: `webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator3`, `openssl`, `librsvg`
+- **Android APK deps (optional)**: JDK 21, Android SDK (`platforms;android-36`, `build-tools;35.0.0`), NDK `29.0.14206865`, Rust target `aarch64-linux-android`
+
+### Desktop Dev & Headless Build
+
+```sh
+# Desktop dev
+cd frontend && npm install && npm run desktop:dev
+
+# Headless Linux tarball
+python3 scripts/build_headless.py
+```
+
+### Android APK (`arm64-v8a`)
 
 ```sh
 python3 scripts/build_android_natives.py --download --abi arm64-v8a
@@ -159,37 +222,26 @@ CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android" \
 npm --prefix frontend run tauri -- android build --apk --debug --target aarch64
 ```
 
----
-
-## Verification & Tests
+### Verification Suite
 
 ```sh
-# 1. Go unit + dual-core integration tests + go vet
 go -C backend test -race ./... && go -C backend vet ./...
-
-# 2. Frontend unit tests & TypeScript production build
 npm --prefix frontend test && npm --prefix frontend run build
-
-# 3. Tauri desktop compile check
 cargo check --manifest-path frontend/src-tauri/Cargo.toml --locked
-
-# 4. Python packaging & release tests
 python3 -m unittest discover -s scripts -p 'test_*.py'
-
-# 5. End-to-end Headless Web, Desktop & Subscription integration tests
-CGO_ENABLED=0 go -C backend build -o backend/server ./cmd/server
-python3 scripts/build_sidecar.py
-PRISMRAY_TEST_BINARY=backend/server PRISMRAY_WEB_DIR=frontend/dist python3 scripts/test_headless_backend.py
-PRISMRAY_TEST_BINARY=frontend/src-tauri/binaries/prismray-server-x86_64-unknown-linux-gnu python3 scripts/test_desktop_backend.py
-PRISMRAY_TEST_BINARY=frontend/src-tauri/binaries/prismray-server-x86_64-unknown-linux-gnu python3 scripts/test_subscription_backend.py
 ```
+
+> Default desktop paths: configuration (`settings.json`, `prismray.db`) lives in `~/.config/prismray/` on Linux (`%APPDATA%\prismray\` on Windows, `~/Library/Application Support/prismray/` on macOS); cores and rulesets live in `~/.local/share/prismray/`. Android package ID: `com.crackrammer.prismray`.
+
+</details>
 
 ---
 
 ## Documentation
 
+- [Changelog (English)](CHANGELOG.md) · [更新日志（简体中文）](CHANGELOG.zh-CN.md)
 - [Features & Verification Scope](docs/FEATURES.md)
-- [Headless Linux / Web Deployment](docs/HEADLESS.md)
+- [Headless Linux / OpenWrt Web Deployment](docs/HEADLESS.md)
 - [Subscription Compatibility Matrix](docs/SUBSCRIPTIONS.md)
 - [Arch Linux / AUR Recipes](packaging/aur/README.md)
 - [GitHub Actions Release Guide](docs/RELEASING.md)

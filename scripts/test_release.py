@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: MPL-2.0
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
-from release import collect, validate_version, PLATFORMS
+from release import (
+    PLATFORMS,
+    absolutize_repo_links,
+    collect,
+    extract_changelog_section,
+    render_release_notes,
+    validate_version,
+)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -33,13 +41,60 @@ class ReleaseTests(unittest.TestCase):
 
     def test_tag_must_match_all_versions(self):
         root = Path(__file__).resolve().parents[1]
-        import json
         version = json.loads((root / 'frontend/package.json').read_text())['version']
         validate_version(root, 'v' + version)
         with self.assertRaises(ValueError):
             validate_version(root, 'v999.0.0')
         with self.assertRaises(ValueError):
             validate_version(root, 'main')
+
+    def test_extract_changelog_section_exact_and_prerelease_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            changelog = Path(directory) / 'CHANGELOG.md'
+            changelog.write_text(
+                '# Changelog\n\n'
+                '## [1.2.0] - 2026-12-06\n\n'
+                '### Highlights\n'
+                '- Feature A\n\n'
+                '## [1.1.0] - 2026-11-28\n\n'
+                '- Older feature\n',
+                encoding='utf-8',
+            )
+            exact = extract_changelog_section(changelog, 'v1.2.0')
+            self.assertIn('- Feature A', exact)
+            self.assertNotIn('Older feature', exact)
+            prerelease = extract_changelog_section(changelog, 'v1.2.0-rc.1')
+            self.assertEqual(prerelease, exact)
+            self.assertEqual(extract_changelog_section(changelog, 'v9.9.9'), '')
+
+    def test_absolutize_repo_links(self):
+        src = 'See [deploy](scripts/deploy-openwrt.sh), [web](https://example.com), and [sec](#top).'
+        out = absolutize_repo_links(src, 'CRACKRAMMER/PrismRay', 'v1.2.0')
+        self.assertIn('https://github.com/CRACKRAMMER/PrismRay/blob/v1.2.0/scripts/deploy-openwrt.sh', out)
+        self.assertIn('[web](https://example.com)', out)
+        self.assertIn('[sec](#top)', out)
+
+    def test_render_bilingual_release_notes_from_repo(self):
+        root = Path(__file__).resolve().parents[1]
+        version = json.loads((root / 'frontend/package.json').read_text())['version']
+        tag = 'v' + version
+        notes = render_release_notes(root, tag, '0123456789abcdef0123456789abcdef01234567', 'CRACKRAMMER/PrismRay')
+        self.assertIn(f'# PrismRay {tag}', notes)
+        self.assertIn('## 简体中文', notes)
+        self.assertIn('## English', notes)
+        self.assertIn('安装包选型指南', notes)
+        self.assertIn('Package Selection Guide', notes)
+        self.assertIn('SHA256SUMS.txt', notes)
+        self.assertIn('0123456789ab', notes)
+        self.assertIn('nftables', notes)
+        self.assertIn(f'https://github.com/CRACKRAMMER/PrismRay/blob/{tag}/scripts/deploy-openwrt.sh', notes)
+
+    def test_render_bilingual_release_notes_fallback_when_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            notes = render_release_notes(Path(directory), 'v9.9.9', 'abcdef1234567890', 'CRACKRAMMER/PrismRay')
+            self.assertIn('## 简体中文', notes)
+            self.assertIn('## English', notes)
+            self.assertIn('sing-box 1.14+', notes)
 
 
 if __name__ == "__main__":

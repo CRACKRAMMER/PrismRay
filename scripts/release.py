@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Prepare complete release assets and create/update a draft GitHub prerelease."""
+"""Prepare complete release assets and create/update a bilingual draft GitHub prerelease."""
 import hashlib
 import json
 import os
@@ -27,6 +27,9 @@ PLATFORMS = {
     'android-arm64': ('.apk',),
 }
 
+DEFAULT_REPO = 'CRACKRAMMER/PrismRay'
+_RELATIVE_MD_LINK_RE = re.compile(r'\]\((?!https?://|mailto:|#)([^)\s]+)\)')
+
 
 def validate_version(root, tag):
     if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', tag):
@@ -34,15 +37,118 @@ def validate_version(root, tag):
     expected = tag[1:]
     paths = ['frontend/package.json', 'frontend/src-tauri/tauri.conf.json']
     for path in paths:
-        if json.loads((root / path).read_text())['version'] != expected:
+        if json.loads((root / path).read_text(encoding='utf-8'))['version'] != expected:
             raise ValueError(f'{path} version does not match {tag}')
-    lock = json.loads((root / 'frontend/package-lock.json').read_text())
+    lock = json.loads((root / 'frontend/package-lock.json').read_text(encoding='utf-8'))
     if lock['version'] != expected or lock['packages']['']['version'] != expected:
         raise ValueError('npm lockfile version does not match tag')
-    cargo = (root / 'frontend/src-tauri/Cargo.toml').read_text().split('[package]', 1)[1].split('\n[', 1)[0]
+    cargo = (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8').split('[package]', 1)[1].split('\n[', 1)[0]
     match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
     if not match or match[1] != expected:
         raise ValueError('Cargo package version does not match tag')
+
+
+def extract_changelog_section(changelog_path: Path, tag: str) -> str:
+    """Extract the markdown body under `## [<version>]` for `tag` (with base-version fallback)."""
+    if not changelog_path.is_file():
+        return ''
+    text = changelog_path.read_text(encoding='utf-8')
+    version = tag[1:] if tag.startswith('v') else tag
+    candidates = [version]
+    if '-' in version:
+        candidates.append(version.split('-', 1)[0])
+    for candidate in candidates:
+        heading = re.search(rf'^## \[{re.escape(candidate)}\][^\n]*\n', text, re.M)
+        if not heading:
+            continue
+        rest = text[heading.end():]
+        next_heading = re.search(r'^## \[', rest, re.M)
+        section = rest[:next_heading.start()] if next_heading else rest
+        cleaned = section.strip()
+        if cleaned:
+            return cleaned
+    return ''
+
+
+def absolutize_repo_links(markdown: str, repo: str, ref: str) -> str:
+    """Rewrite repository-relative markdown links so they stay clickable on GitHub Releases."""
+    if not repo or not ref:
+        return markdown
+
+    def _replace(match: re.Match) -> str:
+        target = match.group(1).lstrip('./')
+        return f'](https://github.com/{repo}/blob/{ref}/{target})'
+
+    return _RELATIVE_MD_LINK_RE.sub(_replace, markdown)
+
+
+def render_release_notes(root: Path, tag: str, sha: str, repo: str = DEFAULT_REPO) -> str:
+    """Build bilingual (Simplified Chinese + English) GitHub release notes."""
+    short_sha = sha[:12] if sha else ''
+    zh_body = extract_changelog_section(root / 'CHANGELOG.zh-CN.md', tag)
+    en_body = extract_changelog_section(root / 'CHANGELOG.md', tag)
+
+    if not zh_body:
+        zh_body = (
+            '### 版本亮点\n'
+            '- **双核数据面**：`sing-box 1.14+` 主数据面协同按需唤醒的 `Xray-core v26+` 认证 SOCKS 协处理器。\n'
+            '- **跨平台交付**：完整覆盖 Linux / Windows / macOS 桌面端、无桌面 Web / OpenWrt 路由器以及 Android ARM64 原生应用。'
+        )
+    if not en_body:
+        en_body = (
+            '### Highlights\n'
+            '- **Dual-Core runtime**: `sing-box 1.14+` primary data plane paired with an on-demand `Xray-core v26+` authenticated SOCKS coprocessor.\n'
+            '- **Cross-platform delivery**: Covers Linux / Windows / macOS desktop, Headless Linux / OpenWrt web gateway, and Android ARM64 native VPN.'
+        )
+
+    zh_body = absolutize_repo_links(zh_body, repo, tag)
+    en_body = absolutize_repo_links(en_body, repo, tag)
+
+    return (
+        f'# PrismRay {tag}\n\n'
+        '[简体中文](#简体中文) · [English](#english)\n\n'
+        f'> Source commit / 源码提交: `{short_sha}` (`{sha}`)\n\n'
+        '---\n\n'
+        '## 简体中文\n\n'
+        f'{zh_body}\n\n'
+        '### 安装包选型指南\n\n'
+        '| 平台 | 推荐安装包 | 说明 |\n'
+        '| :--- | :--- | :--- |\n'
+        '| **Linux x64（桌面端）** | `prismray-linux-x64-full.{deb,rpm,AppImage}`<br>`prismray-linux-x64-lite.{deb,rpm,AppImage}` | **Full 版**内置 `sing-box` + `Xray`，离线开箱即用；**Lite 版**为精简壳体，按需在线下载内核 |\n'
+        '| **Windows x64（桌面端）** | `prismray-windows-x64-full.{exe,msi}`<br>`prismray-windows-x64-lite.{exe,msi}` | 同上提供 Full（离线开箱）与 Lite（精简壳体）双版本 |\n'
+        '| **macOS ARM64（Apple Silicon）** | `prismray-macos-arm64-full.dmg`<br>`prismray-macos-arm64-lite.dmg` | 亦可通过 `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` 安装 |\n'
+        '| **Linux 无桌面 Web / 路由器** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | 内置 Go 后端与 Web 控制台；ARM64 OpenWrt 路由器亦可直接使用 `scripts/deploy-openwrt.sh` 部署 |\n'
+        '| **Android ARM64** | `prismray-android-arm64.apk` | 内置 `libprismray.so`、`libsingbox.so`、`libxray.so` 与原生全流量 TUN VPN |\n\n'
+        '### 完整性校验\n\n'
+        '下载完成后，请先对照 `SHA256SUMS.txt` 校验文件哈希：\n\n'
+        '```sh\n'
+        'sha256sum -c --ignore-missing SHA256SUMS.txt\n'
+        '```\n\n'
+        '### 已知说明\n'
+        '- 系统代理恢复、桌面/路由器 `TPROXY` 与特权 `TUN` 依赖宿主系统权限与具体硬件环境验证。\n'
+        '- Windows 安装包未购买商业代码签名；macOS 采用 ad-hoc 签名（无 Apple 公证，首次运行前可执行 `xattr -dr com.apple.quarantine "/Applications/PrismRay.app"`）；CI 生成的 APK 使用 Android 调试签名。\n'
+        '- 应用内自动更新需配合独立部署的 HTTPS 清单与签名公钥。\n\n'
+        '---\n\n'
+        '## English\n\n'
+        f'{en_body}\n\n'
+        '### Package Selection Guide\n\n'
+        '| Platform | Packages | Notes |\n'
+        '| :--- | :--- | :--- |\n'
+        '| **Linux x64 (Desktop)** | `prismray-linux-x64-full.{deb,rpm,AppImage}`<br>`prismray-linux-x64-lite.{deb,rpm,AppImage}` | **Full** bundles `sing-box` + `Xray` (offline ready); **Lite** is shell-only and downloads cores on demand |\n'
+        '| **Windows x64 (Desktop)** | `prismray-windows-x64-full.{exe,msi}`<br>`prismray-windows-x64-lite.{exe,msi}` | Available in both **Full** (offline ready) and **Lite** (shell only) editions |\n'
+        '| **macOS ARM64 (Apple Silicon)** | `prismray-macos-arm64-full.dmg`<br>`prismray-macos-arm64-lite.dmg` | Also available via `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` |\n'
+        '| **Headless Linux / Routers** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | Embeds Go backend + Web UI; OpenWrt ARM64 routers can also deploy directly via `scripts/deploy-openwrt.sh` |\n'
+        '| **Android ARM64** | `prismray-android-arm64.apk` | Bundles `libprismray.so`, `libsingbox.so`, `libxray.so`, and full-device TUN VPN |\n\n'
+        '### Checksum Verification\n\n'
+        'Verify downloaded packages against `SHA256SUMS.txt` before installing or publishing:\n\n'
+        '```sh\n'
+        'sha256sum -c --ignore-missing SHA256SUMS.txt\n'
+        '```\n\n'
+        '### Known Validation Limits\n'
+        '- System proxy restoration, desktop/router `TPROXY`, and privileged `TUN` require platform-specific hardware testing.\n'
+        '- Windows installers are unsigned; macOS uses ad-hoc signing without notarization (run `xattr -dr com.apple.quarantine "/Applications/PrismRay.app"` if needed); CI debug APKs use Android debug signing.\n'
+        '- In-app updates require a separately configured HTTPS manifest and signing key.\n'
+    )
 
 
 def collect(downloads, output, sha):
@@ -75,34 +181,24 @@ def collect(downloads, output, sha):
             for block in iter(lambda: stream.read(1024 * 1024), b''):
                 digest.update(block)
         lines.append(f'{digest.hexdigest()}  {asset.name}\n')
-    checksum.write_text(''.join(lines))
+    checksum.write_text(''.join(lines), encoding='utf-8')
     return result + [checksum]
 
 
 def main():
     root = Path(__file__).resolve().parents[1]
     tag, sha = os.environ['GITHUB_REF_NAME'], os.environ['GITHUB_SHA']
+    repo = os.environ.get('GITHUB_REPOSITORY', DEFAULT_REPO)
     validate_version(root, tag)
+    rendered_notes = render_release_notes(root, tag, sha, repo)
     if os.environ.get('RELEASE_VALIDATE_ONLY') == '1':
         return
-    repo = os.environ['GITHUB_REPOSITORY']
     downloaded, output = root / 'release-downloads', root / 'release-assets'
     subprocess.run(['gh', 'run', 'download', os.environ['GITHUB_RUN_ID'], '--repo', repo,
                     '--pattern', f'prismray-*-{sha}-*', '--dir', str(downloaded)], check=True)
     assets = collect(downloaded, output, sha)
     notes = output / 'RELEASE_NOTES.md'
-    notes.write_text(
-        f'''PrismRay {tag}\n\n'''
-        f'''Source commit: {sha}\n\n'''
-        '''Packages: Desktop Full (bundled sing-box + Xray, offline ready) & Lite (shell only) across Linux x64 (.deb / .rpm / .AppImage), Windows x64 (.exe / .msi), macOS ARM64 (.dmg); Linux Headless Web (x64 & ARM64 .tar.gz); Android ARM64 (.apk with embedded sing-box + Xray + full TUN).\n'''
-        '''Dual-Core runtime: sing-box (primary data plane, TUN & Clash API) + Xray-core (on-demand XHTTP / VLESS Encryption / REALITY ML-DSA-65 coprocessor).\n\n'''
-        '''Desktop & Web bundles embed the Go backend; external sing-box / Xray binaries can be ensured from the UI. Android APKs bundle libprismray.so, libsingbox.so, and libxray.so directly.\n\n'''
-        '''Known validation limits:\n'''
-        '''- System proxy restoration and privileged TUN require platform-specific hardware testing.\n'''
-        '''- Windows installers are unsigned; macOS uses ad-hoc signing without notarization; CI debug APKs use Android debug signing.\n'''
-        '''- In-app updates require a separately configured HTTPS manifest and signing key.\n\n'''
-        '''Verify downloads against SHA256SUMS.txt before publishing.\n'''
-    )
+    notes.write_text(rendered_notes, encoding='utf-8')
     existing = subprocess.run(['gh', 'release', 'view', tag, '--repo', repo, '--json', 'isDraft'], capture_output=True, text=True)
     if existing.returncode == 0:
         if not json.loads(existing.stdout)['isDraft']:
