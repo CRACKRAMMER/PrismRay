@@ -80,13 +80,15 @@ def parse_dgst_sha256(text: str) -> str | None:
 
 def fetch_github_asset_sha256(repo: str, tag: str, asset_name: str) -> str | None:
     api_url = f'https://api.github.com/repos/{repo}/releases/tags/{tag}'
-    req = urllib.request.Request(
-        api_url,
-        headers={
-            'User-Agent': 'PrismRay-Desktop-Builder/1.0',
-            'Accept': 'application/vnd.github+json',
-        },
-    )
+    headers = {
+        'User-Agent': 'PrismRay-Desktop-Builder/1.0',
+        'Accept': 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+    }
+    token = (os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN') or '').strip()
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    req = urllib.request.Request(api_url, headers=headers)
     with urllib.request.urlopen(req, timeout=60) as resp:
         meta = json.loads(resp.read().decode('utf-8', errors='replace'))
     for asset in meta.get('assets', []):

@@ -171,6 +171,8 @@ jobs:
           PACKAGE_PLATFORM: ${{ matrix.platform }}
         run: python scripts/package_artifacts.py --platform "$PACKAGE_PLATFORM" --target "$RUST_TARGET" --variant lite
       - name: Stage bundled sing-box + Xray cores for Full edition
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           rm -rf "frontend/src-tauri/target/$RUST_TARGET/release/bundle"
           python scripts/stage_desktop_cores.py --target "$RUST_TARGET"
@@ -340,6 +342,8 @@ jobs:
         working-directory: frontend
         run: npm ci
       - name: Stage Android native libraries (Go backend, sing-box, Xray)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/build_android_natives.py --download --abi arm64-v8a
       - name: Build Android APK
         working-directory: frontend
