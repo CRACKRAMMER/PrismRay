@@ -801,7 +801,11 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                         }`}
                         aria-hidden="true"
                       />
-                      <CardTitle className="text-sm font-semibold">{tr("overview.tproxyTitle")}</CardTitle>
+                      <CardTitle className="text-sm font-semibold">
+                        {routerTProxyStatus?.backend_type === "linux-desktop"
+                          ? tr("overview.desktopTproxyTitle")
+                          : tr("overview.tproxyTitle")}
+                      </CardTitle>
                       <button
                         type="button"
                         onClick={() => navigateTo("settings", "settings-tproxy")}
@@ -811,11 +815,19 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       </button>
                     </div>
                     <CardDescription className="truncate text-xs tabular-nums">
-                      {routerTProxyLiveActive
-                        ? tr("overview.tproxyActiveDesc", { range: bypassRangeLabel })
-                        : routerTProxyEnabled
-                          ? tr("overview.tproxyWaitingDesc")
-                          : tr("overview.tproxyOffDesc")}
+                      {routerTProxyStatus?.backend_type === "linux-desktop"
+                        ? routerTProxyLiveActive
+                          ? tr("overview.desktopTproxyActiveDesc", {
+                              mode: (routerTProxyCfg?.mode || routerTProxyStatus.mode || "tproxy").toUpperCase(),
+                            })
+                          : routerTProxyEnabled
+                            ? tr("overview.tproxyWaitingDesc")
+                            : tr("overview.desktopTproxyOffDesc")
+                        : routerTProxyLiveActive
+                          ? tr("overview.tproxyActiveDesc", { range: bypassRangeLabel })
+                          : routerTProxyEnabled
+                            ? tr("overview.tproxyWaitingDesc")
+                            : tr("overview.tproxyOffDesc")}
                     </CardDescription>
                   </div>
                 </div>
@@ -919,13 +931,27 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       if (m.startsWith("tun-")) {
                         return `prismray0 ${routerTProxyStatus.tun_ready ? "UP" : "--"}`;
                       }
-                      return `:${routerTProxyCfg?.tproxy_port || status?.tproxy_port || 12345}`;
+                      const pfx = routerTProxyStatus.backend_type === "linux-desktop" ? "nft :" : ":";
+                      return `${pfx}${routerTProxyCfg?.tproxy_port || status?.tproxy_port || 12345}`;
                     })()}
                   </span>
-                  {routerTProxyCfg?.dns_enabled !== false ? (
+                  {routerTProxyStatus.backend_type !== "linux-desktop" && routerTProxyCfg?.dns_enabled !== false ? (
                     <span className="badge-radius border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-muted-foreground">
                       DNS :{routerTProxyCfg?.dns_port || 1053}
                     </span>
+                  ) : null}
+                  {status?.default_interface ? (
+                    <span className="badge-radius border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-muted-foreground">
+                      NIC {status.default_interface}
+                    </span>
+                  ) : status?.multi_nic_detected ? (
+                    <button
+                      type="button"
+                      onClick={() => navigateTo("settings", "settings-tproxy")}
+                      className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                    >
+                      {tr("overview.multiNicBadge")} ({status.primary_default_interface || "auto"})
+                    </button>
                   ) : null}
                   {routerTProxyStatus.hwnat_present ? (
                     <span
@@ -941,6 +967,18 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     </span>
                   ) : null}
                 </div>
+                {routerTProxyStatus.backend_type === "linux-desktop" && !routerTProxyStatus.privilege_ready ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={authorizing}
+                    onClick={() => void handleAuthorizeTun()}
+                  >
+                    <ShieldCheck className="mr-2 h-4 w-4" aria-hidden="true" />
+                    {tr("overview.authorizeTun")}
+                  </Button>
+                ) : null}
               </CardContent>
             ) : null}
           </Card>

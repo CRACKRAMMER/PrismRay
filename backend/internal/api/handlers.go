@@ -88,6 +88,7 @@ func (s *Server) buildStatusPayload() map[string]any {
 		}
 	}
 	mixedListen := "127.0.0.1"
+	defaultInterface := ""
 	tproxyPort := 0
 	tproxyMode := "tproxy"
 	routerTUNStack := ""
@@ -95,6 +96,7 @@ func (s *Server) buildStatusPayload() map[string]any {
 		if strings.TrimSpace(cfg.SingBox.MixedListen) != "" {
 			mixedListen = strings.Trim(strings.TrimSpace(cfg.SingBox.MixedListen), "[]")
 		}
+		defaultInterface = strings.TrimSpace(cfg.SingBox.DefaultInterface)
 		tproxyPort = cfg.SingBox.TProxyPort
 		routerTUNStack = strings.TrimSpace(cfg.SingBox.RouterTUNStack)
 		if routerTUNStack != "" {
@@ -102,6 +104,19 @@ func (s *Server) buildStatusPayload() map[string]any {
 		}
 	}
 	tproxyActive := st.Running && (tproxyPort > 0 || routerTUNStack != "") && s.routerTProxyCapability().Supported
+	if s.isLinuxDesktopTProxyMode() {
+		dcfg := s.loadDesktopTProxyConfig()
+		tproxyMode = dcfg.Mode
+		if dcfg.Mode == "tproxy" {
+			tproxyActive = st.Running && s.desktopTProxyMounted.Load()
+			if tproxyPort == 0 {
+				tproxyPort = dcfg.TProxyPort
+			}
+		} else {
+			tproxyActive = st.Running && st.TUNEnabled
+		}
+	}
+	_, primaryDefaultIface, physIPv4Count, _ := inspectNetworkInterfaces()
 	return map[string]any{
 		"status":                    statusStr,
 		"app_version":               AppVersion,
@@ -122,6 +137,10 @@ func (s *Server) buildStatusPayload() map[string]any {
 		"tproxy_enabled":            tproxyActive,
 		"tproxy_mode":               tproxyMode,
 		"tproxy_port":               tproxyPort,
+		"default_interface":         defaultInterface,
+		"primary_default_interface": primaryDefaultIface,
+		"physical_ipv4_count":       physIPv4Count,
+		"multi_nic_detected":        physIPv4Count >= 2,
 		"android_mode":              st.AndroidMode,
 		"android_vpn_active":        s.ensureAndroidVPN().Status().Active,
 		"mixed_listen":              mixedListen,

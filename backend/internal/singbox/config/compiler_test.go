@@ -2661,4 +2661,23 @@ func TestCompileRouterTUNStacksAndProxyServerLocalDNSWithoutFakeIP(t *testing.T)
 			t.Fatalf("sing-box check (router-dns-loop-guard) failed: %v\n%s", err, output)
 		}
 	}
+
+	// 3. Linux multi-NIC Desktop TUN relaxes strict_route to prevent killing secondary physical NIC connections.
+	if runtime.GOOS == "linux" {
+		multiOut, mErr := Compile(CompileInput{
+			Nodes:        []*config.Node{node},
+			Routing:      ruleset.DefaultRoutingProfile(),
+			ActiveNodeID: node.ID,
+			MixedPort:    10808,
+			EnableTUN:    true,
+			TUNStack:     "mixed",
+			MultiNIC:     true,
+		})
+		if mErr != nil {
+			t.Fatalf("Compile(multi-NIC TUN) failed: %v", mErr)
+		}
+		if !strings.Contains(string(multiOut.Raw), `"strict_route": false`) {
+			t.Fatalf("expected strict_route:false on Linux multi-NIC TUN, got:\n%s", string(multiOut.Raw))
+		}
+	}
 }

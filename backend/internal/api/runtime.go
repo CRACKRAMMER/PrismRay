@@ -74,10 +74,15 @@ func (s *Server) ensureOrchestrator() *orchestrator.Orchestrator {
 	if workDir == "" {
 		workDir = os.TempDir()
 	}
+	logCap := 0
+	if authservice.IsLowMemoryHost() {
+		logCap = 400
+	}
 	s.orch = orchestrator.New(orchestrator.Options{
 		WorkDir:       workDir,
 		SingBoxBinary: sbBin,
 		XrayBinary:    xrayBin,
+		LogCapacity:   logCap,
 	})
 	s.orch.SetOutboundFailureHandler(s.handleOutboundFailureEvent)
 	s.orch.SetUnexpectedExitHandler(func(core string) {
@@ -636,6 +641,12 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		tsStateDir = s.tailscaleStateDir()
 		_ = os.MkdirAll(tsStateDir, 0o700)
 	}
+	multiNIC := false
+	if !androidMode && runtime.GOOS == "linux" {
+		if _, _, physCount, nErr := inspectNetworkInterfaces(); nErr == nil && (physCount >= 2 || defaultInterface != "") {
+			multiNIC = true
+		}
+	}
 	in := orchestrator.ApplyInput{
 		Nodes:               nodes,
 		Groups:              groups,
@@ -657,6 +668,7 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		ClashAPISecret:      clashSecret,
 		EnableTUN:           enableTUN,
 		TUNStack:            s.runtimeState().tunStack,
+		MultiNIC:            multiNIC,
 		AndroidMode:         androidMode,
 		ProtectPath:         protectPath,
 		AndroidNetIfPath:    s.androidNetIfPath(),

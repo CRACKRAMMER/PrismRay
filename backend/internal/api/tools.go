@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,33 +60,107 @@ func isValidInterfaceName(name string) bool {
 
 // NetworkInterfaceInfo summarizes an OS network interface for inbound IP / outbound NIC pickers.
 type NetworkInterfaceInfo struct {
-	Name     string   `json:"name"`
-	Up       bool     `json:"up"`
-	Loopback bool     `json:"loopback"`
-	IPv4     []string `json:"ipv4,omitempty"`
-	IPv6     []string `json:"ipv6,omitempty"`
+	Name               string   `json:"name"`
+	Up                 bool     `json:"up"`
+	Loopback           bool     `json:"loopback"`
+	IPv4               []string `json:"ipv4,omitempty"`
+	IPv6               []string `json:"ipv6,omitempty"`
+	HasDefaultRoute    bool     `json:"has_default_route,omitempty"`
+	DefaultRouteMetric int      `json:"default_route_metric,omitempty"`
+	Gateway            string   `json:"gateway,omitempty"`
+	IsVirtual          bool     `json:"is_virtual,omitempty"`
+	IsPrimaryDefault   bool     `json:"is_primary_default,omitempty"`
 }
 
-func (s *Server) handleNetworkInterfaces(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+type linuxDefaultRoute struct {
+	Gateway string
+	Metric  int
+}
+
+func isVirtualInterfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" || low == "lo" {
+		return true
 	}
+	for _, pfx := range []string{
+		"prismray", "tailscale", "zt", "docker", "virbr", "veth",
+		"br-", "tun", "tap", "wg", "utun", "podman", "cni", "flannel", "kube", "dummy",
+	} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseLinuxDefaultRoutes parses /proc/net/route text and returns the lowest-metric IPv4 default route per interface.
+func parseLinuxDefaultRoutes(raw string) map[string]linuxDefaultRoute {
+	routes := map[string]linuxDefaultRoute{}
+	lines := strings.Split(raw, "\n")
+	for i := 1; i < len(lines); i++ {
+		fields := strings.Fields(lines[i])
+		if len(fields) < 8 {
+			continue
+		}
+		iface := strings.TrimSpace(fields[0])
+		destHex := fields[1]
+		gwHex := fields[2]
+		flagsVal, fErr := strconv.ParseUint(fields[3], 16, 32)
+		metricVal, mErr := strconv.Atoi(fields[6])
+		maskHex := fields[7]
+		if fErr != nil || mErr != nil || (flagsVal&0x1) == 0 {
+			continue
+		}
+		if destHex != "00000000" || maskHex != "00000000" {
+			continue
+		}
+		gw := ""
+		if gwU32, gErr := strconv.ParseUint(gwHex, 16, 32); gErr == nil && gwU32 != 0 {
+			gw = fmt.Sprintf("%d.%d.%d.%d", byte(gwU32), byte(gwU32>>8), byte(gwU32>>16), byte(gwU32>>24))
+		}
+		if prev, exists := routes[iface]; !exists || metricVal < prev.Metric {
+			routes[iface] = linuxDefaultRoute{Gateway: gw, Metric: metricVal}
+		}
+	}
+	return routes
+}
+
+func readHostDefaultRoutes() map[string]linuxDefaultRoute {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	raw, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return nil
+	}
+	return parseLinuxDefaultRoutes(string(raw))
+}
+
+func inspectNetworkInterfaces() (list []NetworkInterfaceInfo, primaryDefault string, physicalIPv4Count int, err error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return nil, "", 0, err
 	}
+	defRoutes := readHostDefaultRoutes()
 	out := make([]NetworkInterfaceInfo, 0, len(ifaces))
 	for _, iface := range ifaces {
 		name := strings.TrimSpace(iface.Name)
 		if name == "" || strings.HasPrefix(name, "prismray") {
 			continue
 		}
+		isLoop := iface.Flags&net.FlagLoopback != 0
+		isUp := iface.Flags&net.FlagUp != 0
+		isVirt := isLoop || isVirtualInterfaceName(name)
 		info := NetworkInterfaceInfo{
-			Name:     name,
-			Up:       iface.Flags&net.FlagUp != 0,
-			Loopback: iface.Flags&net.FlagLoopback != 0,
+			Name:      name,
+			Up:        isUp,
+			Loopback:  isLoop,
+			IsVirtual: isVirt,
+		}
+		if dr, ok := defRoutes[name]; ok {
+			info.HasDefaultRoute = true
+			info.DefaultRouteMetric = dr.Metric
+			info.Gateway = dr.Gateway
 		}
 		if addrs, aErr := iface.Addrs(); aErr == nil {
 			for _, addr := range addrs {
@@ -106,18 +181,44 @@ func (s *Server) handleNetworkInterfaces(w http.ResponseWriter, r *http.Request)
 				}
 			}
 		}
+		if isUp && !isVirt && len(info.IPv4) > 0 {
+			physicalIPv4Count++
+		}
 		out = append(out, info)
 	}
+
+	bestIdx := -1
+	for i := range out {
+		it := out[i]
+		if !it.Up || it.Loopback || it.IsVirtual || !it.HasDefaultRoute {
+			continue
+		}
+		if bestIdx < 0 || it.DefaultRouteMetric < out[bestIdx].DefaultRouteMetric ||
+			(it.DefaultRouteMetric == out[bestIdx].DefaultRouteMetric && it.Name < out[bestIdx].Name) {
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		out[bestIdx].IsPrimaryDefault = true
+		primaryDefault = out[bestIdx].Name
+	}
+
 	rank := func(it NetworkInterfaceInfo) int {
 		switch {
-		case it.Up && !it.Loopback && len(it.IPv4) > 0:
+		case it.IsPrimaryDefault:
 			return 0
-		case it.Up && !it.Loopback:
+		case it.Up && !it.IsVirtual && it.HasDefaultRoute:
 			return 1
-		case it.Up && it.Loopback:
+		case it.Up && !it.IsVirtual && len(it.IPv4) > 0:
 			return 2
-		default:
+		case it.Up && !it.Loopback && len(it.IPv4) > 0:
 			return 3
+		case it.Up && !it.Loopback:
+			return 4
+		case it.Up && it.Loopback:
+			return 5
+		default:
+			return 6
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -125,10 +226,29 @@ func (s *Server) handleNetworkInterfaces(w http.ResponseWriter, r *http.Request)
 		if ri != rj {
 			return ri < rj
 		}
+		if out[i].HasDefaultRoute && out[j].HasDefaultRoute && out[i].DefaultRouteMetric != out[j].DefaultRouteMetric {
+			return out[i].DefaultRouteMetric < out[j].DefaultRouteMetric
+		}
 		return out[i].Name < out[j].Name
 	})
+	return out, primaryDefault, physicalIPv4Count, nil
+}
+
+func (s *Server) handleNetworkInterfaces(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	out, primaryDefault, physCount, err := inspectNetworkInterfaces()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"interfaces": out,
+		"interfaces":                out,
+		"primary_default_interface": primaryDefault,
+		"physical_ipv4_count":       physCount,
+		"multi_nic_detected":        physCount >= 2,
 	})
 }
 

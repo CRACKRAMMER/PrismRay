@@ -123,6 +123,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 			"authenticated":                true,
 			"password_lock_enabled":        false,
 			"biometric_enabled":            false,
+			"proxy_running":                s.ensureOrchestrator().Status().Running,
 			"idle_lock_minutes":            pol.IdleLockMinutes,
 			"auto_start_proxy_when_locked": pol.AutoStartProxyWhenLocked,
 			"biometric_auto_prompt":        pol.BiometricAutoPrompt,
@@ -148,6 +149,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"password_lock_enabled":        passwordLocked,
 		"bootstrap_token_required":     !s.desktop && !initialized,
 		"auto_start_proxy_when_locked": pol.AutoStartProxyWhenLocked,
+		"proxy_running":                s.ensureOrchestrator().Status().Running,
 	}
 	if isLocalIPC || authenticated {
 		payload["biometric_enabled"] = biometricEnabled
@@ -228,7 +230,11 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if s.auth != nil {
 		if cookie, err := r.Cookie(sessionCookie); err == nil {
+			// Web mode: revoke browser session without locking the vault or interrupting active proxies.
 			s.auth.Logout(cookie.Value)
+		} else if s.desktopTrusted(r) && s.auth.PasswordLocked() {
+			// Desktop/Android mode: lock UI session immediately (hiding nodes/subscriptions) while keeping proxy running.
+			_ = s.auth.LockSession()
 		}
 	}
 	http.SetCookie(w, &http.Cookie{

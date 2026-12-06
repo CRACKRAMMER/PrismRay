@@ -7,6 +7,7 @@ import {
   ArrowUp,
   Globe,
   Layers,
+  Lock,
   MoreHorizontal,
   Moon,
   Network,
@@ -195,6 +196,8 @@ function Shell() {
     setSidebarCollapsed,
     setCommandPaletteOpen,
     status,
+    authStatus,
+    setAuthStatus,
     isProxyRunning,
     isTunActive,
     busy,
@@ -354,6 +357,19 @@ function Shell() {
 
   const openUpdateSection = () => {
     dispatchTabAction("settings", "update-check", "settings-cores");
+  };
+
+  const canQuickLockPanel = Boolean(
+    authStatus?.authentication && authStatus?.password_lock_enabled && authStatus?.unlocked,
+  );
+  const handleQuickLockPanel = async () => {
+    try {
+      await api.logoutAuth();
+      const next = await api.getAuthStatus();
+      setAuthStatus(next);
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    }
   };
 
   useEffect(() => {
@@ -936,6 +952,17 @@ function Shell() {
               <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               {!sidebarCollapsed && <span>{locale === "zh-CN" ? "EN" : "中文"}</span>}
             </button>
+            {canQuickLockPanel ? (
+              <button
+                type="button"
+                onClick={() => void handleQuickLockPanel()}
+                title={tr("sidebar.lockPanel")}
+                aria-label={tr("sidebar.lockPanel")}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted/45 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         </div>
       </aside>
@@ -983,6 +1010,17 @@ function Shell() {
                 <Sun className="h-4 w-4" aria-hidden="true" />
               )}
             </button>
+            {canQuickLockPanel ? (
+              <button
+                type="button"
+                onClick={() => void handleQuickLockPanel()}
+                title={tr("sidebar.lockPanel")}
+                aria-label={tr("sidebar.lockPanel")}
+                className="inline-flex h-[var(--m-btn-icon)] w-[var(--m-btn-icon)] min-h-[var(--m-btn-icon)] min-w-[var(--m-btn-icon)] items-center justify-center rounded-[6px] border border-border bg-background text-foreground hover:text-destructive"
+              >
+                <Lock className="h-4 w-4" aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         </header>
 

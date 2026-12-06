@@ -27,6 +27,7 @@ import {
   Server,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -890,6 +891,49 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       notify(formatApiError(err), "error");
     } finally {
       setTogglingHwnat(false);
+    }
+  };
+
+  const [authorizingDesktopTProxy, setAuthorizingDesktopTProxy] = useState(false);
+  const handleAuthorizeDesktopTProxy = async () => {
+    setAuthorizingDesktopTProxy(true);
+    try {
+      await api.authorizeTUN();
+      const tp = await api.getRouterTProxy().catch(() => null);
+      if (tp) {
+        setTproxyDraft(tp.config);
+        setTproxyStatus(tp.status);
+      }
+      await refreshAll();
+      notify(locale === "zh-CN" ? "sing-box 网络权限授权成功" : "sing-box network privileges authorized");
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setAuthorizingDesktopTProxy(false);
+    }
+  };
+
+  const handleQuickDefaultInterfaceChange = async (nextIface: string) => {
+    if (!settingsDraft) return;
+    const nextSettings: AppSettings = {
+      ...settingsDraft,
+      sing_box: {
+        ...settingsDraft.sing_box,
+        default_interface: nextIface,
+      },
+    };
+    setSettingsDraft(nextSettings);
+    setSavingSettings(true);
+    try {
+      const res = await api.saveSettings(nextSettings);
+      setSettingsDraft(res.saved);
+      setSettingsBaseline(res.saved);
+      await refreshAll();
+      notify(res.applied_live ? tr("settings.appliedLiveNotice") : tr("action.save"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -2041,7 +2085,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
         </Card>
       </section>
 
-      {/* Router Transparent Proxy (TPROXY / TUN) Management (OpenWrt / GL.iNet) */}
+      {/* Unified Transparent Proxy (TPROXY / TUN) Management (OpenWrt Router & Linux Desktop) */}
       {routerTProxySupported ? (
         <section id="settings-tproxy" tabIndex={-1} className="scroll-mt-24 outline-none">
           {!tproxyDraft ? (
@@ -2049,20 +2093,24 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
               <CardHeader className="pb-3">
                 <CardTitle className="flex items-center gap-2 text-base">
                   <Shield className="h-5 w-5 text-primary" aria-hidden="true" />
-                  <span>{tr("settings.tproxyTitle")}</span>
+                  <span>{tr("settings.desktopTproxyTitle")}</span>
                 </CardTitle>
               </CardHeader>
               <CardContent className="text-xs text-muted-foreground">{tr("common.loadingView")}</CardContent>
             </Card>
-          ) : (
+          ) : (() => {
+            const isDesktopLinuxTProxy = tproxyStatus?.backend_type === "linux-desktop";
+            return (
           <Card className={tproxyStatus?.active ? "border-emerald-500/35" : ""}>
             <CardHeader className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
                 <CardTitle className="flex items-center gap-2 text-base">
                   <Shield className="h-5 w-5 text-primary" aria-hidden="true" />
-                  <span>{tr("settings.tproxyTitle")}</span>
+                  <span>{isDesktopLinuxTProxy ? tr("settings.desktopTproxyTitle") : tr("settings.tproxyTitle")}</span>
                 </CardTitle>
-                <p className="text-xs text-muted-foreground">{tr("settings.tproxyDesc")}</p>
+                <p className="text-xs text-muted-foreground">
+                  {isDesktopLinuxTProxy ? tr("settings.desktopTproxyDesc") : tr("settings.tproxyDesc")}
+                </p>
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-2">
                 <Button
@@ -2076,7 +2124,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   {tr("settings.tproxyReload")}
                 </Button>
                 <Switch
-                  aria-label={tr("settings.tproxyTitle")}
+                  aria-label={isDesktopLinuxTProxy ? tr("settings.desktopTproxyTitle") : tr("settings.tproxyTitle")}
                   checked={Boolean(tproxyDraft.enabled)}
                   disabled={savingTProxy}
                   onCheckedChange={(checked) => void handleToggleRouterTProxyEnabled(checked)}
@@ -2099,9 +2147,15 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   <span className="badge-radius border border-primary/35 bg-primary/10 px-2 py-0.5 font-mono font-medium text-primary">
                     {((tproxyStatus.mode || tproxyDraft.mode || "tproxy") as string).toUpperCase()}
                   </span>
-                  <span className="badge-radius border border-border bg-background px-2 py-0.5 font-mono text-muted-foreground">
-                    {tr("settings.tproxyStatusIptables", { count: tproxyStatus.iptables_rules })}
-                  </span>
+                  {isDesktopLinuxTProxy ? (
+                    <span className="badge-radius border border-border bg-background px-2 py-0.5 font-mono text-muted-foreground">
+                      {tproxyDraft.mode === "tproxy" ? `nftables :${tproxyDraft.tproxy_port}` : "prismray0"}
+                    </span>
+                  ) : (
+                    <span className="badge-radius border border-border bg-background px-2 py-0.5 font-mono text-muted-foreground">
+                      {tr("settings.tproxyStatusIptables", { count: tproxyStatus.iptables_rules })}
+                    </span>
+                  )}
                   <span
                     className={`badge-radius border px-2 py-0.5 font-medium ${
                       tproxyStatus.ip_rule_present
@@ -2122,27 +2176,50 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       {tr("settings.tproxyStatusTunReady")}: {tproxyStatus.tun_ready ? "UP" : "--"}
                     </span>
                   ) : null}
-                  <span
-                    className={`badge-radius border px-2 py-0.5 font-medium ${
-                      tproxyStatus.dnsmasq_active
-                        ? "border-primary/35 bg-primary/10 text-primary"
-                        : "border-border bg-background text-muted-foreground"
-                    }`}
-                  >
-                    {tr("settings.tproxyStatusDnsmasq")}: {tproxyStatus.dnsmasq_active ? "OK" : "--"}
-                  </span>
-                  <span
-                    className={`badge-radius border px-2 py-0.5 font-medium ${
-                      tproxyStatus.backup_present
-                        ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                        : "border-border bg-background text-muted-foreground"
-                    }`}
-                  >
-                    {tr("settings.tproxyStatusBackup")}: {tproxyStatus.backup_present ? "OK" : "--"}
-                  </span>
+                  {!isDesktopLinuxTProxy ? (
+                    <>
+                      <span
+                        className={`badge-radius border px-2 py-0.5 font-medium ${
+                          tproxyStatus.dnsmasq_active
+                            ? "border-primary/35 bg-primary/10 text-primary"
+                            : "border-border bg-background text-muted-foreground"
+                        }`}
+                      >
+                        {tr("settings.tproxyStatusDnsmasq")}: {tproxyStatus.dnsmasq_active ? "OK" : "--"}
+                      </span>
+                      <span
+                        className={`badge-radius border px-2 py-0.5 font-medium ${
+                          tproxyStatus.backup_present
+                            ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                            : "border-border bg-background text-muted-foreground"
+                        }`}
+                      >
+                        {tr("settings.tproxyStatusBackup")}: {tproxyStatus.backup_present ? "OK" : "--"}
+                      </span>
+                    </>
+                  ) : null}
                   {tproxyStatus.last_error ? (
                     <span className="text-destructive">{tproxyStatus.last_error}</span>
                   ) : null}
+                </div>
+              ) : null}
+
+              {/* Linux Desktop Privilege Authorization Banner */}
+              {isDesktopLinuxTProxy && tproxyStatus && !tproxyStatus.privilege_ready ? (
+                <div className="flex flex-col gap-2 rounded-[10px] border border-amber-500/35 bg-amber-500/10 p-3 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-[11px] leading-snug text-amber-800 dark:text-amber-200">
+                    {tr("settings.desktopTproxyPrivilegeNeeded")}
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={authorizingDesktopTProxy}
+                    onClick={() => void handleAuthorizeDesktopTProxy()}
+                  >
+                    <ShieldCheck className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                    {tr("overview.authorizeTun")}
+                  </Button>
                 </div>
               ) : null}
 
@@ -2318,6 +2395,62 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       </p>
                     </div>
 
+                    {/* Quick Outbound Default Interface Picker (Multi-NIC Guard) */}
+                    {settingsDraft ? (
+                      <div className="space-y-2 rounded-[10px] border border-border bg-muted/20 p-3">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                            <Network className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                            <span>{tr("settings.outboundInterfaceQuickLabel")}</span>
+                          </div>
+                          <div className="w-full sm:w-72">
+                            <Select
+                              size="sm"
+                              aria-label={tr("settings.defaultInterface")}
+                              disabled={savingSettings}
+                              value={(settingsDraft.sing_box.default_interface || "").trim()}
+                              onChange={(e) => void handleQuickDefaultInterfaceChange(e.target.value)}
+                            >
+                              <option value="">
+                                {tr("settings.interfaceAutoDetect")}
+                                {status?.primary_default_interface
+                                  ? ` (${tr("settings.primaryDefaultRouteTag")}: ${status.primary_default_interface})`
+                                  : ""}
+                              </option>
+                              {networkInterfaces
+                                .filter((nic) => !nic.loopback)
+                                .map((nic) => {
+                                  const addrLabel =
+                                    (nic.ipv4 && nic.ipv4[0]) || (nic.ipv6 && nic.ipv6[0]) || "no IP";
+                                  const routeTag = nic.is_primary_default
+                                    ? ` [${tr("settings.primaryDefaultRouteTag")} · m${nic.default_route_metric ?? 0}]`
+                                    : nic.has_default_route
+                                      ? ` [gw · m${nic.default_route_metric ?? 0}]`
+                                      : "";
+                                  return (
+                                    <option key={`eng-iface-${nic.name}`} value={nic.name}>
+                                      {nic.name} · {addrLabel}
+                                      {routeTag}
+                                      {nic.up ? "" : " (DOWN)"}
+                                    </option>
+                                  );
+                                })}
+                            </Select>
+                          </div>
+                        </div>
+                        {status?.multi_nic_detected && !(settingsDraft.sing_box.default_interface || "").trim() ? (
+                          <p className="rounded-[6px] border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 dark:text-amber-200">
+                            {tr("settings.multiNicWarning", {
+                              count: status.physical_ipv4_count || 2,
+                              primary: status.primary_default_interface || "auto",
+                            })}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {!isDesktopLinuxTProxy ? (
+                      <>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                       <div className="space-y-1">
                         <label htmlFor={`${idPrefix}-tproxy-iface`} className="block text-muted-foreground">
@@ -2441,8 +2574,26 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         />
                       </div>
                     </div>
+                      </>
+                    ) : (
+                      <div className="space-y-1">
+                        <label htmlFor={`${idPrefix}-tproxy-extra-dst-desk`} className="block text-muted-foreground">
+                          {tr("settings.tproxyExtraBypassDst")}
+                        </label>
+                        <Input
+                          id={`${idPrefix}-tproxy-extra-dst-desk`}
+                          className="font-mono text-xs"
+                          placeholder="198.51.100.0/24, 192.168.10.0/24"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={tproxyExtraDstText}
+                          onChange={(e) => setTproxyExtraDstText(e.target.value)}
+                        />
+                      </div>
+                    )}
 
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${isDesktopLinuxTProxy ? "lg:grid-cols-4" : "lg:grid-cols-5"}`}>
                       <div className="space-y-1">
                         <label htmlFor={`${idPrefix}-tproxy-port`} className="block text-muted-foreground">
                           {tr("settings.tproxyPort")}
@@ -2461,23 +2612,25 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           }
                         />
                       </div>
-                      <div className="space-y-1">
-                        <label htmlFor={`${idPrefix}-tproxy-dns-port`} className="block text-muted-foreground">
-                          {tr("settings.tproxyDnsPort")}
-                        </label>
-                        <Input
-                          id={`${idPrefix}-tproxy-dns-port`}
-                          type="number"
-                          disabled={!tproxyDraft.dns_enabled}
-                          className="font-mono text-xs"
-                          value={tproxyDraft.dns_port}
-                          onChange={(e) =>
-                            setTproxyDraft((prev) =>
-                              prev ? { ...prev, dns_port: Number(e.target.value) } : prev,
-                            )
-                          }
-                        />
-                      </div>
+                      {!isDesktopLinuxTProxy ? (
+                        <div className="space-y-1">
+                          <label htmlFor={`${idPrefix}-tproxy-dns-port`} className="block text-muted-foreground">
+                            {tr("settings.tproxyDnsPort")}
+                          </label>
+                          <Input
+                            id={`${idPrefix}-tproxy-dns-port`}
+                            type="number"
+                            disabled={!tproxyDraft.dns_enabled}
+                            className="font-mono text-xs"
+                            value={tproxyDraft.dns_port}
+                            onChange={(e) =>
+                              setTproxyDraft((prev) =>
+                                prev ? { ...prev, dns_port: Number(e.target.value) } : prev,
+                              )
+                            }
+                          />
+                        </div>
+                      ) : null}
                       <div className="space-y-1">
                         <label htmlFor={`${idPrefix}-tproxy-fwmark`} className="block text-muted-foreground">
                           {tr("settings.tproxyFwmark")}
@@ -2525,7 +2678,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
 
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-border/70 bg-muted/20 px-3 py-2">
                       <label htmlFor={`${idPrefix}-tproxy-dns-en`} className="font-medium text-foreground">
-                        {tr("settings.tproxyDnsEnabled")}
+                        {isDesktopLinuxTProxy ? tr("settings.desktopTproxyDnsHijack") : tr("settings.tproxyDnsEnabled")}
                       </label>
                       <Switch
                         id={`${idPrefix}-tproxy-dns-en`}
@@ -2551,7 +2704,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
               })()}
             </CardContent>
           </Card>
-          )}
+            );
+          })()}
         </section>
       ) : null}
 
@@ -3690,7 +3844,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   </div>
                 ) : null}
 
-                {!isAndroid ? (
+                {!isAndroid && !routerTProxySupported ? (
                   (() => {
                     const tunUnsupported =
                       tunState?.supported === false || status?.capabilities?.tun?.supported === false;
@@ -3959,7 +4113,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                             )
                           }
                         >
-                          <option value="">{tr("settings.interfaceAutoDetect")}</option>
+                          <option value="">
+                            {tr("settings.interfaceAutoDetect")}
+                            {status?.primary_default_interface
+                              ? ` (${tr("settings.primaryDefaultRouteTag")}: ${status.primary_default_interface})`
+                              : ""}
+                          </option>
                           {!hasSavedIfaceInList ? (
                             <option value={savedDefaultIface}>{savedDefaultIface} (saved)</option>
                           ) : null}
@@ -3968,9 +4127,15 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                             .map((nic) => {
                               const addrLabel =
                                 (nic.ipv4 && nic.ipv4[0]) || (nic.ipv6 && nic.ipv6[0]) || "no IP";
+                              const routeTag = nic.is_primary_default
+                                ? ` [${tr("settings.primaryDefaultRouteTag")} · m${nic.default_route_metric ?? 0}]`
+                                : nic.has_default_route
+                                  ? ` [gw · m${nic.default_route_metric ?? 0}]`
+                                  : "";
                               return (
                                 <option key={`iface-${nic.name}`} value={nic.name}>
                                   {nic.name} · {addrLabel}
+                                  {routeTag}
                                   {nic.up ? "" : " (DOWN)"}
                                 </option>
                               );

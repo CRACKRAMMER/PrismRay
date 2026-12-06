@@ -76,6 +76,7 @@ type ApplyInput struct {
 	ClashAPISecret      string
 	EnableTUN           bool
 	TUNStack            string
+	MultiNIC            bool
 	AndroidMode         bool
 	ProtectPath         string
 	AndroidNetIfPath    string
@@ -666,6 +667,7 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		ClashAPISecret:        in.ClashAPISecret,
 		EnableTUN:             in.EnableTUN,
 		TUNStack:              in.TUNStack,
+		MultiNIC:              in.MultiNIC,
 		AndroidMode:           in.AndroidMode,
 		ProtectPath:           in.ProtectPath,
 		AndroidAppSocksPort:   appSocksPort,

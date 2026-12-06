@@ -59,6 +59,7 @@ type CompileInput struct {
 	ClashAPISecret        string
 	EnableTUN             bool
 	TUNStack              string // mixed | system | gvisor
+	MultiNIC              bool   // Linux multi-NIC host: relax strict_route to avoid secondary NIC socket closure
 	AndroidMode           bool
 	ProtectPath           string
 	AndroidAppSocksPort   int
@@ -1157,13 +1158,17 @@ func buildInbounds(in CompileInput) []map[string]any {
 				"ff00::/8",
 			)
 		}
+		strictRoute := true
+		if runtime.GOOS == "linux" && in.MultiNIC {
+			strictRoute = false
+		}
 		tun := map[string]any{
 			"type":                  "tun",
 			"tag":                   "tun-in",
 			"address":               tunAddresses,
 			"mtu":                   1500,
 			"auto_route":            true,
-			"strict_route":          true,
+			"strict_route":          strictRoute,
 			"stack":                 in.TUNStack,
 			"route_exclude_address": tunExclude,
 		}

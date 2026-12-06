@@ -510,4 +510,63 @@ func TestRouterModeSwitchingSilentRestoreAndCommonRulesSeed(t *testing.T) {
 	if err := validateFetchTargetURLWithOptions(context.Background(), "https://sub.nonexistent-external-example.invalid/feed", false, true); err != nil {
 		t.Fatalf("expected external FQDN allowed when skipLocalDNS=true, got %v", err)
 	}
+
+	// 7. parseLinuxDefaultRoutes selects lowest-metric UP IPv4 default route and decodes little-endian gateway.
+	sampleRoute := strings.Join([]string{
+		"Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT",
+		"enp4s0\t00000000\t0108A8C0\t0003\t0\t0\t101\t00000000\t0\t0\t0",
+		"eno1\t00000000\t010AA8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0",
+		"enp4s0\t0008A8C0\t00000000\t0001\t0\t0\t101\t00FFFFFF\t0\t0\t0",
+		"wlp3s0\t00000000\t0101A8C0\t0000\t0\t0\t50\t00000000\t0\t0\t0",
+	}, "\n")
+	parsedRoutes := parseLinuxDefaultRoutes(sampleRoute)
+	if r, ok := parsedRoutes["enp4s0"]; !ok || r.Gateway != "192.168.8.1" || r.Metric != 101 {
+		t.Fatalf("unexpected enp4s0 default route: %+v", parsedRoutes)
+	}
+	if r, ok := parsedRoutes["eno1"]; !ok || r.Gateway != "192.168.10.1" || r.Metric != 200 {
+		t.Fatalf("unexpected eno1 default route: %+v", parsedRoutes)
+	}
+	if _, ok := parsedRoutes["wlp3s0"]; ok {
+		t.Fatalf("expected down default route (Flags=0) ignored, got %+v", parsedRoutes)
+	}
+
+	// 8. Desktop POST /api/auth/logout with password lock enabled locks UI immediately (blocking /api/nodes)
+	// while keeping vault unlocked and reporting proxy_running cleanly.
+	if _, err := sDesk.auth.Login("DesktopSecret123!"); err != nil {
+		t.Fatalf("re-login failed: %v", err)
+	}
+	logoutReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:2178/api/auth/logout", nil)
+	logoutReq.Header.Set("Authorization", "Bearer ipc-test-token-123")
+	logoutRec := httptest.NewRecorder()
+	sDesk.Handler().ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 from desktop logout, got %d: %s", logoutRec.Code, logoutRec.Body.String())
+	}
+	if !sDesk.auth.UILocked() {
+		t.Fatal("expected desktop logout to set UILocked=true")
+	}
+	if _, unlocked := sDesk.auth.Status(); !unlocked {
+		t.Fatal("expected desktop logout to keep vault unlocked so active proxy stays running")
+	}
+	nodesAfterLogout := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2178/api/nodes", nil)
+	nodesAfterLogout.Header.Set("Authorization", "Bearer ipc-test-token-123")
+	nodesRec := httptest.NewRecorder()
+	sDesk.Handler().ServeHTTP(nodesRec, nodesAfterLogout)
+	if nodesRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected /api/nodes blocked with 401 after desktop logout, got %d", nodesRec.Code)
+	}
+	statusAfterLogout := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2178/api/auth/status", nil)
+	statusAfterLogout.Header.Set("Authorization", "Bearer ipc-test-token-123")
+	statusRec := httptest.NewRecorder()
+	sDesk.Handler().ServeHTTP(statusRec, statusAfterLogout)
+	var authSt map[string]any
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &authSt); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasProxyRunning := authSt["proxy_running"]; !hasProxyRunning {
+		t.Fatalf("expected proxy_running boolean in /api/auth/status, got %+v", authSt)
+	}
+	if _, leakedVersion := authSt["app_version"]; leakedVersion {
+		t.Fatalf("expected locked /api/auth/status not to leak app_version, got %+v", authSt)
+	}
 }

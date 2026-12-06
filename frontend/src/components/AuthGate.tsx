@@ -336,10 +336,12 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         </CardHeader>
 
         <CardContent className="space-y-4">
-          {!initializing && (authStatus?.auto_start_proxy_when_locked || authStatus?.ui_locked) ? (
+          {!initializing && (authStatus?.proxy_running || authStatus?.auto_start_proxy_when_locked || authStatus?.ui_locked) ? (
             <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
               <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{tr("auth.proxyKeptRunningBadge")}</span>
+              <span>
+                {authStatus?.proxy_running ? tr("auth.proxyRunningBadge") : tr("auth.proxyKeptRunningBadge")}
+              </span>
             </div>
           ) : null}
 

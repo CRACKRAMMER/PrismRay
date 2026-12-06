@@ -557,6 +557,8 @@ export interface RouterTProxyConfig {
 
 export interface RouterTProxyStatus {
   supported: boolean;
+  backend_type?: "openwrt" | "linux-desktop" | string;
+  privilege_ready?: boolean;
   unsupported_reason?: string;
   active: boolean;
   mode?: RouterTransparentMode | string;
@@ -592,6 +594,11 @@ export interface NetworkInterfaceInfo {
   loopback: boolean;
   ipv4?: string[];
   ipv6?: string[];
+  has_default_route?: boolean;
+  default_route_metric?: number;
+  gateway?: string;
+  is_virtual?: boolean;
+  is_primary_default?: boolean;
 }
 
 export interface ProcessStatus {
@@ -614,6 +621,10 @@ export interface ProcessStatus {
   tproxy_enabled?: boolean;
   tproxy_port?: number;
   tproxy_mode?: RouterTransparentMode | string;
+  default_interface?: string;
+  primary_default_interface?: string;
+  physical_ipv4_count?: number;
+  multi_nic_detected?: boolean;
   system_proxy_enabled?: boolean;
   system_proxy_wanted?: boolean;
   android_mode: boolean;
@@ -644,6 +655,7 @@ export interface AuthStatus {
   password_lock_enabled?: boolean;
   biometric_enabled?: boolean;
   bootstrap_token_required?: boolean;
+  proxy_running?: boolean;
   idle_lock_minutes?: number;
   auto_start_proxy_when_locked?: boolean;
   biometric_auto_prompt?: boolean;

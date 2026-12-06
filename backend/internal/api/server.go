@@ -72,6 +72,7 @@ type Server struct {
 	systemProxyWanted       bool
 	cachedRoutingMode       string
 	allowLANFetch           atomic.Bool
+	desktopTProxyMounted    atomic.Bool
 	ksMu                    sync.RWMutex
 	intendedActiveTag       string
 	killSwitchTripped       bool

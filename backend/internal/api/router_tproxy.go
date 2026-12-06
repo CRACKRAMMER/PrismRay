@@ -45,9 +45,11 @@ type RouterTProxyConfig struct {
 	DisableHWNAT   bool     `json:"disable_hwnat"`
 }
 
-// RouterTProxyStatus summarizes live router transparent proxy (TPROXY / TUN), iptables, dnsmasq, and mtkhnat status.
+// RouterTProxyStatus summarizes live transparent proxy (TPROXY / TUN), firewall, dnsmasq, and mtkhnat status.
 type RouterTProxyStatus struct {
 	Supported         bool   `json:"supported"`
+	BackendType       string `json:"backend_type,omitempty"` // "openwrt" | "linux-desktop"
+	PrivilegeReady    bool   `json:"privilege_ready,omitempty"`
 	UnsupportedReason string `json:"unsupported_reason,omitempty"`
 	Mode              string `json:"mode,omitempty"`
 	Active            bool   `json:"active"`
@@ -164,10 +166,13 @@ func (s *Server) routerTProxyPaths() (scriptPath, confPath string) {
 }
 
 func (s *Server) routerTProxyCapability() FeatureCapability {
+	if s.isLinuxDesktopTProxyMode() {
+		return FeatureCapability{Supported: true}
+	}
 	if s.mode != authservice.ModeWeb {
 		return FeatureCapability{
 			Supported: false,
-			Reason:    "路由器透明代理 (TPROXY) 仅在 Linux/OpenWrt 无头 Web 路由器模式下可用",
+			Reason:    "透明代理 (TPROXY) 仅在 Linux 桌面（需 nft + ip）或 OpenWrt 路由器模式下可用",
 		}
 	}
 	scriptPath, _ := s.routerTProxyPaths()
@@ -576,6 +581,9 @@ func (s *Server) validateAndNormalizeTProxyConfig(cfg *RouterTProxyConfig) error
 }
 
 func (s *Server) queryRouterTProxyStatus(ctx context.Context) RouterTProxyStatus {
+	if s.isLinuxDesktopTProxyMode() {
+		return s.queryDesktopTProxyStatus(ctx)
+	}
 	capInfo := s.routerTProxyCapability()
 	if !capInfo.Supported {
 		return RouterTProxyStatus{
@@ -594,6 +602,8 @@ func (s *Server) queryRouterTProxyStatus(ctx context.Context) RouterTProxyStatus
 	hasTunDev := routerTunDeviceCheckFn()
 	st := RouterTProxyStatus{
 		Supported:      true,
+		BackendType:    "openwrt",
+		PrivilegeReady: true,
 		FakeIPDisabled: true,
 		HasGvisor:      hasGvisor,
 		HasTunDevice:   hasTunDev,
@@ -614,6 +624,8 @@ func (s *Server) queryRouterTProxyStatus(ctx context.Context) RouterTProxyStatus
 		st.LastError = "failed to parse tproxy.sh status: " + err.Error()
 	}
 	st.Supported = true
+	st.BackendType = "openwrt"
+	st.PrivilegeReady = true
 	st.FakeIPDisabled = true
 	st.HasGvisor = hasGvisor
 	st.HasTunDevice = hasTunDev
@@ -622,6 +634,10 @@ func (s *Server) queryRouterTProxyStatus(ctx context.Context) RouterTProxyStatus
 
 // syncRouterTProxyAfterStart is called right after sing-box starts successfully (Fail-Open lifecycle).
 func (s *Server) syncRouterTProxyAfterStart(ctx context.Context) {
+	if s.isLinuxDesktopTProxyMode() {
+		s.syncDesktopTProxyAfterStart(ctx)
+		return
+	}
 	if !s.routerTProxyCapability().Supported {
 		return
 	}
@@ -637,8 +653,12 @@ func (s *Server) syncRouterTProxyAfterStart(ctx context.Context) {
 	}
 }
 
-// stopRouterTProxyIfActive tears down iptables TPROXY chains & /tmp/dnsmasq.d drop-in (Fail-Open).
+// stopRouterTProxyIfActive tears down iptables/nftables TPROXY chains & /tmp/dnsmasq.d drop-in (Fail-Open).
 func (s *Server) stopRouterTProxyIfActive() {
+	if s.isLinuxDesktopTProxyMode() {
+		s.stopDesktopTProxyIfActive(context.Background())
+		return
+	}
 	if !s.routerTProxyCapability().Supported {
 		return
 	}
@@ -808,6 +828,13 @@ func (s *Server) handleRouterTProxy(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if s.isLinuxDesktopTProxyMode() {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"config": s.loadDesktopTProxyConfig(),
+				"status": s.queryDesktopTProxyStatus(r.Context()),
+			})
+			return
+		}
 		_, confPath := s.routerTProxyPaths()
 		cfg, err := parseTProxyConfFile(confPath)
 		if err != nil {
@@ -833,7 +860,16 @@ func (s *Server) handleRouterTProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	saved, status, err := s.applyRouterTProxyConfig(r.Context(), req)
+	var (
+		saved  RouterTProxyConfig
+		status RouterTProxyStatus
+		err    error
+	)
+	if s.isLinuxDesktopTProxyMode() {
+		saved, status, err = s.applyDesktopTransparentConfig(r.Context(), req)
+	} else {
+		saved, status, err = s.applyRouterTProxyConfig(r.Context(), req)
+	}
 	if err != nil {
 		respondError(w, err, http.StatusBadGateway)
 		return
@@ -859,6 +895,20 @@ func (s *Server) handleRouterTProxyToggle(w http.ResponseWriter, r *http.Request
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if s.isLinuxDesktopTProxyMode() {
+		cfg := s.loadDesktopTProxyConfig()
+		cfg.Enabled = req.Enabled
+		saved, status, err := s.applyDesktopTransparentConfig(r.Context(), cfg)
+		if err != nil {
+			respondError(w, err, http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"config": saved,
+			"status": status,
+		})
 		return
 	}
 	_, confPath := s.routerTProxyPaths()
@@ -887,6 +937,19 @@ func (s *Server) handleRouterTProxyReload(w http.ResponseWriter, r *http.Request
 	capInfo := s.routerTProxyCapability()
 	if !capInfo.Supported {
 		http.Error(w, capInfo.Reason, http.StatusBadRequest)
+		return
+	}
+	if s.isLinuxDesktopTProxyMode() {
+		cfg := s.loadDesktopTProxyConfig()
+		_, status, err := s.applyDesktopTransparentConfig(r.Context(), cfg)
+		if err != nil {
+			respondError(w, err, http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"reloaded": true,
+			"status":   status,
+		})
 		return
 	}
 	scriptPath, _ := s.routerTProxyPaths()

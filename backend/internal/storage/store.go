@@ -152,6 +152,8 @@ func (s *Store) initialize() error {
 		PRAGMA journal_mode=WAL;
 		PRAGMA secure_delete=ON;
 		PRAGMA busy_timeout=5000;
+		PRAGMA cache_size=-1024;
+		PRAGMA mmap_size=0;
 		CREATE TABLE IF NOT EXISTS schema_migrations(
 			version INTEGER PRIMARY KEY,
 			applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
