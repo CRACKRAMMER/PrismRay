@@ -960,10 +960,27 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       DNS :{routerTProxyCfg?.dns_port || 1053}
                     </span>
                   ) : null}
-                  {status?.default_interface ? (
-                    <span className="badge-radius border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-muted-foreground">
-                      NIC {status.default_interface}
-                    </span>
+                  {status?.default_interface_fallback ? (
+                    <button
+                      type="button"
+                      onClick={() => navigateTo("settings", "settings-tproxy")}
+                      className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                    >
+                      NIC {status.effective_default_interface || "auto"} · {tr("overview.nicFallbackBadge")}
+                    </button>
+                  ) : status?.effective_default_interface || status?.default_interface ? (
+                    <button
+                      type="button"
+                      onClick={() => navigateTo("settings", "settings-tproxy")}
+                      className={`badge-radius border px-1.5 py-0.5 font-mono ${
+                        status.default_interface_auto_pinned
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                          : "border-border bg-muted/40 text-muted-foreground hover:bg-muted"
+                      }`}
+                    >
+                      NIC {status.effective_default_interface || status.default_interface}
+                      {status.default_interface_auto_pinned ? " · Auto" : ""}
+                    </button>
                   ) : status?.multi_nic_detected ? (
                     <button
                       type="button"
@@ -1119,6 +1136,42 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     <ShieldCheck className="mr-2 h-4 w-4" aria-hidden="true" />
                     {tr("overview.authorizeTun")}
                   </Button>
+                ) : null}
+                {status?.default_interface_fallback ||
+                status?.effective_default_interface ||
+                status?.multi_nic_detected ? (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {status?.default_interface_fallback ? (
+                      <button
+                        type="button"
+                        onClick={() => navigateTo("settings", "settings-security")}
+                        className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                      >
+                        NIC {status.effective_default_interface || "auto"} · {tr("overview.nicFallbackBadge")}
+                      </button>
+                    ) : status?.effective_default_interface ? (
+                      <button
+                        type="button"
+                        onClick={() => navigateTo("settings", "settings-security")}
+                        className={`badge-radius border px-1.5 py-0.5 font-mono ${
+                          status.default_interface_auto_pinned
+                            ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                            : "border-border bg-muted/40 text-muted-foreground hover:bg-muted"
+                        }`}
+                      >
+                        NIC {status.effective_default_interface}
+                        {status.default_interface_auto_pinned ? " · Auto" : ""}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => navigateTo("settings", "settings-security")}
+                        className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                      >
+                        {tr("overview.multiNicBadge")} ({status?.primary_default_interface || "auto"})
+                      </button>
+                    )}
+                  </div>
                 ) : null}
                 {tunState?.privilege?.os === "darwin" ? (
                   <p className="text-[11px] leading-snug text-muted-foreground">

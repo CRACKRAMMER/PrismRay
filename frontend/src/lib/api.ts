@@ -593,6 +593,7 @@ export interface NetworkInterfaceInfo {
   up: boolean;
   loopback: boolean;
   ipv4?: string[];
+  ipv4_subnets?: string[];
   ipv6?: string[];
   has_default_route?: boolean;
   default_route_metric?: number;
@@ -622,6 +623,9 @@ export interface ProcessStatus {
   tproxy_port?: number;
   tproxy_mode?: RouterTransparentMode | string;
   default_interface?: string;
+  effective_default_interface?: string;
+  default_interface_auto_pinned?: boolean;
+  default_interface_fallback?: boolean;
   primary_default_interface?: string;
   physical_ipv4_count?: number;
   multi_nic_detected?: boolean;

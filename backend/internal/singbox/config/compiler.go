@@ -38,6 +38,14 @@ const (
 	AndroidAppOtherUser = "__other__"
 )
 
+// InterfaceDirectSubnet maps a non-primary local interface (e.g. secondary physical NIC or
+// ZeroTier mesh adapter) to its directly connected IPv4/IPv6 CIDR subnets so that pinning
+// route.default_interface never breaks local LAN/mesh reachability under TUN mode.
+type InterfaceDirectSubnet struct {
+	Interface string
+	CIDRs     []string
+}
+
 // CompileInput holds the complete state required to compile a sing-box 1.14+ configuration.
 type CompileInput struct {
 	Nodes                 []*config.Node
@@ -50,6 +58,7 @@ type CompileInput struct {
 	MixedListen           string
 	MixedPort             int
 	DefaultInterface      string
+	SecondaryNICSubnets   []InterfaceDirectSubnet
 	TProxyListen          string
 	TProxyPort            int
 	RouterTUNStack        string // Router policy-routed TUN (auto_route: false): system | gvisor | mixed
@@ -59,7 +68,7 @@ type CompileInput struct {
 	ClashAPISecret        string
 	EnableTUN             bool
 	TUNStack              string // mixed | system | gvisor
-	MultiNIC              bool   // Linux multi-NIC host: relax strict_route to avoid secondary NIC socket closure
+	MultiNIC              bool   // Multi-NIC desktop host (Linux/macOS): relax strict_route to avoid secondary NIC socket closure
 	AndroidMode           bool
 	ProtectPath           string
 	AndroidAppSocksPort   int
@@ -1070,9 +1079,11 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 
+	secondaryDirectRules := buildSecondaryDirectOutbounds(in, sysTS.Interface, &outbounds, out.IncludedTags)
+
 	routerDNSActive := !in.AndroidMode && in.DNSPort > 0 && in.DNSPort <= 65535
 	dnsObj := buildDNS(routing, in.Nodes, ruleSetTags, in.ProtectPath, in.Tailscale, in.AndroidMode, routerDNSActive, sysTS)
-	routeObj := buildRoute(routing, in, in.Listeners, listenerTargets, compiledRuleSets, ruleSetTags, out.IncludedTags, nameToTag, lbShards, out.ActiveTag, sysTS)
+	routeObj := buildRoute(routing, in, in.Listeners, listenerTargets, compiledRuleSets, ruleSetTags, out.IncludedTags, nameToTag, lbShards, out.ActiveTag, sysTS, secondaryDirectRules)
 
 	clashMode := "Rule"
 	switch routing.Mode {
@@ -1135,6 +1146,66 @@ func buildDirectOutbound(protectPath string) map[string]any {
 	return d
 }
 
+func sanitizeSecondaryInterfaceTag(iface string, used map[string]bool) string {
+	var b strings.Builder
+	b.WriteString("direct-if-")
+	for _, r := range iface {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	base := b.String()
+	tag := base
+	for i := 2; used[tag]; i++ {
+		tag = fmt.Sprintf("%s-%d", base, i)
+	}
+	return tag
+}
+
+func buildSecondaryDirectOutbounds(in CompileInput, sysTailscaleIface string, outbounds *[]map[string]any, includedTags map[string]bool) []map[string]any {
+	primary := strings.TrimSpace(in.DefaultInterface)
+	if in.AndroidMode || primary == "" || len(in.SecondaryNICSubnets) == 0 {
+		return nil
+	}
+	var extraRules []map[string]any
+	for _, entry := range in.SecondaryNICSubnets {
+		iface := strings.TrimSpace(entry.Interface)
+		if iface == "" || iface == primary || (sysTailscaleIface != "" && iface == sysTailscaleIface) {
+			continue
+		}
+		cidrs := make([]string, 0, len(entry.CIDRs))
+		seenCIDR := map[string]bool{}
+		for _, raw := range entry.CIDRs {
+			c := strings.TrimSpace(raw)
+			if c == "" || seenCIDR[c] {
+				continue
+			}
+			if _, err := netip.ParsePrefix(c); err != nil {
+				continue
+			}
+			seenCIDR[c] = true
+			cidrs = append(cidrs, c)
+		}
+		if len(cidrs) == 0 {
+			continue
+		}
+		tag := sanitizeSecondaryInterfaceTag(iface, includedTags)
+		*outbounds = append(*outbounds, map[string]any{
+			"type":           "direct",
+			"tag":            tag,
+			"bind_interface": iface,
+		})
+		includedTags[tag] = true
+		extraRules = append(extraRules, map[string]any{
+			"ip_cidr":  cidrs,
+			"outbound": tag,
+		})
+	}
+	return extraRules
+}
+
 func buildInbounds(in CompileInput) []map[string]any {
 	var inbounds []map[string]any
 	if in.EnableTUN && !in.AndroidMode {
@@ -1159,7 +1230,7 @@ func buildInbounds(in CompileInput) []map[string]any {
 			)
 		}
 		strictRoute := true
-		if runtime.GOOS == "linux" && in.MultiNIC {
+		if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && in.MultiNIC {
 			strictRoute = false
 		}
 		tun := map[string]any{
@@ -1651,6 +1722,14 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 		})
 	}
 
+	// RFC 6761 §6.4: .invalid is reserved to never exist; answer locally in 0ms instead of
+	// forwarding probes (e.g. disabled.invalid) upstream and logging spurious NXDOMAIN errors.
+	rules = append(rules, map[string]any{
+		"domain_suffix": []string{"invalid"},
+		"action":        "predefined",
+		"rcode":         "NXDOMAIN",
+	})
+
 	ipv6Enabled := routing.IPv6Enabled()
 	if !ipv6Enabled {
 		// Suppress AAAA & HTTPS (SVCB IPv6 hint) answers BEFORE Direct, Global, FakeIP bypass,
@@ -1925,6 +2004,7 @@ func buildRoute(
 	lbShards map[string][]string,
 	activeTag string,
 	sysTS SystemTailscaleInfo,
+	secondaryDirectRules []map[string]any,
 ) map[string]any {
 	// When IPv6 is disabled (prefer_ipv4 / ipv4_only), pre-resolve domain-targeted proxy flows
 	// (e.g. Chrome HTTP CONNECT / SOCKS5h via mixed-in) to IPv4 through remote-dns so remote VPS
@@ -2035,6 +2115,13 @@ func buildRoute(
 				"outbound":      sysTSTarget,
 			})
 		}
+	}
+
+	if len(secondaryDirectRules) > 0 {
+		// Pin directly connected subnets of secondary physical NICs and ZeroTier/mesh adapters
+		// to their own bind_interface direct outbounds BEFORE clash_mode:Direct and BypassLAN
+		// so pinning route.default_interface never breaks local secondary-LAN reachability.
+		rules = append(rules, secondaryDirectRules...)
 	}
 
 	rules = append(rules, map[string]any{"clash_mode": "Direct", "outbound": "direct"})

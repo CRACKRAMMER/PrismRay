@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/appconfig"
@@ -64,6 +67,7 @@ type NetworkInterfaceInfo struct {
 	Up                 bool     `json:"up"`
 	Loopback           bool     `json:"loopback"`
 	IPv4               []string `json:"ipv4,omitempty"`
+	IPv4Subnets        []string `json:"ipv4_subnets,omitempty"`
 	IPv6               []string `json:"ipv6,omitempty"`
 	HasDefaultRoute    bool     `json:"has_default_route,omitempty"`
 	DefaultRouteMetric int      `json:"default_route_metric,omitempty"`
@@ -72,7 +76,7 @@ type NetworkInterfaceInfo struct {
 	IsPrimaryDefault   bool     `json:"is_primary_default,omitempty"`
 }
 
-type linuxDefaultRoute struct {
+type hostDefaultRoute struct {
 	Gateway string
 	Metric  int
 }
@@ -82,9 +86,15 @@ func isVirtualInterfaceName(name string) bool {
 	if low == "" || low == "lo" {
 		return true
 	}
+	// Match numbered loopback / Apple SoftAP interfaces (lo0, ap1, etc.)
+	if (strings.HasPrefix(low, "lo") || strings.HasPrefix(low, "ap")) && len(low) >= 3 && low[2] >= '0' && low[2] <= '9' {
+		return true
+	}
 	for _, pfx := range []string{
 		"prismray", "tailscale", "zt", "docker", "virbr", "veth",
-		"br-", "tun", "tap", "wg", "utun", "podman", "cni", "flannel", "kube", "dummy",
+		"br-", "bridge", "tun", "tap", "wg", "utun", "podman", "cni",
+		"flannel", "kube", "dummy", "awdl", "llw", "anpi", "gif",
+		"stf", "ipsec", "feth", "vmenet", "vmnet", "vboxnet", "pktap", "xhc",
 	} {
 		if strings.HasPrefix(low, pfx) {
 			return true
@@ -94,8 +104,8 @@ func isVirtualInterfaceName(name string) bool {
 }
 
 // parseLinuxDefaultRoutes parses /proc/net/route text and returns the lowest-metric IPv4 default route per interface.
-func parseLinuxDefaultRoutes(raw string) map[string]linuxDefaultRoute {
-	routes := map[string]linuxDefaultRoute{}
+func parseLinuxDefaultRoutes(raw string) map[string]hostDefaultRoute {
+	routes := map[string]hostDefaultRoute{}
 	lines := strings.Split(raw, "\n")
 	for i := 1; i < len(lines); i++ {
 		fields := strings.Fields(lines[i])
@@ -119,21 +129,90 @@ func parseLinuxDefaultRoutes(raw string) map[string]linuxDefaultRoute {
 			gw = fmt.Sprintf("%d.%d.%d.%d", byte(gwU32), byte(gwU32>>8), byte(gwU32>>16), byte(gwU32>>24))
 		}
 		if prev, exists := routes[iface]; !exists || metricVal < prev.Metric {
-			routes[iface] = linuxDefaultRoute{Gateway: gw, Metric: metricVal}
+			routes[iface] = hostDefaultRoute{Gateway: gw, Metric: metricVal}
 		}
 	}
 	return routes
 }
 
-func readHostDefaultRoutes() map[string]linuxDefaultRoute {
-	if runtime.GOOS != "linux" {
+// parseDarwinDefaultRoutes parses `netstat -rn -f inet` output on macOS and ranks default routes
+// by service order (global unscoped default routes strictly outrank `I` ifscope secondary routes).
+func parseDarwinDefaultRoutes(raw string) map[string]hostDefaultRoute {
+	routes := map[string]hostDefaultRoute{}
+	order := 0
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[0] != "default" {
+			continue
+		}
+		gwField := fields[1]
+		flags := fields[2]
+		iface := strings.TrimSpace(fields[3])
+		if iface == "" || !strings.Contains(flags, "U") {
+			continue
+		}
+		order++
+		metric := order * 10
+		if strings.Contains(flags, "I") {
+			// Interface-scoped secondary default route on macOS (UGScIg)
+			metric = 1000 + order*10
+		}
+		gw := ""
+		if ip := net.ParseIP(gwField); ip != nil && ip.To4() != nil {
+			gw = ip.To4().String()
+		}
+		if prev, exists := routes[iface]; !exists || metric < prev.Metric {
+			routes[iface] = hostDefaultRoute{Gateway: gw, Metric: metric}
+		}
+	}
+	return routes
+}
+
+var (
+	darwinRouteCacheMu sync.Mutex
+	darwinRouteCacheAt time.Time
+	darwinRouteCache   map[string]hostDefaultRoute
+)
+
+func readHostDefaultRoutes() map[string]hostDefaultRoute {
+	switch runtime.GOOS {
+	case "linux":
+		raw, err := os.ReadFile("/proc/net/route")
+		if err != nil {
+			return nil
+		}
+		return parseLinuxDefaultRoutes(string(raw))
+	case "darwin":
+		darwinRouteCacheMu.Lock()
+		if time.Since(darwinRouteCacheAt) < 3*time.Second && darwinRouteCache != nil {
+			cached := make(map[string]hostDefaultRoute, len(darwinRouteCache))
+			for k, v := range darwinRouteCache {
+				cached[k] = v
+			}
+			darwinRouteCacheMu.Unlock()
+			return cached
+		}
+		darwinRouteCacheMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		netstatBin := "/usr/sbin/netstat"
+		if _, err := os.Stat(netstatBin); err != nil {
+			netstatBin = "netstat"
+		}
+		out, err := exec.CommandContext(ctx, netstatBin, "-rn", "-f", "inet").Output()
+		if err != nil {
+			return nil
+		}
+		parsed := parseDarwinDefaultRoutes(string(out))
+		darwinRouteCacheMu.Lock()
+		darwinRouteCache = parsed
+		darwinRouteCacheAt = time.Now()
+		darwinRouteCacheMu.Unlock()
+		return parsed
+	default:
 		return nil
 	}
-	raw, err := os.ReadFile("/proc/net/route")
-	if err != nil {
-		return nil
-	}
-	return parseLinuxDefaultRoutes(string(raw))
 }
 
 func inspectNetworkInterfaces() (list []NetworkInterfaceInfo, primaryDefault string, physicalIPv4Count int, err error) {
@@ -163,11 +242,14 @@ func inspectNetworkInterfaces() (list []NetworkInterfaceInfo, primaryDefault str
 			info.Gateway = dr.Gateway
 		}
 		if addrs, aErr := iface.Addrs(); aErr == nil {
+			seenSubnet := map[string]bool{}
 			for _, addr := range addrs {
 				var ip net.IP
+				var ipNet *net.IPNet
 				switch v := addr.(type) {
 				case *net.IPNet:
 					ip = v.IP
+					ipNet = v
 				case *net.IPAddr:
 					ip = v.IP
 				}
@@ -175,7 +257,22 @@ func inspectNetworkInterfaces() (list []NetworkInterfaceInfo, primaryDefault str
 					continue
 				}
 				if v4 := ip.To4(); v4 != nil {
+					if v4.IsLinkLocalUnicast() {
+						continue
+					}
 					info.IPv4 = append(info.IPv4, v4.String())
+					if ipNet != nil && !v4.IsLoopback() {
+						ones, bits := ipNet.Mask.Size()
+						if bits == 32 && ones > 0 && ones < 32 {
+							if a4, ok := netip.AddrFromSlice(v4); ok {
+								cidr := netip.PrefixFrom(a4, ones).Masked().String()
+								if !seenSubnet[cidr] {
+									seenSubnet[cidr] = true
+									info.IPv4Subnets = append(info.IPv4Subnets, cidr)
+								}
+							}
+						}
+					}
 				} else if ip.To16() != nil && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() {
 					info.IPv6 = append(info.IPv6, ip.String())
 				}
@@ -232,6 +329,99 @@ func inspectNetworkInterfaces() (list []NetworkInterfaceInfo, primaryDefault str
 		return out[i].Name < out[j].Name
 	})
 	return out, primaryDefault, physicalIPv4Count, nil
+}
+
+type multiNICResolution struct {
+	EffectiveDefault string
+	MultiNIC         bool
+	AutoPinned       bool
+	FellBack         bool
+	SecondarySubnets []sbcfg.InterfaceDirectSubnet
+}
+
+var tailscaleCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func shouldSkipSecondarySubnetInterface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" || low == "lo" {
+		return true
+	}
+	for _, pfx := range []string{
+		"prismray", "tailscale", "utun", "tun", "awdl", "llw", "anpi", "gif", "stf", "pktap", "xhc",
+	} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveEffectiveMultiNICRouting resolves the active outbound interface on Linux/macOS hosts:
+//  1. If the user explicitly pinned an interface, verify it is currently UP with an IP; if it
+//     went offline (e.g. Ethernet unplugged), gracefully fail over to primaryDefault (or Auto).
+//  2. If the user left default_interface empty on a multi-NIC host (2+ active physical IPv4 NICs),
+//     auto-pin to primaryDefault so sing-box outbound dials never drift onto a secondary NIC.
+//  3. Whenever an effective default interface is pinned, collect distinct connected IPv4 subnets
+//     of every other UP interface (secondary physical LANs, ZeroTier, etc.) so compiler.go can
+//     route those local subnets out their own bind_interface direct outbound under TUN mode.
+func resolveEffectiveMultiNICRouting(configuredDefault string, ifaces []NetworkInterfaceInfo, primaryDefault string, physCount int) multiNICResolution {
+	configured := strings.TrimSpace(configuredDefault)
+	primary := strings.TrimSpace(primaryDefault)
+	res := multiNICResolution{
+		MultiNIC: physCount >= 2,
+	}
+
+	byName := make(map[string]NetworkInterfaceInfo, len(ifaces))
+	for _, it := range ifaces {
+		byName[it.Name] = it
+	}
+
+	if configured != "" {
+		if it, ok := byName[configured]; ok && it.Up && !it.Loopback && (len(it.IPv4) > 0 || len(it.IPv6) > 0) {
+			res.EffectiveDefault = configured
+		} else {
+			res.FellBack = true
+			res.EffectiveDefault = primary
+		}
+	} else if res.MultiNIC && primary != "" {
+		res.EffectiveDefault = primary
+		res.AutoPinned = true
+	}
+
+	if res.EffectiveDefault == "" {
+		return res
+	}
+
+	claimedSubnets := map[string]bool{}
+	if primaryInfo, ok := byName[res.EffectiveDefault]; ok {
+		for _, c := range primaryInfo.IPv4Subnets {
+			claimedSubnets[c] = true
+		}
+	}
+	for _, it := range ifaces {
+		if !it.Up || it.Loopback || it.Name == res.EffectiveDefault || shouldSkipSecondarySubnetInterface(it.Name) {
+			continue
+		}
+		var cidrs []string
+		for _, raw := range it.IPv4Subnets {
+			if claimedSubnets[raw] {
+				continue
+			}
+			pfx, err := netip.ParsePrefix(raw)
+			if err != nil || !pfx.Addr().Is4() || tailscaleCGNATPrefix.Overlaps(pfx) {
+				continue
+			}
+			claimedSubnets[raw] = true
+			cidrs = append(cidrs, raw)
+		}
+		if len(cidrs) > 0 {
+			res.SecondarySubnets = append(res.SecondarySubnets, sbcfg.InterfaceDirectSubnet{
+				Interface: it.Name,
+				CIDRs:     cidrs,
+			})
+		}
+	}
+	return res
 }
 
 func (s *Server) handleNetworkInterfaces(w http.ResponseWriter, r *http.Request) {

@@ -569,4 +569,68 @@ func TestRouterModeSwitchingSilentRestoreAndCommonRulesSeed(t *testing.T) {
 	if _, leakedVersion := authSt["app_version"]; leakedVersion {
 		t.Fatalf("expected locked /api/auth/status not to leak app_version, got %+v", authSt)
 	}
+
+	// 9. Cross-platform multi-NIC detection: macOS netstat default-route parsing, virtual interface
+	// filtering (awdl/anpi/llw/bridge/lo0), smart auto-pinning, offline fallback, and distinct
+	// secondary LAN + ZeroTier subnet preservation.
+	darwinNetstat := strings.Join([]string{
+		"Routing tables",
+		"",
+		"Internet:",
+		"Destination        Gateway            Flags               Netif Expire",
+		"default            192.168.1.1        UGScg                 en7",
+		"default            192.168.10.1       UGScIg                en0",
+		"127                127.0.0.1          UCS                   lo0",
+	}, "\n")
+	darwinRoutes := parseDarwinDefaultRoutes(darwinNetstat)
+	if r, ok := darwinRoutes["en7"]; !ok || r.Gateway != "192.168.1.1" || r.Metric >= 1000 {
+		t.Fatalf("expected en7 as global primary darwin default route, got %+v", darwinRoutes)
+	}
+	if r, ok := darwinRoutes["en0"]; !ok || r.Gateway != "192.168.10.1" || r.Metric < 1000 {
+		t.Fatalf("expected en0 as ifscope secondary darwin default route, got %+v", darwinRoutes)
+	}
+	for _, virt := range []string{"awdl0", "llw0", "anpi0", "ap1", "bridge0", "lo0", "utun4", "tailscale0", "ztdiyvnw5v"} {
+		if !isVirtualInterfaceName(virt) {
+			t.Fatalf("expected %q classified as virtual interface", virt)
+		}
+	}
+	for _, phys := range []string{"en0", "en7", "enp4s0", "eno1", "wlp3s0", "eth0"} {
+		if isVirtualInterfaceName(phys) {
+			t.Fatalf("expected %q classified as physical interface", phys)
+		}
+	}
+
+	mockIfaces := []NetworkInterfaceInfo{
+		{Name: "enp4s0", Up: true, IPv4: []string{"192.168.8.10"}, IPv4Subnets: []string{"192.168.8.0/24"}, HasDefaultRoute: true, DefaultRouteMetric: 101, IsPrimaryDefault: true},
+		{Name: "eno1", Up: true, IPv4: []string{"192.168.10.10"}, IPv4Subnets: []string{"192.168.10.0/24"}, HasDefaultRoute: true, DefaultRouteMetric: 200},
+		{Name: "wlp3s0", Up: true, IPv4: []string{"192.168.8.20"}, IPv4Subnets: []string{"192.168.8.0/24"}},
+		{Name: "ztdiyvnw5v", Up: true, IsVirtual: true, IPv4: []string{"10.240.165.237"}, IPv4Subnets: []string{"10.240.165.0/24"}},
+		{Name: "tailscale0", Up: true, IsVirtual: true, IPv4: []string{"100.67.60.126"}, IPv4Subnets: []string{"100.64.0.0/10"}},
+	}
+
+	autoRes := resolveEffectiveMultiNICRouting("", mockIfaces, "enp4s0", 2)
+	if !autoRes.MultiNIC || !autoRes.AutoPinned || autoRes.FellBack || autoRes.EffectiveDefault != "enp4s0" {
+		t.Fatalf("unexpected auto-pin multi-NIC resolution: %+v", autoRes)
+	}
+	if len(autoRes.SecondarySubnets) != 2 {
+		t.Fatalf("expected 2 distinct secondary subnets (eno1 + ztdiyvnw5v, excluding same-subnet wlp3s0 and tailscale0), got %+v", autoRes.SecondarySubnets)
+	}
+	if autoRes.SecondarySubnets[0].Interface != "eno1" || autoRes.SecondarySubnets[0].CIDRs[0] != "192.168.10.0/24" {
+		t.Fatalf("unexpected first secondary subnet: %+v", autoRes.SecondarySubnets[0])
+	}
+	if autoRes.SecondarySubnets[1].Interface != "ztdiyvnw5v" || autoRes.SecondarySubnets[1].CIDRs[0] != "10.240.165.0/24" {
+		t.Fatalf("unexpected second secondary subnet: %+v", autoRes.SecondarySubnets[1])
+	}
+
+	// Offline pinned NIC gracefully fails over to active primary default route.
+	fbRes := resolveEffectiveMultiNICRouting("eth-unplugged", mockIfaces, "enp4s0", 2)
+	if !fbRes.FellBack || fbRes.EffectiveDefault != "enp4s0" {
+		t.Fatalf("expected offline pinned NIC to fail over to enp4s0, got %+v", fbRes)
+	}
+
+	// Single-NIC host with empty default_interface stays unpinned (dynamic roaming).
+	singleRes := resolveEffectiveMultiNICRouting("", mockIfaces[:1], "enp4s0", 1)
+	if singleRes.MultiNIC || singleRes.AutoPinned || singleRes.EffectiveDefault != "" {
+		t.Fatalf("expected single-NIC host to remain auto_detect_interface, got %+v", singleRes)
+	}
 }

@@ -66,6 +66,7 @@ type ApplyInput struct {
 	MixedListen         string
 	MixedPort           int
 	DefaultInterface    string
+	SecondaryNICSubnets []sbcfg.InterfaceDirectSubnet
 	TProxyListen        string
 	TProxyPort          int
 	RouterTUNStack      string
@@ -657,6 +658,7 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		MixedListen:           in.MixedListen,
 		MixedPort:             in.MixedPort,
 		DefaultInterface:      in.DefaultInterface,
+		SecondaryNICSubnets:   in.SecondaryNICSubnets,
 		TProxyListen:          in.TProxyListen,
 		TProxyPort:            in.TProxyPort,
 		RouterTUNStack:        in.RouterTUNStack,

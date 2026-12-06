@@ -2453,11 +2453,18 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                             </Select>
                           </div>
                         </div>
-                        {status?.multi_nic_detected && !(settingsDraft.sing_box.default_interface || "").trim() ? (
+                        {status?.default_interface_fallback ? (
                           <p className="rounded-[6px] border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 dark:text-amber-200">
+                            {tr("settings.multiNicFallbackWarning", {
+                              configured: (settingsDraft.sing_box.default_interface || "").trim(),
+                              effective: status.effective_default_interface || "auto",
+                            })}
+                          </p>
+                        ) : status?.multi_nic_detected && !(settingsDraft.sing_box.default_interface || "").trim() ? (
+                          <p className="rounded-[6px] border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-emerald-800 dark:text-emerald-200">
                             {tr("settings.multiNicWarning", {
                               count: status.physical_ipv4_count || 2,
-                              primary: status.primary_default_interface || "auto",
+                              primary: status.effective_default_interface || status.primary_default_interface || "auto",
                             })}
                           </p>
                         ) : null}
@@ -3905,6 +3912,66 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   onCheckedChange={(checked) => void handleToggleAllowLanFetch(checked)}
                 />
               </div>
+
+              {!isAndroid && !routerTProxySupported && settingsDraft ? (
+                <div className="space-y-2 rounded-[10px] border border-border bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                      <Network className="h-4 w-4 text-primary" aria-hidden="true" />
+                      <span>{tr("settings.outboundInterfaceQuickLabel")}</span>
+                    </div>
+                    <div className="w-full sm:w-72">
+                      <Select
+                        size="sm"
+                        aria-label={tr("settings.defaultInterface")}
+                        disabled={savingSettings}
+                        value={(settingsDraft.sing_box.default_interface || "").trim()}
+                        onChange={(e) => void handleQuickDefaultInterfaceChange(e.target.value)}
+                      >
+                        <option value="">
+                          {tr("settings.interfaceAutoDetect")}
+                          {status?.primary_default_interface
+                            ? ` (${tr("settings.primaryDefaultRouteTag")}: ${status.primary_default_interface})`
+                            : ""}
+                        </option>
+                        {networkInterfaces
+                          .filter((nic) => !nic.loopback && (!nic.is_virtual || nic.name === (settingsDraft.sing_box.default_interface || "").trim()))
+                          .map((nic) => {
+                            const addrLabel =
+                              (nic.ipv4 && nic.ipv4[0]) || (nic.ipv6 && nic.ipv6[0]) || "no IP";
+                            const routeTag = nic.is_primary_default
+                              ? ` [${tr("settings.primaryDefaultRouteTag")}]`
+                              : nic.has_default_route
+                                ? " [gw]"
+                                : "";
+                            return (
+                              <option key={`sec-iface-${nic.name}`} value={nic.name}>
+                                {nic.name} · {addrLabel}
+                                {routeTag}
+                                {nic.up ? "" : " (DOWN)"}
+                              </option>
+                            );
+                          })}
+                      </Select>
+                    </div>
+                  </div>
+                  {status?.default_interface_fallback ? (
+                    <p className="rounded-[6px] border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800 dark:text-amber-200">
+                      {tr("settings.multiNicFallbackWarning", {
+                        configured: (settingsDraft.sing_box.default_interface || "").trim(),
+                        effective: status.effective_default_interface || "auto",
+                      })}
+                    </p>
+                  ) : status?.multi_nic_detected && !(settingsDraft.sing_box.default_interface || "").trim() ? (
+                    <p className="rounded-[6px] border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-emerald-800 dark:text-emerald-200">
+                      {tr("settings.multiNicWarning", {
+                        count: status.physical_ipv4_count || 2,
+                        primary: status.effective_default_interface || status.primary_default_interface || "auto",
+                      })}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
 
               {!isAndroid &&
               (tunState?.privilege?.os === "darwin" || tunState?.privilege?.os === "linux") ? (

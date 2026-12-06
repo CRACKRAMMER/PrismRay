@@ -2662,22 +2662,47 @@ func TestCompileRouterTUNStacksAndProxyServerLocalDNSWithoutFakeIP(t *testing.T)
 		}
 	}
 
-	// 3. Linux multi-NIC Desktop TUN relaxes strict_route to prevent killing secondary physical NIC connections.
-	if runtime.GOOS == "linux" {
+	// 3. Multi-NIC Desktop TUN relaxes strict_route, binds distinct secondary LAN / ZeroTier subnets
+	// to dedicated bind_interface direct outbounds, and answers RFC 6761 .invalid queries locally.
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		multiOut, mErr := Compile(CompileInput{
-			Nodes:        []*config.Node{node},
-			Routing:      ruleset.DefaultRoutingProfile(),
-			ActiveNodeID: node.ID,
-			MixedPort:    10808,
-			EnableTUN:    true,
-			TUNStack:     "mixed",
-			MultiNIC:     true,
+			Nodes:            []*config.Node{node},
+			Routing:          ruleset.DefaultRoutingProfile(),
+			ActiveNodeID:     node.ID,
+			MixedPort:        10808,
+			DefaultInterface: "enp4s0",
+			SecondaryNICSubnets: []InterfaceDirectSubnet{
+				{Interface: "eno1", CIDRs: []string{"192.168.10.0/24"}},
+				{Interface: "ztdiyvnw5v", CIDRs: []string{"10.240.165.0/24"}},
+			},
+			EnableTUN: true,
+			TUNStack:  "mixed",
+			MultiNIC:  true,
 		})
 		if mErr != nil {
 			t.Fatalf("Compile(multi-NIC TUN) failed: %v", mErr)
 		}
-		if !strings.Contains(string(multiOut.Raw), `"strict_route": false`) {
-			t.Fatalf("expected strict_route:false on Linux multi-NIC TUN, got:\n%s", string(multiOut.Raw))
+		rawMulti := string(multiOut.Raw)
+		if !strings.Contains(rawMulti, `"strict_route": false`) {
+			t.Fatalf("expected strict_route:false on multi-NIC TUN, got:\n%s", rawMulti)
+		}
+		if !strings.Contains(rawMulti, `"tag": "direct-if-eno1"`) || !strings.Contains(rawMulti, `"bind_interface": "eno1"`) {
+			t.Fatalf("expected dedicated direct-if-eno1 outbound, got:\n%s", rawMulti)
+		}
+		if !strings.Contains(rawMulti, `"tag": "direct-if-ztdiyvnw5v"`) || !strings.Contains(rawMulti, `"10.240.165.0/24"`) {
+			t.Fatalf("expected dedicated direct-if-ztdiyvnw5v outbound & subnet rule, got:\n%s", rawMulti)
+		}
+		if !strings.Contains(rawMulti, `"rcode": "NXDOMAIN"`) || !strings.Contains(rawMulti, `"invalid"`) {
+			t.Fatalf("expected RFC 6761 .invalid local NXDOMAIN DNS rule, got:\n%s", rawMulti)
+		}
+		if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+			cfgPath := filepath.Join(t.TempDir(), "multi-nic-secondary-direct.json")
+			if err := os.WriteFile(cfgPath, multiOut.Raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+				t.Fatalf("sing-box check (multi-nic-secondary-direct) failed: %v\n%s", err, output)
+			}
 		}
 	}
 }

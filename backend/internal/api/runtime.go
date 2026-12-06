@@ -642,9 +642,23 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		_ = os.MkdirAll(tsStateDir, 0o700)
 	}
 	multiNIC := false
-	if !androidMode && runtime.GOOS == "linux" {
-		if _, _, physCount, nErr := inspectNetworkInterfaces(); nErr == nil && (physCount >= 2 || defaultInterface != "") {
-			multiNIC = true
+	effectiveDefaultInterface := defaultInterface
+	var secondaryNICSubnets []sbcfg.InterfaceDirectSubnet
+	if !androidMode && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if ifaces, primaryDefault, physCount, nErr := inspectNetworkInterfaces(); nErr == nil {
+			resolved := resolveEffectiveMultiNICRouting(defaultInterface, ifaces, primaryDefault, physCount)
+			multiNIC = resolved.MultiNIC || resolved.EffectiveDefault != ""
+			effectiveDefaultInterface = resolved.EffectiveDefault
+			secondaryNICSubnets = resolved.SecondarySubnets
+			if resolved.FellBack {
+				if resolved.EffectiveDefault != "" {
+					orch.AppendLog("system", "warn", fmt.Sprintf("configured default_interface %q is offline; automatically failing over to active primary interface %q", defaultInterface, resolved.EffectiveDefault))
+				} else {
+					orch.AppendLog("system", "warn", fmt.Sprintf("configured default_interface %q is offline; falling back to auto_detect_interface", defaultInterface))
+				}
+			} else if resolved.AutoPinned {
+				orch.AppendLog("system", "info", fmt.Sprintf("multi-NIC detected (%d active physical IPv4 interfaces); auto-pinning outbound default_interface to primary route %q", physCount, resolved.EffectiveDefault))
+			}
 		}
 	}
 	in := orchestrator.ApplyInput{
@@ -657,7 +671,8 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		ActiveGroupID:       activeGroupID,
 		MixedListen:         mixedListen,
 		MixedPort:           mixedPort,
-		DefaultInterface:    defaultInterface,
+		DefaultInterface:    effectiveDefaultInterface,
+		SecondaryNICSubnets: secondaryNICSubnets,
 		TProxyListen:        tproxyListen,
 		TProxyPort:          tproxyPort,
 		RouterTUNStack:      routerTUNStack,
