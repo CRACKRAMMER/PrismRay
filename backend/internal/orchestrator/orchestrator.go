@@ -2152,7 +2152,7 @@ func (o *Orchestrator) startProcessWithSudoHook(core, bin string, args []string,
 	pwBuf := make([]byte, len(password)+1)
 	copy(pwBuf, password)
 	pwBuf[len(password)] = '\n'
-	sudoArgs := append([]string{"-S", "-p", "", bin}, args...)
+	sudoArgs := append([]string{"-S", "-k", "-p", "", "--", bin}, args...)
 	proc, err := spawnCmd(core, "sudo", sudoArgs, pwBuf, onLine)
 	for i := range pwBuf {
 		pwBuf[i] = 0
@@ -2386,7 +2386,7 @@ func sudoKill(password []byte, sig string, pid int) {
 	// Terminate both the process group (-pid) and any child sing-box spawned under sudo/env
 	// so elevated sing-box never leaks as an orphaned root daemon.
 	script := fmt.Sprintf("pkill %s -P %d 2>/dev/null || true; kill %s -- -%d %d 2>/dev/null || true", sig, pid, sig, pid, pid)
-	cmd := exec.Command("sudo", "-S", "-p", "", "/bin/sh", "-c", script)
+	cmd := exec.Command("sudo", "-S", "-k", "-p", "", "--", "/bin/sh", "-c", script)
 	cmd.Stdin = bytes.NewReader(buf)
 	_ = cmd.Run()
 	for i := range buf {

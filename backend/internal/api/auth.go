@@ -603,12 +603,19 @@ func (s *Server) handleSudoCache(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sudo password is required", http.StatusBadRequest)
 		return
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
+		pwBuf := make([]byte, len(req.Password)+1)
+		copy(pwBuf, req.Password)
+		pwBuf[len(req.Password)] = '\n'
 		cmd := exec.CommandContext(ctx, "sudo", "-S", "-k", "-p", "", "-v")
-		cmd.Stdin = bytes.NewBufferString(req.Password + "\n")
-		if err := cmd.Run(); err != nil {
+		cmd.Stdin = bytes.NewReader(pwBuf)
+		err := cmd.Run()
+		for i := range pwBuf {
+			pwBuf[i] = 0
+		}
+		if err != nil {
 			http.Error(w, "sudo 密码验证失败", http.StatusUnauthorized)
 			return
 		}

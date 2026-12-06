@@ -12,7 +12,7 @@ PrismRay 的所有重要变更均记录于此文件。
 - **OpenWrt 路由器透明代理与低内存深度优化**：完整支持路由器无桌面模式下 `tproxy` / `tun-system` / `tun-gvisor` / `tun-mixed`（`prismray0`）实时切换、`.1–.99` 精准 CIDR 局域网源地址绕过、Fail-Open `dnsmasq -> :1053` 真实 IP 分流（路由器端强制关闭 FakeIP）、`mtkhnat` 硬件加速管理、`sing-box` 崩溃/OOM 自动回退看门狗，以及面向 512 MiB 闪存机型的内存优化（SQLite `cache_size=-1024` / `mmap_size=0`、精简日志缓冲、默认构建剔除 `with_gvisor` 并收紧 `GOMEMLIMIT`/`GOGC`），配套可复用脚本 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 与 [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)。
 - **虚拟组网共存与安全纵深加固**：新增 IPv4/IPv6 双栈 `PRISMRAY_VPN_GUARD` 防火墙隔离规则，防止内网免密 Mixed 代理端口暴露给 `tailscale0` / `zt+` 虚拟网卡；放行 UDP `41641` / `9993` P2P 打洞流量；统一桌面端、Android 与 Web 端锁屏/退出登录语义——锁定或退出后立即拦截 `/api/nodes` 等敏感接口（`401/423`）并断开 WebSocket 推送，同时**保持代理内核与透明代理持续在线不断流**（锁屏页展示 `proxy_running` 在线徽章）；新增可选无人值守开机自解（`.appliance.key`）、严格纯代理订阅拉取与 SSRF/IPv4 映射 IPv6 回环防护。
 - **界面重构与可视化分流预设**：全新响应式顶部 Hero 工具栏与右对齐连接按钮、侧边栏/顶栏一键锁屏入口、概览行内四模式引擎切换器与设置四卡片引擎面板、6 套精选可视化分流预设（AI 服务、开发者平台、Telegram、Google、国内直连、私有/局域网直连）、修复跨标签页锚点跳转，并根据宿主运行环境动态隐藏不支持的系统代理或桌面 TUN 选项。
-- **Android VPN 与稳定性增强**：新增常驻通知栏开关与主流 OEM 后台保活指引、运行时 IPC 安全加固、WebSocket Query Token 仅限未锁屏 WS 端点校验，以及无桌面环境启动时跳过不支持的系统代理恢复流程。
+- **跨平台桌面端与 Android VPN 体验打磨**：为 macOS 内核 `utun` 透明代理补齐管理员 `sudo` 实时验密弹窗与安全设置加密凭证管理（禁用不安全的 `setuid root` 且避免密码透传子进程）；修复 Linux 桌面端 `.desktop` 快捷方式被历史 `NoDisplay=true` 残留覆盖隐藏的问题并为 `.deb`/`.rpm` 绑定标准桌面模板；Android 端新增常驻通知栏开关与主流 OEM 后台保活指引、运行时 IPC 安全加固与无桌面环境启动恢复优化。
 
 ## [1.1.0] - 2026-11-28
 

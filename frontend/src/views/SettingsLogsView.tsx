@@ -82,6 +82,7 @@ import { ColorWheelPicker } from "../components/ColorWheelPicker.tsx";
 import { DurationInput } from "../components/DurationInput.tsx";
 import { AppUpdateCard } from "../components/AppUpdateCard.tsx";
 import { HelpTip } from "../components/HelpTip.tsx";
+import { SudoPasswordModal } from "../components/SudoPasswordModal.tsx";
 import { type ListenerExitValue, NodeMultiSelectDropdown } from "../components/NodeMultiSelectDropdown.tsx";
 import { RoutingQrModal } from "../components/RoutingQrModal.tsx";
 import { SectionAnchorBar, scrollToAnchorElement } from "../components/SectionAnchorBar.tsx";
@@ -895,6 +896,20 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   };
 
   const [authorizingDesktopTProxy, setAuthorizingDesktopTProxy] = useState(false);
+  const [sudoModalOpen, setSudoModalOpen] = useState(false);
+  const [clearingSudo, setClearingSudo] = useState(false);
+  const handleClearCachedSudo = async () => {
+    setClearingSudo(true);
+    try {
+      await api.clearSudo();
+      await refreshAll();
+      notify(tr("settings.sudoCleared"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+    } finally {
+      setClearingSudo(false);
+    }
+  };
   const handleAuthorizeDesktopTProxy = async () => {
     setAuthorizingDesktopTProxy(true);
     try {
@@ -3891,22 +3906,63 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 />
               </div>
 
+              {!isAndroid &&
+              (tunState?.privilege?.os === "darwin" || tunState?.privilege?.os === "linux") ? (
+                <div className="space-y-2.5 rounded-[10px] border border-border bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <KeyRound className="h-4 w-4 text-primary" aria-hidden="true" />
+                      <span className="font-semibold text-foreground">{tr("settings.sudoCacheTitle")}</span>
+                    </div>
+                    <span
+                      className={[
+                        "badge-radius border px-2 py-0.5 text-[10px] font-medium",
+                        tunState?.sudo_cached
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-border bg-muted text-muted-foreground",
+                      ].join(" ")}
+                    >
+                      {tunState?.sudo_cached
+                        ? tr("settings.sudoCachedBadge")
+                        : tr("settings.sudoNotCachedBadge")}
+                    </span>
+                  </div>
+                  <p className="text-[11px] leading-snug text-muted-foreground">
+                    {tunState?.privilege?.os === "darwin"
+                      ? tr("settings.sudoCacheDescDarwin")
+                      : tr("settings.sudoCacheDescLinux")}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant={tunState?.privilege?.os === "darwin" && !tunState?.sudo_cached ? "default" : "outline"}
+                      size="sm"
+                      onClick={() => setSudoModalOpen(true)}
+                    >
+                      <KeyRound className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                      {tunState?.sudo_cached ? tr("settings.updateSudo") : tr("settings.cacheSudo")}
+                    </Button>
+                    {tunState?.sudo_cached ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={clearingSudo}
+                        onClick={() => void handleClearCachedSudo()}
+                      >
+                        <ShieldAlert className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                        {tr("settings.clearSudo")}
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+
               <div className="flex flex-wrap items-center gap-2 border-t pt-3">
                 <Button type="button" variant="outline" size="sm" onClick={() => void handleOpenCompiledConfig()}>
                   <Code2 className="mr-1.5 h-4 w-4 text-primary" aria-hidden="true" />
                   {tr("settings.viewCompiledConfig")}
                 </Button>
-                {tunState?.sudo_cached ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void api.clearSudo().then(refreshAll)}
-                  >
-                    <ShieldAlert className="mr-1.5 h-4 w-4" aria-hidden="true" />
-                    {tr("settings.clearSudo")}
-                  </Button>
-                ) : null}
                 {authStatus?.authentication ? (
                   <>
                     <Button type="button" variant="outline" size="sm" onClick={() => void handleLockOrLogout(false)}>
@@ -4399,6 +4455,15 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
           </div>
         </div>
       </ModalDialog>
+      <SudoPasswordModal
+        open={sudoModalOpen}
+        onClose={() => setSudoModalOpen(false)}
+        os={tunState?.privilege?.os}
+        sudoCached={Boolean(tunState?.sudo_cached)}
+        onSuccess={async () => {
+          await refreshAll();
+        }}
+      />
     </div>
   );
 }

@@ -145,7 +145,7 @@ func (m *Manager) StartWithPassword(binary, path string, b, password []byte) err
 	var credentialInput []byte
 	var stdinPipe io.WriteCloser
 	if len(password) > 0 {
-		cmd = exec.Command("sudo", "-S", "-p", "", "--", binary, "run", "-c", path)
+		cmd = exec.Command("sudo", "-S", "-k", "-p", "", "--", binary, "run", "-c", path)
 		credentialInput = append(append([]byte(nil), password...), '\n')
 		var pErr error
 		stdinPipe, pErr = cmd.StdinPipe()

@@ -173,7 +173,7 @@ func runPrivilegedCmd(ctx context.Context, sudoPassword []byte, argv ...string) 
 	if os.Geteuid() == 0 || len(sudoPassword) == 0 {
 		return exec.CommandContext(ctx, argv[0], argv[1:]...).Run()
 	}
-	cmd := exec.CommandContext(ctx, "sudo", append([]string{"-S", "-p", ""}, argv...)...)
+	cmd := exec.CommandContext(ctx, "sudo", append([]string{"-S", "-k", "-p", "", "--"}, argv...)...)
 	buf := make([]byte, len(sudoPassword)+1)
 	copy(buf, sudoPassword)
 	buf[len(sudoPassword)] = '\n'

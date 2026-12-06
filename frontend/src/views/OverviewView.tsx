@@ -9,6 +9,7 @@ import {
   ChevronDown,
   Copy,
   Globe,
+  KeyRound,
   Network,
   Power,
   RefreshCw,
@@ -39,6 +40,7 @@ import {
 import { formatBytes, formatHostPort, formatRate } from "../lib/helpers.ts";
 import { useAppStore, useTrafficTelemetry } from "../store/appStore.ts";
 import { ProfileSwitcher } from "../components/ProfileSwitcher.tsx";
+import { SudoPasswordModal } from "../components/SudoPasswordModal.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card.tsx";
 import { Select } from "../components/ui/select.tsx";
@@ -528,6 +530,24 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
   const currentMode = routing?.mode || status?.mode || "rule";
   const currentWebRTC = routing?.webrtc_mode || "block";
 
+  const [sudoModalOpen, setSudoModalOpen] = useState(false);
+  const [pendingTunEnableAfterSudo, setPendingTunEnableAfterSudo] = useState(false);
+
+  const handleToggleTunWithPrivilege = (checked: boolean) => {
+    if (
+      checked &&
+      !isAndroid &&
+      tunState?.privilege?.os === "darwin" &&
+      !tunState.privilege.ready_without_password &&
+      !tunState.sudo_cached
+    ) {
+      setPendingTunEnableAfterSudo(true);
+      setSudoModalOpen(true);
+      return;
+    }
+    void toggleTUN(checked);
+  };
+
   const handleAuthorizeTun = async () => {
     setAuthorizing(true);
     try {
@@ -1012,7 +1032,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                   aria-label={tr("overview.tunVpn")}
                   checked={tunUnsupported ? false : isTunActive}
                   disabled={busy || tunUnsupported}
-                  onCheckedChange={(checked) => void toggleTUN(checked)}
+                  onCheckedChange={(checked) => handleToggleTunWithPrivilege(checked)}
                 />
               </div>
             </CardHeader>
@@ -1051,8 +1071,44 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     );
                   })}
                 </div>
-                {(tunState?.privilege?.os === "linux" || tunState?.privilege?.os === "darwin") &&
-                !tunState.privilege.ready_without_password ? (
+                {tunState?.privilege?.os === "darwin" && !tunState.privilege.ready_without_password ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {tunState.sudo_cached ? (
+                      <span className="inline-flex items-center gap-1 badge-radius border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                        <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                        {tr("overview.sudoCachedBadge")}
+                      </span>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={authorizing}
+                        onClick={() => {
+                          setPendingTunEnableAfterSudo(false);
+                          setSudoModalOpen(true);
+                        }}
+                      >
+                        <KeyRound className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                        {tr("overview.authorizeSudoMac")}
+                      </Button>
+                    )}
+                    {tunState.privilege.can_pkexec ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={authorizing}
+                        onClick={() => void handleAuthorizeTun()}
+                      >
+                        <ShieldAlert className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                        {tr("overview.revokeLegacySetuid")}
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : tunState?.privilege?.os === "linux" &&
+                  !tunState.privilege.ready_without_password &&
+                  !tunState.sudo_cached ? (
                   <Button
                     type="button"
                     variant="outline"
@@ -1896,6 +1952,24 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       </Card>
         );
       })()}
+      <SudoPasswordModal
+        open={sudoModalOpen}
+        onClose={() => {
+          setSudoModalOpen(false);
+          setPendingTunEnableAfterSudo(false);
+        }}
+        os={tunState?.privilege?.os}
+        sudoCached={Boolean(tunState?.sudo_cached)}
+        autoEnableTun={pendingTunEnableAfterSudo}
+        onSuccess={async () => {
+          const shouldEnableTun = pendingTunEnableAfterSudo;
+          setPendingTunEnableAfterSudo(false);
+          await refreshAll();
+          if (shouldEnableTun) {
+            await toggleTUN(true);
+          }
+        }}
+      />
     </div>
   );
 }

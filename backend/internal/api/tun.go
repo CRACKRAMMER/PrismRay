@@ -288,7 +288,7 @@ func (s *Server) handleTUN(w http.ResponseWriter, r *http.Request) {
 		if !priv.ReadyWithoutPassword && len(s.effectiveSudoPassword()) == 0 {
 			switch runtime.GOOS {
 			case "darwin":
-				http.Error(w, "macOS 启用 TUN 前，请先点击授权管理员权限或缓存 sudo 密码", http.StatusPreconditionRequired)
+				http.Error(w, "macOS 启用 TUN 前，请先验证并缓存管理员 sudo 密码", http.StatusPreconditionRequired)
 			case "windows":
 				http.Error(w, "Windows 开启 TUN (Wintun) 需要管理员权限，请右键 PrismRay 选择「以管理员身份运行」", http.StatusPreconditionRequired)
 			default:
