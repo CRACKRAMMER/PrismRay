@@ -107,11 +107,14 @@ func TestDesktopLinuxTProxyNftRulesAndLifecycle(t *testing.T) {
 func TestDesktopLinuxUnifiedLanRelay4ModesAndIPv6Guard(t *testing.T) {
 	prevOpenWrt := isOpenWrtHostFn
 	prevTools := desktopTProxyToolsCheckFn
+	prevTunDev := routerTunDeviceCheckFn
 	isOpenWrtHostFn = func() bool { return false }
 	desktopTProxyToolsCheckFn = func() bool { return true }
+	routerTunDeviceCheckFn = func() bool { return true }
 	defer func() {
 		isOpenWrtHostFn = prevOpenWrt
 		desktopTProxyToolsCheckFn = prevTools
+		routerTunDeviceCheckFn = prevTunDev
 	}()
 
 	s := newDesktopTestServer(t)
