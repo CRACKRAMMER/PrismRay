@@ -146,8 +146,16 @@ func TestCompileAndCheckWithRealSingBox(t *testing.T) {
 				t.Fatalf("expected dual-stack TUN address under prefer_ipv4 for IPv6 leak capture, got %v", ib["address"])
 			}
 			excl, _ := ib["route_exclude_address"].([]any)
-			if len(excl) != 2 || excl[0] != "127.0.0.0/8" || excl[1] != "::1/128" {
-				t.Fatalf("expected dual-stack loopback route_exclude_address under prefer_ipv4, got %v", ib["route_exclude_address"])
+			exclSet := map[string]bool{}
+			for _, item := range excl {
+				if s, ok := item.(string); ok {
+					exclSet[s] = true
+				}
+			}
+			for _, want := range []string{"127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
+				if !exclSet[want] {
+					t.Fatalf("expected Desktop TUN route_exclude_address to include %s, got %v", want, ib["route_exclude_address"])
+				}
 			}
 			if runtime.GOOS == "linux" {
 				if ar, _ := ib["auto_redirect"].(bool); !ar {
@@ -1158,16 +1166,16 @@ func TestCompileDesktopTUNLanBroadcastExclude(t *testing.T) {
 	if excludeSet == nil {
 		t.Fatal("missing tun-in inbound in desktop TUN config")
 	}
-	for _, want := range []string{"127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"} {
+	for _, want := range []string{"127.0.0.0/8", "100.64.0.0/10", "fd7a:115c:a1e0::/48", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"} {
 		if !excludeSet[want] {
 			t.Fatalf("expected desktop TUN route_exclude_address to include %s, got %v", want, excludeSet)
 		}
 	}
-	// Private unicast ranges must stay inside Desktop TUN so router/Tailscale DNS (192.168.x.1,
-	// 10.x.x.1, 100.100.100.100:53) reaches hijack-dns instead of leaking/poisoning OS DNS.
-	for _, forbidden := range []string{"10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"} {
+	// RFC1918 LAN unicast ranges must stay inside Desktop TUN so router LAN DNS (192.168.x.1:53)
+	// reaches hijack-dns; external Tailscale (100.64.0.0/10) IS excluded so ts-input never drops MagicDNS replies.
+	for _, forbidden := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
 		if excludeSet[forbidden] {
-			t.Fatalf("desktop TUN route_exclude_address must not exclude %s (breaks hijack-dns for LAN/Tailscale DNS)", forbidden)
+			t.Fatalf("desktop TUN route_exclude_address must not exclude %s (breaks hijack-dns for LAN router DNS)", forbidden)
 		}
 	}
 
@@ -2342,8 +2350,8 @@ func TestDesktopIPv6HardeningAndRouterInbounds(t *testing.T) {
 		foundRuleIdx := false
 		for _, ib := range doc.Inbounds {
 			if ib["type"] == "tun" {
-				if idx, _ := ib["iproute2_rule_index"].(float64); int(idx) != 5260 {
-					t.Fatalf("expected Linux TUN iproute2_rule_index=5260, got %v", ib["iproute2_rule_index"])
+				if idx, _ := ib["iproute2_rule_index"].(float64); int(idx) != 5256 {
+					t.Fatalf("expected Linux TUN iproute2_rule_index=5256 (disjoint from Tailscale 5270), got %v", ib["iproute2_rule_index"])
 				}
 				foundRuleIdx = true
 			}
@@ -3075,5 +3083,194 @@ func TestParseLinuxTailscaleTable52Routes(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("index %d: expected %q, got %q (full=%v)", i, want[i], got[i], got)
 		}
+	}
+}
+
+func TestCompileLinuxTUNExternalTailscaleZeroTierAndParsers(t *testing.T) {
+	node := &config.Node{
+		ID:       "n1",
+		Name:     "HK-Node",
+		Protocol: config.ProtocolVLESS,
+		Address:  "203.0.113.20",
+		Port:     443,
+		UUID:     "11111111-2222-3333-4444-555555555555",
+	}
+	prof := ruleset.DefaultRoutingProfile()
+	prof.Mode = "rule"
+	prof.BlockAds = false
+	// Simulate boot-order race: SystemTailscale.Detected=false while BypassSystemTailscale=true.
+	out, err := Compile(CompileInput{
+		Nodes:                []*config.Node{node},
+		Routing:              prof,
+		ActiveNodeID:         node.ID,
+		MixedPort:            10808,
+		EnableTUN:            true,
+		TUNStack:             "mixed",
+		SystemTailscale:      &SystemTailscaleInfo{Detected: false, AdvertisedSubnets: []string{"10.99.0.0/16"}},
+		SystemZeroTier:       &SystemZeroTierInfo{Detected: true, Interfaces: []string{"ztabc12345"}, Subnets: []string{"10.200.165.0/24", "fd00:abcd::/48"}},
+		TUNExcludeInterfaces: []string{"docker0", "tailscale0", "virbr0", "ztabc12345"},
+	})
+	if err != nil {
+		t.Fatalf("Compile(TUN+TS+ZT) failed: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	inbounds, _ := doc["inbounds"].([]any)
+	var tunIn map[string]any
+	for _, raw := range inbounds {
+		if m, ok := raw.(map[string]any); ok && m["type"] == "tun" {
+			tunIn = m
+			break
+		}
+	}
+	if tunIn == nil {
+		t.Fatal("missing tun inbound")
+	}
+	excl := map[string]bool{}
+	for _, raw := range tunIn["route_exclude_address"].([]any) {
+		if s, ok := raw.(string); ok {
+			excl[s] = true
+		}
+	}
+	for _, want := range []string{"127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48", "10.99.0.0/16", "10.200.165.0/24", "fd00:abcd::/48"} {
+		if !excl[want] {
+			t.Fatalf("expected TUN route_exclude_address to include %s (even during boot race), got %v", want, excl)
+		}
+	}
+	if runtime.GOOS == "linux" {
+		if idx, _ := tunIn["iproute2_rule_index"].(float64); int(idx) != 5256 {
+			t.Fatalf("expected iproute2_rule_index=5256, got %v", tunIn["iproute2_rule_index"])
+		}
+		exIf, _ := tunIn["exclude_interface"].([]any)
+		if len(exIf) != 4 {
+			t.Fatalf("expected 4 exclude_interface entries on Linux, got %v", tunIn["exclude_interface"])
+		}
+	}
+
+	// Verify built-in Tailscale does NOT exclude 100.64.0.0/10 from TUN.
+	builtInOut, err := Compile(CompileInput{
+		Nodes:                []*config.Node{node},
+		Routing:              prof,
+		ActiveNodeID:         node.ID,
+		MixedPort:            10808,
+		EnableTUN:            true,
+		TUNStack:             "mixed",
+		Tailscale:            &ruleset.TailscaleConfig{Enabled: true, MagicDNS: true},
+		SystemZeroTier:       &SystemZeroTierInfo{},
+		TUNExcludeInterfaces: []string{},
+	})
+	if err != nil {
+		t.Fatalf("Compile(built-in TS) failed: %v", err)
+	}
+	if strings.Contains(string(builtInOut.Raw), `"route_exclude_address": [\n        "127.0.0.0/8",\n        "::1/128",\n        "100.64.0.0/10"`) {
+		t.Fatalf("built-in Tailscale must not exclude 100.64.0.0/10 from TUN")
+	}
+
+	// Verify mesh UDP 41641 / 9993 direct rules and ZeroTier subnet direct route exist.
+	rawStr := string(out.Raw)
+	for _, needle := range []string{`41641`, `9993`, `"zerotier-one"`, `"10.200.165.0/24"`} {
+		if !strings.Contains(rawStr, needle) {
+			t.Fatalf("expected compiled config to contain %s", needle)
+		}
+	}
+
+	// Verify systemd-resolved, tailscale status --json, and ZeroTier route parsers.
+	magic, doms := parseResolvectlTailscaleStatus("Link 5 (tailscale0)\n  DNS Servers: 100.100.100.100 fd7a:115c:a1e0::53\n  DNS Domain: ~tailnet-example.ts.net ~ts.net\n")
+	if !magic || len(doms) != 2 {
+		t.Fatalf("unexpected parseResolvectlTailscaleStatus result: magic=%v doms=%v", magic, doms)
+	}
+	jMagic, jDoms, jSubs := parseTailscaleStatusJSON(`{"MagicDNSSuffix":"tailnet-example.ts.net","Peer":{"p1":{"Online":true,"PrimaryRoutes":["10.50.0.0/16","fd12:3456::/48","0.0.0.0/0","100.64.0.0/10"]}}}`)
+	if !jMagic || len(jDoms) != 1 || jDoms[0] != "tailnet-example.ts.net" || len(jSubs) != 2 {
+		t.Fatalf("unexpected parseTailscaleStatusJSON: magic=%v doms=%v subs=%v", jMagic, jDoms, jSubs)
+	}
+	ztRoutes := parseInterfaceRouteSubnets("default via 10.200.165.1\n10.200.165.0/24 proto kernel scope link\n192.168.77.0/24 via 10.200.165.1\nfe80::/64 proto kernel\nfd42:1234::/48 via fe80::1\n")
+	if len(ztRoutes) != 3 {
+		t.Fatalf("expected 3 non-default non-linklocal ZeroTier routes, got %v", ztRoutes)
+	}
+
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		cfgPath := filepath.Join(t.TempDir(), "linux-tun-ts-zt.json")
+		if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check (linux-tun-ts-zt) failed: %v\n%s", err, output)
+		}
+	}
+}
+
+func TestCompileBlacklistCustomRuleDNSPriorityAndRuleSet(t *testing.T) {
+	node := &config.Node{
+		ID:       "n1",
+		Name:     "JP-Node",
+		Protocol: config.ProtocolVLESS,
+		Address:  "203.0.113.30",
+		Port:     443,
+		UUID:     "11111111-2222-3333-4444-555555555555",
+	}
+	prof := ruleset.DefaultRoutingProfile()
+	prof.Mode = "rule"
+	prof.RuleStrategy = "blacklist"
+	prof.BlacklistRuleSet = "gfw"
+	prof.BlockAds = false
+	prof.CustomRules = []ruleset.RoutingRule{
+		{ID: "r1", Name: "Proxy Gemini", Enabled: true, Domains: []string{"gemini.google.com"}, Outbound: "proxy"},
+		{ID: "r2", Name: "Direct Google", Enabled: true, DomainSuffix: []string{"google.com"}, Outbound: "direct"},
+		{ID: "r3", Name: "Proxy OpenAI RuleSet", Enabled: true, RuleSet: []string{"geosite-openai"}, Outbound: "proxy"},
+		{ID: "r4", Name: "Scoped SSH", Enabled: true, DomainSuffix: []string{"scoped.internal"}, Port: []int{22}, Outbound: "direct"},
+	}
+	customRS := append(ruleset.BuiltinRuleSets(""), ruleset.RuleSetSpec{
+		ID: "rs-openai", Tag: "geosite-openai", Format: "binary", SourceType: "remote", URL: "https://example.com/openai.srs", Enabled: true,
+	})
+	out, err := Compile(CompileInput{
+		Nodes:            []*config.Node{node},
+		Routing:          prof,
+		RuleSets:         customRS,
+		ActiveNodeID:     node.ID,
+		MixedPort:        10808,
+		ForceRemoteRules: true,
+		SystemZeroTier:   &SystemZeroTierInfo{},
+	})
+	if err != nil {
+		t.Fatalf("Compile(blacklist custom DNS) failed: %v", err)
+	}
+	var doc struct {
+		DNS struct {
+			Final string           `json:"final"`
+			Rules []map[string]any `json:"rules"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.DNS.Final != "local-dns" {
+		t.Fatalf("expected blacklist dns.final=local-dns, got %q", doc.DNS.Final)
+	}
+	geminiIdx, googleIdx, openaiIdx := -1, -1, -1
+	for i, r := range doc.DNS.Rules {
+		if doms, ok := r["domain"].([]any); ok && len(doms) == 1 && doms[0] == "gemini.google.com" && r["server"] == "remote-dns" {
+			geminiIdx = i
+		}
+		if sufs, ok := r["domain_suffix"].([]any); ok && len(sufs) == 1 && sufs[0] == "google.com" && r["server"] == "local-dns" {
+			googleIdx = i
+		}
+		if rs, ok := r["rule_set"].([]any); ok && len(rs) == 1 && rs[0] == "geosite-openai" && r["server"] == "remote-dns" {
+			openaiIdx = i
+		}
+		if sufs, ok := r["domain_suffix"].([]any); ok {
+			for _, s := range sufs {
+				if s == "scoped.internal" {
+					t.Fatalf("scoped port-22 custom rule leaked into global DNS rules: %+v", r)
+				}
+			}
+		}
+	}
+	if geminiIdx < 0 || googleIdx < 0 || geminiIdx >= googleIdx {
+		t.Fatalf("expected proxy rule gemini.google.com (%d) BEFORE direct rule google.com (%d) in DNS rules", geminiIdx, googleIdx)
+	}
+	if openaiIdx < 0 {
+		t.Fatalf("expected custom rule_set geosite-openai to emit remote-dns rule in blacklist mode")
 	}
 }

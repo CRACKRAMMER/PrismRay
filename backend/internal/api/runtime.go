@@ -652,6 +652,9 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 	multiNIC := false
 	effectiveDefaultInterface := defaultInterface
 	var secondaryNICSubnets []sbcfg.InterfaceDirectSubnet
+	var sysTSPtr *sbcfg.SystemTailscaleInfo
+	var sysZTPtr *sbcfg.SystemZeroTierInfo
+	var tunExcludeIfaces []string
 	if !androidMode && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 		if ifaces, primaryDefault, physCount, nErr := inspectNetworkInterfaces(); nErr == nil {
 			resolved := resolveEffectiveMultiNICRouting(defaultInterface, ifaces, primaryDefault, physCount)
@@ -669,6 +672,18 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 			}
 		}
 	}
+	if !androidMode {
+		if tsCfgPtr == nil && routing.BypassSystemTailscaleEnabled() {
+			tsInfo := sbcfg.DetectSystemTailscale()
+			sysTSPtr = &tsInfo
+		}
+		ztInfo := sbcfg.DetectSystemZeroTier()
+		sysZTPtr = &ztInfo
+		if enableTUN && runtime.GOOS == "linux" {
+			tunExcludeIfaces = sbcfg.DetectTUNExcludeInterfaces()
+		}
+	}
+	netTopologyFP := buildHostNetTopologyFingerprint(effectiveDefaultInterface, secondaryNICSubnets, sysTSPtr, sysZTPtr, tunExcludeIfaces)
 	in := orchestrator.ApplyInput{
 		Nodes:                 nodes,
 		Groups:                groups,
@@ -703,6 +718,9 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		Tailscale:             tsCfgPtr,
 		TailscaleStateDir:     tsStateDir,
 		TailscaleStatusPath:   s.tailscaleStatusPath(),
+		SystemTailscale:       sysTSPtr,
+		SystemZeroTier:        sysZTPtr,
+		TUNExcludeInterfaces:  tunExcludeIfaces,
 	}
 
 	st, err := orch.Apply(ctx, in)
@@ -711,7 +729,13 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 	}
 	s.stateMu.Lock()
 	s.activePinnedNIC = effectiveDefaultInterface
+	s.activeNetTopologyFP = netTopologyFP
 	s.stateMu.Unlock()
+	if enableTUN && st.Running && st.TUNEnabled && runtime.GOOS == "linux" && !androidMode && routing.HijackDNSEnabled() {
+		if warnMsg := tun.EnsureSystemdResolvedTUN(ctx, s.effectiveSudoPassword()); warnMsg != "" {
+			orch.AppendLog("tun", "warn", warnMsg)
+		}
+	}
 	s.persistRuntimeSelection(activeNodeID, activeGroupID, enableTUN)
 	s.persistWantRunning(true)
 	if androidMode {

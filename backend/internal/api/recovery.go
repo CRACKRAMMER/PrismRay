@@ -1026,6 +1026,7 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 	var unpinnedAutoGroups []storage.Group
 	var pinnedAutoGroups []storage.Group
 	var failoverSelectorGroups []storage.Group
+	var loadBalanceGroups []storage.Group
 	for _, g := range groups {
 		strat := storage.CanonicalGroupStrategy(g.Strategy)
 		if (strat == "urltest" || strat == "failover") && g.ManualPin && g.SelectedNodeID == nodeID {
@@ -1039,16 +1040,20 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 			}
 		} else if strat == "selector" && g.SelectedNodeID == nodeID && effectiveGroupAutoFailover(g, hs.Failover) {
 			failoverSelectorGroups = append(failoverSelectorGroups, g)
+		} else if strat == "loadbalance" {
+			for _, mid := range g.NodeIDs {
+				if mid == nodeID {
+					loadBalanceGroups = append(loadBalanceGroups, g)
+					break
+				}
+			}
 		}
 	}
 
 	isActiveSingleNode := rs.wantRunning && rs.activeGroupID == "" && rs.activeNodeID == nodeID
-	if len(unpinnedAutoGroups) == 0 && len(pinnedAutoGroups) == 0 && len(failoverSelectorGroups) == 0 && !isActiveSingleNode {
+	if len(unpinnedAutoGroups) == 0 && len(pinnedAutoGroups) == 0 && len(failoverSelectorGroups) == 0 && len(loadBalanceGroups) == 0 && !isActiveSingleNode {
 		return
 	}
-
-	probeCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
-	defer cancel()
 
 	// Fast path 2: unpinned urltest/failover groups immediately re-probe ALL peers via Clash API /group/<autoTag>/delay.
 	allTimedOutTriggered := false
@@ -1058,7 +1063,9 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		}
 		autoTag := sbcfg.GroupAutoTag(g.ID)
 		if orch.HasLoadedTag(autoTag) {
-			delays, gErr := orch.ProbeGroupDelay(probeCtx, autoTag, testURL, 4500)
+			groupCtx, groupCancel := context.WithTimeout(context.Background(), 7*time.Second)
+			delays, gErr := orch.ProbeGroupDelay(groupCtx, autoTag, testURL, 4500)
+			groupCancel()
 			if gErr == nil {
 				if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
 					orch.AppendLog("system", "info", fmt.Sprintf("节点 %s 拨号超时，策略组「%s」已自动快测切换至 %s (%dms)", rawTag, g.Name, bestTag, bestDelay))
@@ -1073,17 +1080,20 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 	}
 	if allTimedOutTriggered {
 		if clash := orch.ClashClient(); clash != nil {
-			s.evaluateOutageOnce(probeCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+			outageCtx, outageCancel := context.WithTimeout(context.Background(), 7*time.Second)
+			s.evaluateOutageOnce(outageCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+			outageCancel()
 		}
 		return
 	}
 
-	if len(pinnedAutoGroups) == 0 && len(failoverSelectorGroups) == 0 && !isActiveSingleNode {
+	if len(pinnedAutoGroups) == 0 && len(failoverSelectorGroups) == 0 && len(loadBalanceGroups) == 0 && !isActiveSingleNode {
 		return
 	}
 
 	// Probe the exact failing outbound tag via live Clash API first (preserves --via-<groupID> detour chains!);
 	// fall back to ephemeral ProbeNodesWithOptions when core is not running or tag isn't loaded.
+	probeCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	unreachable := true
 	var measuredMS int64
 	if orch.HasLoadedTag(rawTag) {
@@ -1115,6 +1125,7 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 			_ = s.store.UpdateLatency(nodeID, -1)
 		}
 	}
+	cancel()
 
 	reverted := false
 	for _, g := range pinnedAutoGroups {
@@ -1127,14 +1138,16 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		if !unreachable {
 			reason = fmt.Sprintf("连续报错且延迟过高 (%dms ≥ %dms)", measuredMS, highLatMS)
 		}
-		if s.revertPinnedGroupToAuto(probeCtx, g.ID, reason) {
+		stepCtx, stepCancel := context.WithTimeout(context.Background(), 7*time.Second)
+		if s.revertPinnedGroupToAuto(stepCtx, g.ID, reason) {
 			reverted = true
 			if autoTag := sbcfg.GroupAutoTag(g.ID); orch.HasLoadedTag(autoTag) {
-				if delays, gErr := orch.ProbeGroupDelay(probeCtx, autoTag, testURL, 4500); gErr == nil {
+				if delays, gErr := orch.ProbeGroupDelay(stepCtx, autoTag, testURL, 4500); gErr == nil {
 					_, _ = s.persistGroupDelayResults(delays)
 				}
 			}
 		}
+		stepCancel()
 	}
 	for _, g := range failoverSelectorGroups {
 		trigger := effectiveGroupFailoverTrigger(g)
@@ -1142,14 +1155,38 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		if !unreachable && (trigger == "unavailable_only" || measuredMS < highLatMS) {
 			continue
 		}
-		_, _, sw, _ := s.probeAndReorderGroup(probeCtx, g.ID, "urltest", "", hs, false)
+		stepCtx, stepCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _, sw, _ := s.probeAndReorderGroup(stepCtx, g.ID, "urltest", "", hs, false)
+		stepCancel()
 		if sw {
 			reverted = true
 		}
 	}
+	if unreachable && len(loadBalanceGroups) > 0 {
+		for _, g := range loadBalanceGroups {
+			if !s.tryClaimGroupFastProbe(g.ID, 15*time.Second) {
+				continue
+			}
+			// Re-probe the shard urltest group so sing-box immediately evicts the dead member.
+			shardPrefix := sbcfg.GroupTag(g.ID) + "-s"
+			for _, tag := range orch.LoadedTags() {
+				if strings.HasPrefix(tag, shardPrefix) {
+					shardCtx, shardCancel := context.WithTimeout(context.Background(), 6*time.Second)
+					if delays, gErr := orch.ProbeGroupDelay(shardCtx, tag, testURL, 4500); gErr == nil {
+						if _, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
+							reverted = true
+						}
+					}
+					shardCancel()
+				}
+			}
+		}
+	}
 	if unreachable && !reverted {
 		if clash := orch.ClashClient(); clash != nil {
-			s.evaluateOutageOnce(probeCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+			outageCtx, outageCancel := context.WithTimeout(context.Background(), 7*time.Second)
+			s.evaluateOutageOnce(outageCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+			outageCancel()
 		}
 	}
 }

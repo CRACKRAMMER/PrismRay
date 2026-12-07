@@ -2423,9 +2423,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           );
                         })}
                       </div>
-                      <p className="text-[11px] leading-snug text-muted-foreground">
-                        {tr("settings.tproxyModeHint")}
-                      </p>
                     </div>
 
                     {/* Quick Outbound Default Interface Picker (Multi-NIC Guard) */}
@@ -2509,10 +2506,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                                 return { ...prev, lan_relay_enabled: false };
                               }
                               const nonLo = networkInterfaces.filter((n) => !n.loopback && n.up);
+                              const physUp = nonLo.filter((n) => !n.is_virtual);
+                              const candidates = physUp.length > 0 ? physUp : nonLo;
                               const chosenNic =
-                                nonLo.find((n) => n.name === prev.lan_iface) ||
-                                nonLo.find((n) => (n.ipv4_subnets?.length ?? 0) > 0) ||
-                                nonLo[0];
+                                candidates.find((n) => n.name === prev.lan_iface) ||
+                                candidates.find((n) => (n.ipv4_subnets?.length ?? 0) > 0) ||
+                                candidates[0];
                               const nextIface = prev.lan_iface?.trim() || chosenNic?.name || "eth0";
                               const nextSubnet =
                                 prev.lan_subnet?.trim() && prev.lan_iface?.trim()
@@ -2619,23 +2618,47 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     </div>
 
                     {/* Live CIDR Decomposition Preview */}
-                    <div className="space-y-1.5 rounded-[8px] border border-primary/25 bg-primary/5 px-3 py-2">
-                      <div className="text-[11px] font-medium text-foreground">{tr("settings.tproxyCidrPreview")}</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {previewCidrs.length > 0 ? (
-                          previewCidrs.map((cidr) => (
-                            <span
-                              key={cidr}
-                              className="badge-radius border border-primary/30 bg-background px-2 py-0.5 font-mono text-[11px] text-primary"
-                            >
-                              {cidr}
-                            </span>
-                          ))
-                        ) : (
-                          <span className="text-[11px] text-muted-foreground">--</span>
-                        )}
-                      </div>
-                    </div>
+                    {(() => {
+                      const hasStart = Boolean(tproxyDraft.bypass_start_ip.trim());
+                      const hasEnd = Boolean(tproxyDraft.bypass_end_ip.trim());
+                      const bypassInvalid = (hasStart !== hasEnd) || (hasStart && hasEnd && previewCidrs.length === 0);
+                      return (
+                        <div className="space-y-1.5 rounded-[8px] border border-primary/25 bg-primary/5 px-3 py-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-foreground">{tr("settings.tproxyCidrPreview")}</span>
+                            {hasStart || hasEnd ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setTproxyDraft((prev) =>
+                                    prev ? { ...prev, bypass_start_ip: "", bypass_end_ip: "", bypass_src_cidrs: [] } : prev,
+                                  )
+                                }
+                                className="text-[11px] font-medium text-primary hover:underline"
+                              >
+                                {tr("settings.tproxyClearBypass")}
+                              </button>
+                            ) : null}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {previewCidrs.length > 0 ? (
+                              previewCidrs.map((cidr) => (
+                                <span
+                                  key={cidr}
+                                  className="badge-radius border border-primary/30 bg-background px-2 py-0.5 font-mono text-[11px] text-primary"
+                                >
+                                  {cidr}
+                                </span>
+                              ))
+                            ) : bypassInvalid ? (
+                              <span className="text-[11px] text-destructive">{tr("settings.tproxyBypassInvalid")}</span>
+                            ) : (
+                              <span className="text-[11px] text-muted-foreground">{tr("settings.tproxyBypassEmpty")}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1">
@@ -2812,10 +2835,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         }
                       />
                     </div>
-
-                    <p className="rounded-[8px] border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-[11px] leading-snug text-emerald-700 dark:text-emerald-300">
-                      {tr("settings.tproxyFailOpenNote")}
-                    </p>
 
                     <div className="flex flex-wrap items-center gap-2">
                       <Button type="submit" size="sm" disabled={savingTProxy}>
@@ -3134,10 +3153,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   </Select>
                 </div>
               </div>
-
-              <p className="rounded-[8px] border border-border/70 bg-muted/25 px-3 py-2 text-[11px] leading-snug text-muted-foreground">
-                {tr("settings.healthAllTimeoutHint")}
-              </p>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
                 <div className="flex items-center gap-2.5">

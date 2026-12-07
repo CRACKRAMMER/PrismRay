@@ -51,7 +51,7 @@ func TestTunnelExcludesProxyAndCapturesDNS(t *testing.T) {
 			t.Fatal(err)
 		}
 		inbound := options.Inbounds[0]
-		if inbound.InterfaceName != "prismray0" || inbound.TableIndex != 2178 || inbound.RuleIndex != 5260 || inbound.FallbackIndex != 32778 || inbound.InputMark != "0x21781" || inbound.OutputMark != "0x21782" || inbound.ResetMark != "0x21783" || inbound.NFQueue != 2178 {
+		if inbound.InterfaceName != "prismray0" || inbound.TableIndex != 2178 || inbound.RuleIndex != 5256 || inbound.FallbackIndex != 32778 || inbound.InputMark != "0x21781" || inbound.OutputMark != "0x21782" || inbound.ResetMark != "0x21783" || inbound.NFQueue != 2178 {
 			t.Fatalf("TUN did not isolate Linux routing resources: %+v", inbound)
 		}
 	}
@@ -62,14 +62,14 @@ func TestTunnelExcludesProxyAndCapturesDNS(t *testing.T) {
 
 func TestLinuxRouteSpaceDetectsOnlyPrismRayConflicts(t *testing.T) {
 	existingRoutes := []byte(`[{"dst":"default","table":"2022"}]`)
-	existingRules := []byte(`[{"priority":9000},{"priority":5210},{"priority":5250},{"priority":5270}]`)
+	existingRules := []byte(`[{"priority":9000},{"priority":5210},{"priority":5250},{"priority":5255},{"priority":5270}]`)
 	if err := checkRouteSpace(existingRoutes, existingRules); err != nil {
 		t.Fatal(err)
 	}
 	if err := checkRouteSpace([]byte(`[{"dst":"default","table":"2178"}]`), existingRules); err == nil || !strings.Contains(err.Error(), "2178") {
 		t.Fatalf("did not detect route table collision: %v", err)
 	}
-	if err := checkRouteSpace(existingRoutes, []byte(`[{"priority":5262}]`)); err == nil || !strings.Contains(err.Error(), "5262") {
+	if err := checkRouteSpace(existingRoutes, []byte(`[{"priority":5258}]`)); err == nil || !strings.Contains(err.Error(), "5258") {
 		t.Fatalf("did not detect rule collision: %v", err)
 	}
 }

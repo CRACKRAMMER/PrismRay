@@ -86,6 +86,8 @@ type Server struct {
 	lastKillSwitchCheck     time.Time
 	lastMultiNICCheck       time.Time
 	activePinnedNIC         string
+	activeNetTopologyFP     string
+	startedAt               time.Time
 	nodeIPCacheMu           sync.RWMutex
 	nodeIPCache             map[string]resolvedNodeIPEntry
 	lastNodeIPRefresh       time.Time
@@ -126,6 +128,7 @@ func NewServer(pm *process.Manager, store *storage.Store, statsClient *stats.Cli
 		nodeFastProbeAt: map[string]time.Time{},
 		subBackoff:      map[string]subRetryState{},
 		bioChallenges:   map[string]time.Time{},
+		startedAt:       time.Now(),
 	}
 	if rawHex := strings.TrimSpace(os.Getenv("PRISMRAY_BIOMETRIC_HMAC_KEY")); rawHex != "" {
 		// Immediately scrub the process-private HMAC secret from the environment so child

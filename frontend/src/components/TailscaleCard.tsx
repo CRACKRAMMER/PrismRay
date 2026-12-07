@@ -488,10 +488,13 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
                   title={sysTailscale.advertised_subnets.join(", ")}
                   className="badge-radius border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary"
                 >
-                  {tr("tailscale.table52Subnets")}: {sysTailscale.advertised_subnets.slice(0, 2).join(", ")}
-                  {sysTailscale.advertised_subnets.length > 2
-                    ? ` +${sysTailscale.advertised_subnets.length - 2}`
-                    : ""}
+                  {tr("tailscale.table52Subnets", {
+                    subnets:
+                      sysTailscale.advertised_subnets.slice(0, 2).join(", ") +
+                      (sysTailscale.advertised_subnets.length > 2
+                        ? ` +${sysTailscale.advertised_subnets.length - 2}`
+                        : ""),
+                  })}
                 </span>
               ) : null}
             </div>

@@ -454,6 +454,8 @@ func (s *Server) handleTailscale(w http.ResponseWriter, r *http.Request) {
 			} else {
 				_ = s.store.DeleteSetting(tailscaleAuthKeySec)
 			}
+		} else if prevCfg.Enabled != req.Enabled {
+			s.resyncTransparentFirewallOnRoutingChange(r.Context())
 		}
 	}
 	s.opMu.Unlock()

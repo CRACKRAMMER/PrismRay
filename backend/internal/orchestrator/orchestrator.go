@@ -89,6 +89,9 @@ type ApplyInput struct {
 	Tailscale             *ruleset.TailscaleConfig
 	TailscaleStateDir     string
 	TailscaleStatusPath   string
+	SystemTailscale       *sbcfg.SystemTailscaleInfo
+	SystemZeroTier        *sbcfg.SystemZeroTierInfo
+	TUNExcludeInterfaces  []string
 }
 
 // Status summarizes the live state of sing-box and the on-demand Xray coprocessor.
@@ -704,6 +707,9 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 		ResolvedNodeIPs:       in.ResolvedNodeIPs,
 		Tailscale:             in.Tailscale,
 		TailscaleStateDir:     in.TailscaleStateDir,
+		SystemTailscale:       in.SystemTailscale,
+		SystemZeroTier:        in.SystemZeroTier,
+		TUNExcludeInterfaces:  in.TUNExcludeInterfaces,
 	})
 	if err != nil {
 		msg := o.redactString(err.Error())
@@ -1104,6 +1110,21 @@ func (o *Orchestrator) HasLoadedTag(tag string) bool {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	return o.running && o.includedTags != nil && o.includedTags[tag]
+}
+
+// LoadedTags returns a snapshot of all compiled outbound/group tags in the active sing-box topology.
+func (o *Orchestrator) LoadedTags() []string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if !o.running || len(o.includedTags) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(o.includedTags))
+	for tag := range o.includedTags {
+		out = append(out, tag)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // SetLBShardsBlocked switches every shard selector wrapper of the specified load-balance group
@@ -2786,6 +2807,9 @@ func topologyFingerprint(in ApplyInput, includeNaive bool) (string, error) {
 		IncludeNaive          bool
 		Tailscale             *ruleset.TailscaleConfig
 		TailscaleStateDir     string
+		SystemTailscale       *sbcfg.SystemTailscaleInfo
+		SystemZeroTier        *sbcfg.SystemZeroTierInfo
+		TUNExcludeInterfaces  []string
 	}{
 		Nodes:                 nodes,
 		Groups:                groups,
@@ -2815,6 +2839,9 @@ func topologyFingerprint(in ApplyInput, includeNaive bool) (string, error) {
 		IncludeNaive:          includeNaive,
 		Tailscale:             in.Tailscale,
 		TailscaleStateDir:     in.TailscaleStateDir,
+		SystemTailscale:       in.SystemTailscale,
+		SystemZeroTier:        in.SystemZeroTier,
+		TUNExcludeInterfaces:  in.TUNExcludeInterfaces,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

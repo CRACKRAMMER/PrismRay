@@ -86,6 +86,8 @@ type CompileInput struct {
 	Tailscale             *ruleset.TailscaleConfig
 	TailscaleStateDir     string
 	SystemTailscale       *SystemTailscaleInfo
+	SystemZeroTier        *SystemZeroTierInfo
+	TUNExcludeInterfaces  []string
 }
 
 // CompileOutput holds the generated JSON bytes alongside structural diagnostics.
@@ -1068,7 +1070,6 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 
-	inbounds := buildInbounds(in)
 	compiledRuleSets := buildRuleSets(in.RuleSets, in.ForceRemoteRules)
 	ruleSetTags := map[string]bool{}
 	for _, rs := range compiledRuleSets {
@@ -1094,11 +1095,31 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 	}
 
+	var sysZT SystemZeroTierInfo
+	if !in.AndroidMode {
+		if in.SystemZeroTier != nil {
+			sysZT = *in.SystemZeroTier
+		} else {
+			sysZT = DetectSystemZeroTier()
+		}
+	}
+
+	var tunExcludeIfaces []string
+	if in.EnableTUN && !in.AndroidMode && runtime.GOOS == "linux" {
+		if in.TUNExcludeInterfaces != nil {
+			tunExcludeIfaces = append([]string(nil), in.TUNExcludeInterfaces...)
+		} else {
+			tunExcludeIfaces = DetectTUNExcludeInterfaces()
+		}
+	}
+
+	inbounds := buildInbounds(in, sysTS, sysZT, tunExcludeIfaces)
+
 	secondaryDirectRules := buildSecondaryDirectOutbounds(in, sysTS.Interface, &outbounds, out.IncludedTags)
 
 	routerDNSActive := !in.AndroidMode && in.DNSPort > 0 && in.DNSPort <= 65535
 	dnsObj := buildDNS(routing, in.Nodes, ruleSetTags, in.ProtectPath, in.Tailscale, in.AndroidMode, routerDNSActive, sysTS)
-	routeObj := buildRoute(routing, in, in.Listeners, listenerTargets, compiledRuleSets, ruleSetTags, out.IncludedTags, nameToTag, lbShards, out.ActiveTag, sysTS, secondaryDirectRules)
+	routeObj := buildRoute(routing, in, in.Listeners, listenerTargets, compiledRuleSets, ruleSetTags, out.IncludedTags, nameToTag, lbShards, out.ActiveTag, sysTS, sysZT, secondaryDirectRules)
 
 	clashMode := "Rule"
 	switch routing.Mode {
@@ -1221,7 +1242,7 @@ func buildSecondaryDirectOutbounds(in CompileInput, sysTailscaleIface string, ou
 	return extraRules
 }
 
-func buildInbounds(in CompileInput) []map[string]any {
+func buildInbounds(in CompileInput, sysTS SystemTailscaleInfo, sysZT SystemZeroTierInfo, tunExcludeIfaces []string) []map[string]any {
 	var inbounds []map[string]any
 	if in.EnableTUN && !in.AndroidMode {
 		// Always bind dual-stack TUN addresses on Desktop so auto_route captures ::/0 even under
@@ -1229,20 +1250,53 @@ func buildInbounds(in CompileInput) []map[string]any {
 		// while still allowing Tailscale IPv6 ULA (fd7a:115c:a1e0::/48) to reach tailscale-ep.
 		tunAddresses := []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"}
 		tunExclude := []string{"127.0.0.0/8", "::1/128"}
+		seenExclude := map[string]bool{
+			"127.0.0.0/8": true,
+			"::1/128":     true,
+		}
+		appendExclude := func(cidrs ...string) {
+			for _, raw := range cidrs {
+				pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+				if err != nil || !pfx.IsValid() || pfx.Bits() == 0 {
+					continue
+				}
+				canon := pfx.Masked().String()
+				if !seenExclude[canon] {
+					seenExclude[canon] = true
+					tunExclude = append(tunExclude, canon)
+				}
+			}
+		}
 		if in.Routing.BypassLAN && in.Routing.AllowLANBroadcast {
-			// On Desktop TUN, exclude only non-DNS link-local, multicast (mDNS/SSDP/DLNA), and
+			// On Desktop TUN, exclude non-DNS link-local, multicast (mDNS/SSDP/DLNA), and
 			// broadcast (255.255.255.255 for KDE Connect) ranges at the OS/nftables route layer.
-			// Do NOT exclude private unicast ranges (10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12,
-			// 192.168.0.0/16): Desktop hosts commonly send OS DNS queries to router/Tailscale
-			// resolvers (192.168.x.1, 10.x.x.1, 100.100.100.100:53), which must enter TUN for
-			// hijack-dns; non-DNS LAN unicast still routes directly via ip_is_private -> direct.
-			tunExclude = append(tunExclude,
+			// Do NOT blindly exclude RFC1918 unicast ranges (10.0.0.0/8, 172.16.0.0/12,
+			// 192.168.0.0/16): Desktop hosts send OS DNS queries to LAN routers (192.168.x.1:53),
+			// which must enter TUN for hijack-dns; non-DNS LAN unicast routes direct via ip_is_private.
+			appendExclude(
 				"169.254.0.0/16",
 				"224.0.0.0/4",
 				"240.0.0.0/4",
 				"fe80::/10",
 				"ff00::/8",
 			)
+		}
+		builtInTailscale := in.Tailscale != nil && in.Tailscale.Enabled
+		if !builtInTailscale && in.Routing.BypassSystemTailscaleEnabled() {
+			// Unconditionally exclude external Tailscale CGNAT/ULA (+ detected table-52 advertised subnets)
+			// from Desktop TUN:
+			// 1. Avoids Linux tailscaled's hardcoded iptables anti-spoofing rule
+			//    `-A ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP`, which otherwise drops
+			//    100% of hijack-dns replies from prismray0 for MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53).
+			// 2. Survives boot-order races when prismray0 starts before tailscale0 finishes registering.
+			// 3. tailscaled still forwards non-Tailnet queries to its upstream LAN DNS (e.g. 192.168.x.1:53),
+			//    which enters prismray0 hijack-dns cleanly without hitting ts-input.
+			appendExclude(sysTS.EffectiveBypassSubnets()...)
+		}
+		if sysZT.Detected && len(sysZT.Subnets) > 0 {
+			// Exclude ZeroTier (zt*) connected subnets and managed routes so ZeroTier L2/L3 traffic
+			// and zeronsd internal DNS queries bypass prismray0 cleanly on single- and multi-NIC hosts.
+			appendExclude(sysZT.Subnets...)
 		}
 		strictRoute := true
 		if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && in.MultiNIC {
@@ -1258,6 +1312,9 @@ func buildInbounds(in CompileInput) []map[string]any {
 			"stack":                 in.TUNStack,
 			"route_exclude_address": tunExclude,
 		}
+		if !in.Routing.HijackDNSEnabled() {
+			tun["dns_mode"] = "disabled"
+		}
 		// macOS kernel requires utun[0-9]* names; omitting interface_name lets sing-box allocate the next free utunX.
 		if runtime.GOOS != "darwin" {
 			tun["interface_name"] = "prismray0"
@@ -1265,16 +1322,20 @@ func buildInbounds(in CompileInput) []map[string]any {
 		if runtime.GOOS == "linux" {
 			tun["auto_redirect"] = true
 			tun["iproute2_table_index"] = 2178
-			// Place PrismRay's auto_redirect rules at 5260..5262: strictly AFTER Tailscale's
-			// 5210..5250 fwmark 0x80000 bypass rules and strictly BEFORE Tailscale's 5270 lookup 52,
-			// so host DNS queries to MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53) enter prismray0
-			// for hijack-dns & AAAA suppression while tailscaled and system-tailscale-direct stay intact.
-			tun["iproute2_rule_index"] = 5260
+			// Place PrismRay's auto_redirect rules at 5256..5258 so sing-tun's unsetRules()
+			// inclusive cleanup range [5256..5266] stays strictly disjoint from Tailscale's
+			// 5210..5250 fwmark bypass, Desktop TPROXY's 5255, and Tailscale's 5270 lookup 52.
+			tun["iproute2_rule_index"] = 5256
 			tun["auto_redirect_iproute2_fallback_rule_index"] = 32778
 			tun["auto_redirect_input_mark"] = "0x21781"
 			tun["auto_redirect_output_mark"] = "0x21782"
 			tun["auto_redirect_reset_mark"] = "0x21783"
 			tun["auto_redirect_nfqueue"] = 2178
+			if len(tunExcludeIfaces) > 0 {
+				// Prevent auto_redirect prerouting from intercepting forwarded ingress packets
+				// arriving from Tailscale, ZeroTier, Docker/Podman/Libvirt bridges, or WireGuard.
+				tun["exclude_interface"] = tunExcludeIfaces
+			}
 		}
 		inbounds = append(inbounds, tun)
 	}
@@ -1681,21 +1742,136 @@ func collectFakeIPBypass(routing ruleset.RoutingProfile, nodes []*config.Node, t
 		sortedKeys(proxyExactSet), sortedKeys(proxySuffixSet)
 }
 
+func isHostLocalInterfaceIP(target netip.Addr) bool {
+	if !target.IsValid() {
+		return false
+	}
+	target = target.Unmap()
+	if target.IsLoopback() || target.IsUnspecified() {
+		return true
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, ifc := range ifaces {
+		addrs, aErr := ifc.Addrs()
+		if aErr != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if addr, ok := netip.AddrFromSlice(ip); ok && addr.Unmap() == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func customRuleHasNonDNSPredicates(cr ruleset.RoutingRule) bool {
+	return len(cr.IPCIDR) > 0 ||
+		len(cr.SourceIPCIDR) > 0 ||
+		cr.IPIsPrivate ||
+		len(cr.Network) > 0 ||
+		len(cr.ProcessName) > 0 ||
+		len(cr.ProcessPath) > 0 ||
+		len(cr.PackageName) > 0 ||
+		len(cr.Port) > 0 ||
+		len(cr.PortRange) > 0 ||
+		len(cr.SourcePort) > 0 ||
+		len(cr.Protocol) > 0 ||
+		len(cr.Inbound) > 0
+}
+
+func buildCustomRuleDNSCondition(cr ruleset.RoutingRule, ruleSetTags map[string]bool) map[string]any {
+	if !cr.Enabled || cr.Invert || customRuleHasNonDNSPredicates(cr) {
+		return nil
+	}
+	cond := map[string]any{}
+	if len(cr.Domains) > 0 {
+		var clean []string
+		for _, d := range cr.Domains {
+			if c := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); c != "" {
+				clean = append(clean, c)
+			}
+		}
+		if len(clean) > 0 {
+			cond["domain"] = clean
+		}
+	}
+	if len(cr.DomainSuffix) > 0 {
+		var clean []string
+		for _, s := range cr.DomainSuffix {
+			if c := strings.ToLower(strings.TrimSpace(s)); c != "" {
+				clean = append(clean, c)
+			}
+		}
+		if len(clean) > 0 {
+			cond["domain_suffix"] = clean
+		}
+	}
+	if len(cr.DomainKeyword) > 0 {
+		var clean []string
+		for _, kw := range cr.DomainKeyword {
+			if c := strings.ToLower(strings.TrimSpace(kw)); c != "" {
+				clean = append(clean, c)
+			}
+		}
+		if len(clean) > 0 {
+			cond["domain_keyword"] = clean
+		}
+	}
+	if len(cr.DomainRegex) > 0 {
+		var clean []string
+		for _, rx := range cr.DomainRegex {
+			if c := strings.TrimSpace(rx); c != "" {
+				clean = append(clean, c)
+			}
+		}
+		if len(clean) > 0 {
+			cond["domain_regex"] = clean
+		}
+	}
+	if len(cr.RuleSet) > 0 {
+		var validRS []string
+		for _, rsTag := range cr.RuleSet {
+			if ruleSetTags[rsTag] && !strings.HasPrefix(strings.ToLower(rsTag), "geoip-") {
+				validRS = append(validRS, rsTag)
+			}
+		}
+		if len(validRS) > 0 {
+			cond["rule_set"] = validRS
+		}
+	}
+	if len(cond) == 0 {
+		return nil
+	}
+	return cond
+}
+
 func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags map[string]bool, protectPath string, tailscale *ruleset.TailscaleConfig, androidMode, routerDNSActive bool, sysTS SystemTailscaleInfo) map[string]any {
 	localSrv, localBootstrap := parseDNSServer("local-dns", routing.LocalDNS, true, protectPath)
 	if routerDNSActive {
 		// Router split DNS receives dnsmasq queries (127.0.0.1:53 -> 127.0.0.1:1053).
-		// Never resolve local-dns back through host /etc/resolv.conf (type:"local") or loopback,
-		// which would create an infinite DNS loop.
+		// Never resolve local-dns back through host /etc/resolv.conf (type:"local"), dhcp,
+		// loopback, or the router's own LAN interface IP, which would create an infinite DNS loop.
 		isLoopbackDNS := false
 		if srvHost, ok := localSrv["server"].(string); ok {
-			if ip, err := netip.ParseAddr(strings.TrimSpace(srvHost)); err == nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+			trimmedHost := strings.Trim(strings.TrimSpace(srvHost), "[]")
+			if ip, err := netip.ParseAddr(trimmedHost); err == nil && isHostLocalInterfaceIP(ip) {
 				isLoopbackDNS = true
-			} else if strings.EqualFold(strings.TrimSpace(srvHost), "localhost") {
+			} else if strings.EqualFold(trimmedHost, "localhost") {
 				isLoopbackDNS = true
 			}
 		}
-		if localSrv["type"] == "local" || isLoopbackDNS {
+		if localSrv["type"] == "local" || localSrv["type"] == "dhcp" || isLoopbackDNS {
 			localSrv = map[string]any{
 				"tag":         "local-dns",
 				"type":        "udp",
@@ -1811,7 +1987,7 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 
 		// Always resolve proxy server hostnames and LAN/filter suffixes via local-dns (even when FakeIP is OFF)
 		// so node domains never fall through to remote-dns -> proxy (prevents bootstrap loops & overseas CDN drift).
-		alwaysExact, alwaysSuffix, customDirectExact, customDirectSuffix, customProxyExact, customProxySuffix := collectFakeIPBypass(routing, nodes, tailscale)
+		alwaysExact, alwaysSuffix, _, _, _, _ := collectFakeIPBypass(routing, nodes, tailscale)
 		if len(alwaysExact) > 0 {
 			rules = append(rules, map[string]any{"domain": alwaysExact, "server": "local-dns"})
 		}
@@ -1845,14 +2021,6 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 			rules = append(rules, map[string]any{"clash_mode": "Global", "server": "remote-dns"})
 		}
 
-		// Custom direct rules apply in Rule mode (after clash_mode: Global).
-		if len(customDirectExact) > 0 {
-			rules = append(rules, map[string]any{"domain": customDirectExact, "server": "local-dns"})
-		}
-		if len(customDirectSuffix) > 0 {
-			rules = append(rules, map[string]any{"domain_suffix": customDirectSuffix, "server": "local-dns"})
-		}
-
 		appendProxyDNSRule := func(cond map[string]any) {
 			if routing.FakeIP {
 				fr := cloneRuleMap(cond)
@@ -1866,18 +2034,32 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 			rules = append(rules, rr)
 		}
 
+		// Emit custom DNS rules in exact user priority order (after clash_mode: Global), supporting
+		// domain, domain_suffix, domain_keyword, domain_regex, and domain-capable rule_set tags while
+		// skipping rules constrained by non-DNS predicates (source_ip_cidr, process_name, port, etc.).
+		if routing.CustomRulesEnabledOrDefault() {
+			for _, cr := range routing.CustomRules {
+				cond := buildCustomRuleDNSCondition(cr, ruleSetTags)
+				if cond == nil {
+					continue
+				}
+				out := strings.ToLower(strings.TrimSpace(cr.Outbound))
+				if out == "direct" {
+					dr := cloneRuleMap(cond)
+					dr["server"] = "local-dns"
+					rules = append(rules, dr)
+				} else if out != "block" && out != "reject" {
+					appendProxyDNSRule(cond)
+				}
+			}
+		}
+
 		ruleStrat := routing.EffectiveRuleStrategy()
 		isDirectDefaultRule := routing.Mode == "rule" && (ruleStrat == "blacklist" || (ruleStrat == "custom" && routing.EffectiveCustomFinalOutbound() == "direct"))
 		if isDirectDefaultRule {
 			// Blacklist or Custom-direct-final mode: resolve unlisted/domestic domains fast via local-dns,
 			// and route only proxy-listed domains to remote-dns / fakeip-dns.
 			finalDNS = "local-dns"
-			if len(customProxyExact) > 0 {
-				appendProxyDNSRule(map[string]any{"domain": customProxyExact})
-			}
-			if len(customProxySuffix) > 0 {
-				appendProxyDNSRule(map[string]any{"domain_suffix": customProxySuffix})
-			}
 			if ruleStrat == "blacklist" {
 				blTag := routing.EffectiveBlacklistRuleSetTag()
 				if ruleSetTags[blTag] {
@@ -2329,6 +2511,7 @@ func buildRoute(
 	lbShards map[string][]string,
 	activeTag string,
 	sysTS SystemTailscaleInfo,
+	sysZT SystemZeroTierInfo,
 	secondaryDirectRules []map[string]any,
 ) map[string]any {
 	// Opt-in remote IPv4 pre-resolution for proxy-bound domains (default OFF so normal dials do not
@@ -2446,6 +2629,14 @@ func buildRoute(
 		// so pinning route.default_interface never breaks local secondary-LAN reachability.
 		rules = append(rules, secondaryDirectRules...)
 	}
+	if !in.AndroidMode && sysZT.Detected && len(sysZT.Subnets) > 0 {
+		// Ensure ZeroTier virtual subnets and managed routes (including non-RFC1918 and IPv6
+		// 6PLANE/RFC4193 ranges) always bypass proxy even on single-NIC hosts or Global mode.
+		rules = append(rules, map[string]any{
+			"ip_cidr":  sysZT.Subnets,
+			"outbound": "direct",
+		})
+	}
 
 	// Anti-nesting proxy-node bypass: when enabled, bypass exact saved node (address + port / hop ranges)
 	// directly in both Rule and Global modes (strictly after cloud_metadata & proxyGuardInbounds).
@@ -2481,14 +2672,45 @@ func buildRoute(
 	}
 
 	if routing.Mode != "direct" {
-		if (routing.WebRTCMode == "block" || routing.WebRTCMode == "proxy") && !in.AndroidMode && (in.Tailscale == nil || !in.Tailscale.Enabled) && routing.BypassSystemTailscaleEnabled() {
-			// Let external system mesh VPN daemons perform UDP 3478 STUN hole-punching over direct WAN without degrading to DERP.
-			rules = append(rules, map[string]any{
-				"process_name": []string{"tailscaled", "tailscaled.exe", "IPNExtension", "zerotier-one", "zerotier-one_x64.exe"},
-				"network":      []string{"udp"},
-				"port":         []int{3478},
-				"outbound":     "direct",
-			})
+		if !in.AndroidMode {
+			// Exempt external mesh VPN P2P/STUN/WireGuard/VL1 UDP transport directly BEFORE WebRTC and Global rules
+			// so auto_redirect output_udp_icmp never proxies Tailscale (UDP 41641/STUN) or ZeroTier (UDP 9993/STUN).
+			if (in.Tailscale == nil || !in.Tailscale.Enabled) && routing.BypassSystemTailscaleEnabled() {
+				rules = append(rules,
+					map[string]any{
+						"process_name": []string{"tailscaled", "tailscaled.exe", "IPNExtension"},
+						"network":      []string{"udp"},
+						"outbound":     "direct",
+					},
+					map[string]any{
+						"network":  []string{"udp"},
+						"port":     []int{41641},
+						"outbound": "direct",
+					},
+					map[string]any{
+						"network":     []string{"udp"},
+						"source_port": []int{41641},
+						"outbound":    "direct",
+					},
+				)
+			}
+			rules = append(rules,
+				map[string]any{
+					"process_name": []string{"zerotier-one", "zerotier-one_x64.exe"},
+					"network":      []string{"udp"},
+					"outbound":     "direct",
+				},
+				map[string]any{
+					"network":  []string{"udp"},
+					"port":     []int{9993},
+					"outbound": "direct",
+				},
+				map[string]any{
+					"network":     []string{"udp"},
+					"source_port": []int{9993},
+					"outbound":    "direct",
+				},
+			)
 		}
 		switch routing.WebRTCMode {
 		case "block":

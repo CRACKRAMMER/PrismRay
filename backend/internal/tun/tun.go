@@ -26,7 +26,7 @@ type Manager struct {
 
 const (
 	linuxRouteTableIndex = 2178
-	linuxRuleStartIndex  = 5260
+	linuxRuleStartIndex  = 5256
 	linuxFallbackIndex   = 32778
 )
 

@@ -54,6 +54,9 @@ ROUTE_TABLE="100"
 ROUTE_PREF="100"
 DISABLE_HWNAT="1"
 BLOCK_IPV6="0"
+BUILTIN_TAILSCALE="0"
+CONF_HAS_BYPASS_START="0"
+CONF_HAS_BYPASS_CIDRS="0"
 
 strip_quotes() {
 	val="$1"
@@ -80,9 +83,9 @@ load_conf() {
 			MODE) [ -n "$val" ] && MODE="$val" ;;
 			LAN_IFACE) [ -n "$val" ] && LAN_IFACE="$val" ;;
 			LAN_SUBNET) [ -n "$val" ] && LAN_SUBNET="$val" ;;
-			BYPASS_START_IP) BYPASS_START_IP="$val" ;;
+			BYPASS_START_IP) BYPASS_START_IP="$val"; CONF_HAS_BYPASS_START="1" ;;
 			BYPASS_END_IP) BYPASS_END_IP="$val" ;;
-			BYPASS_SRC_CIDRS) BYPASS_SRC_CIDRS="$val" ;;
+			BYPASS_SRC_CIDRS) BYPASS_SRC_CIDRS="$val"; CONF_HAS_BYPASS_CIDRS="1" ;;
 			EXTRA_BYPASS_SRC) EXTRA_BYPASS_SRC="$val" ;;
 			EXTRA_BYPASS_DST) EXTRA_BYPASS_DST="$val" ;;
 			TPROXY_LISTEN) [ -n "$val" ] && TPROXY_LISTEN="$val" ;;
@@ -96,8 +99,13 @@ load_conf() {
 			ROUTE_PREF) [ -n "$val" ] && ROUTE_PREF="$val" ;;
 			DISABLE_HWNAT) DISABLE_HWNAT="$val" ;;
 			BLOCK_IPV6) BLOCK_IPV6="$val" ;;
+			BUILTIN_TAILSCALE) BUILTIN_TAILSCALE="$val" ;;
 		esac
 	done < "$CONF_FILE"
+
+	if [ "$CONF_HAS_BYPASS_START" = "1" ] && [ -z "$BYPASS_START_IP" ] && [ -z "$BYPASS_END_IP" ] && [ "$CONF_HAS_BYPASS_CIDRS" = "0" ]; then
+		BYPASS_SRC_CIDRS=""
+	fi
 
 	case "$MODE" in
 		tproxy|tun-system|tun-gvisor|tun-mixed) ;;
@@ -353,12 +361,26 @@ remove_dnsmasq_dropin() {
 	fi
 }
 
+wait_for_dns_port() {
+	attempts="$1"
+	i=0
+	while [ "$i" -le "$attempts" ]; do
+		if port_listening_udp "$DNS_PORT"; then
+			return 0
+		fi
+		[ "$i" -eq "$attempts" ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
 sync_dnsmasq_dropin() {
 	if [ "$DNS_ENABLED" != "1" ]; then
 		remove_dnsmasq_dropin
 		return 0
 	fi
-	if ! port_listening_udp "$DNS_PORT"; then
+	if ! wait_for_dns_port 4; then
 		remove_dnsmasq_dropin
 		return 0
 	fi
@@ -367,6 +389,8 @@ sync_dnsmasq_dropin() {
 	cat > "$tmp" <<EOF
 # Managed by PrismRay Router Transparent Proxy (Fail-Open drop-in)
 no-resolv
+cache-size=0
+no-negcache
 server=${DNS_LISTEN}#${DNS_PORT}
 EOF
 	if [ ! -f "$DNSMASQ_DROPIN" ] || ! cmp -s "$tmp" "$DNSMASQ_DROPIN"; then
@@ -438,12 +462,17 @@ build_common_bypass_rules() {
 	# [TOP PRIORITY 3] Bypass router-local traffic (Web UI, SSH, dnsmasq, Mixed proxy)
 	iptables -t mangle -A PRISMRAY_TPROXY -m addrtype --dst-type LOCAL -j RETURN
 
-	# [TOP PRIORITY 4] Bypass private / reserved / CGNAT / Tailscale / multicast / broadcast + custom dst
+	# [TOP PRIORITY 4] Bypass private / reserved / CGNAT / multicast / broadcast + custom dst
+	# Skip 100.64.0.0/10 bypass when built-in PrismRay Tailscale endpoint is enabled so LAN clients reach Tailnet.
+	cgnat_cidr="100.64.0.0/10"
+	if [ "$BUILTIN_TAILSCALE" = "1" ]; then
+		cgnat_cidr=""
+	fi
 	set -f
 	for cidr in \
 		0.0.0.0/8 \
 		10.0.0.0/8 \
-		100.64.0.0/10 \
+		$cgnat_cidr \
 		127.0.0.0/8 \
 		169.254.0.0/16 \
 		172.16.0.0/12 \
@@ -653,8 +682,11 @@ case "$ACTION" in
 		stop_tproxy
 		;;
 	reload)
-		stop_tproxy
-		start_tproxy start
+		if [ "$ENABLED" = "1" ]; then
+			start_tproxy start
+		else
+			stop_tproxy
+		fi
 		;;
 	fw-reload)
 		start_tproxy fw-reload

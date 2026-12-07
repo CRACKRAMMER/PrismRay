@@ -185,26 +185,77 @@ func runPrivilegedCmd(ctx context.Context, sudoPassword []byte, argv ...string) 
 	return err
 }
 
-// CleanupStaleRoutes idempotently tears down leftover prismray0 TUN interface or
-// iproute2 table 2178 / auto_redirect rule artifacts (both IPv4 and IPv6) left behind by an unclean crash.
+// CleanupStaleRoutes idempotently tears down leftover prismray0 TUN interface,
+// PrismRay-owned sing-box auto_redirect nftables/pref-1 artifacts, resolvectl state,
+// and iproute2 table 2178 / rule artifacts (both IPv4 and IPv6) left behind by an unclean crash.
 func CleanupStaleRoutes(ctx context.Context, sudoPassword []byte) error {
 	ipBin := findAdminTool("ip")
-	if ipBin == "" {
-		return nil
-	}
-	linkExists := exec.CommandContext(ctx, ipBin, "link", "show", "prismray0").Run() == nil
+	nftBin := findAdminTool("nft")
+	resolvectlBin := findAdminTool("resolvectl")
+
+	linkExists := ipBin != "" && exec.CommandContext(ctx, ipBin, "link", "show", "prismray0").Run() == nil
 	rule4Out, _ := exec.CommandContext(ctx, ipBin, "-4", "rule", "show").Output()
-	rule4Exists := bytes.Contains(rule4Out, []byte("2178"))
 	rule6Out, _ := exec.CommandContext(ctx, ipBin, "-6", "rule", "show").Output()
-	rule6Exists := bytes.Contains(rule6Out, []byte("2178"))
-	if !linkExists && !rule4Exists && !rule6Exists {
+	rule4Exists := ipBin != "" && (bytes.Contains(rule4Out, []byte("2178")) || bytes.Contains(rule4Out, []byte("32778:")))
+	rule6Exists := ipBin != "" && (bytes.Contains(rule6Out, []byte("2178")) || bytes.Contains(rule6Out, []byte("32778:")))
+
+	prismrayNFTStale := false
+	if nftBin != "" {
+		if nftOut, err := exec.CommandContext(ctx, nftBin, "list", "table", "inet", "sing-box").Output(); err == nil {
+			if bytes.Contains(nftOut, []byte("prismray0")) || bytes.Contains(nftOut, []byte("0x21781")) || bytes.Contains(nftOut, []byte("0x00021781")) {
+				prismrayNFTStale = true
+			}
+		}
+	}
+
+	if !linkExists && !rule4Exists && !rule6Exists && !prismrayNFTStale {
 		return nil
 	}
 
-	if linkExists {
+	if prismrayNFTStale && nftBin != "" {
+		_ = runPrivilegedCmd(ctx, sudoPassword, nftBin, "delete", "table", "inet", "sing-box")
+	}
+	if linkExists && ipBin != "" {
 		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, "link", "del", "prismray0")
 	}
-	cleanFamily := func(flag string) {
+	if resolvectlBin != "" && (linkExists || prismrayNFTStale) {
+		_ = runPrivilegedCmd(ctx, sudoPassword, resolvectlBin, "revert", "prismray0")
+	}
+
+	cleanPref1Redirect := func(flag string, ruleOut []byte) {
+		if !prismrayNFTStale && !linkExists {
+			return
+		}
+		for _, line := range strings.Split(string(ruleOut), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if !strings.HasPrefix(trimmed, "1:") {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			tableName := ""
+			for i := 0; i < len(fields)-1; i++ {
+				if fields[i] == "lookup" {
+					tableName = fields[i+1]
+					break
+				}
+			}
+			if tableName == "" || tableName == "local" || tableName == "main" || tableName == "default" || tableName == "52" {
+				continue
+			}
+			rtOut, err := exec.CommandContext(ctx, ipBin, flag, "route", "show", "table", tableName).Output()
+			if err != nil {
+				continue
+			}
+			rtStr := strings.TrimSpace(string(rtOut))
+			// Only remove pref-1 redirect table created by sing-tun (contains only local 127.0.0.1 / ::1 routes).
+			if rtStr != "" && (strings.Contains(rtStr, "local 127.0.0.1") || strings.Contains(rtStr, "local ::1")) {
+				_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "pref", "1", "table", tableName)
+				_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "route", "flush", "table", tableName)
+			}
+		}
+	}
+
+	cleanFamily := func(flag string, ruleOut []byte) {
 		for i := 0; i < 16; i++ {
 			if err := runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "table", "2178"); err != nil {
 				break
@@ -215,15 +266,47 @@ func CleanupStaleRoutes(ctx context.Context, sudoPassword []byte) error {
 				break
 			}
 		}
-		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "pref", "5262")
-		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "pref", "7002")
+		for _, pref := range []string{"5256", "5257", "5258", "5260", "5261", "5262", "7002", "32778"} {
+			_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "rule", "del", "pref", pref)
+		}
 		_ = runPrivilegedCmd(ctx, sudoPassword, ipBin, flag, "route", "flush", "table", "2178")
+		cleanPref1Redirect(flag, ruleOut)
 	}
-	if rule4Exists {
-		cleanFamily("-4")
-	}
-	if rule6Exists {
-		cleanFamily("-6")
+	if ipBin != "" {
+		if rule4Exists || prismrayNFTStale || linkExists {
+			cleanFamily("-4", rule4Out)
+		}
+		if rule6Exists || prismrayNFTStale || linkExists {
+			cleanFamily("-6", rule6Out)
+		}
 	}
 	return nil
+}
+
+// EnsureSystemdResolvedTUN verifies that when systemd-resolved manages /etc/resolv.conf (127.0.0.53)
+// and non-root setcap sing-box failed D-Bus authorization for resolvectl, PrismRay configures
+// prismray0 DNS via sudoPassword if available, or returns a warning string.
+func EnsureSystemdResolvedTUN(ctx context.Context, sudoPassword []byte) string {
+	resolvBytes, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil || !bytes.Contains(resolvBytes, []byte("127.0.0.53")) {
+		return ""
+	}
+	resolvectlBin := findAdminTool("resolvectl")
+	if resolvectlBin == "" {
+		return ""
+	}
+	stOut, stErr := exec.CommandContext(ctx, resolvectlBin, "status", "prismray0").CombinedOutput()
+	if stErr != nil {
+		return ""
+	}
+	if bytes.Contains(stOut, []byte("172.19.0.2")) {
+		return ""
+	}
+	if os.Geteuid() == 0 || len(sudoPassword) > 0 {
+		_ = runPrivilegedCmd(ctx, sudoPassword, resolvectlBin, "domain", "prismray0", "~.")
+		_ = runPrivilegedCmd(ctx, sudoPassword, resolvectlBin, "default-route", "prismray0", "true")
+		_ = runPrivilegedCmd(ctx, sudoPassword, resolvectlBin, "dns", "prismray0", "172.19.0.2", "fdfe:dcba:9876::2")
+		return ""
+	}
+	return "systemd-resolved 处于活动状态且非 root setcap 进程无法写入 resolvectl；若 DNS 解析失败，请在设置中缓存 sudo 密码或切换至 TPROXY 模式"
 }

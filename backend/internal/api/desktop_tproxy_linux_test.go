@@ -147,14 +147,25 @@ func TestDesktopLinuxUnifiedLanRelay4ModesAndIPv6Guard(t *testing.T) {
 			"192.168.8.150/32",
 			"192.168.8.0/26",
 			`iifname != { "lo", "eth0" } meta l4proto { tcp, udp } th dport 1053 drop`,
+			`iifname "eth0" ip saddr { 192.168.8.0/26, 192.168.8.64/27, 192.168.8.96/30, 192.168.8.150/32 } return`,
 			`iifname "eth0" fib daddr type local meta l4proto { tcp, udp } th dport 53 redirect to :1053`,
 			`iifname "eth0" meta nfproto ipv6 ip6 daddr 2000::/3 reject with icmpv6 admin-prohibited`,
 			"tcp flags syn tcp option maxseg size set rt mtu",
-			`oifname != "lo" ip saddr 192.168.8.0/24 ip daddr != 192.168.8.0/24 masquerade`,
+			`oifname != { "lo", "prismray0" } ip saddr 192.168.8.0/24 ip daddr != 192.168.8.0/24 masquerade`,
 		} {
 			if !strings.Contains(nft, want) {
 				t.Fatalf("mode=%s expected nftables ruleset to contain %q, got:\n%s", mode, want, nft)
 			}
+		}
+		// Verify MSS clamping precedes accept rules inside chain forward.
+		mssIdx := strings.Index(nft, "tcp flags syn tcp option maxseg size set rt mtu")
+		accIdx := strings.Index(nft, "ct state established,related accept")
+		if mssIdx < 0 || accIdx < 0 || mssIdx > accIdx {
+			t.Fatalf("mode=%s expected TCP MSS clamping (%d) BEFORE accept (%d) in forward chain:\n%s", mode, mssIdx, accIdx, nft)
+		}
+		// Verify overlapping RFC1918 CIDRs (e.g. ZeroTier 10.x.x.0/24 inside 10.0.0.0/8) are coalesced cleanly.
+		if got := coalesceDisjointIPv4CIDRs([]string{"10.0.0.0/8", "10.200.165.0/24", "192.168.0.0/16", "192.168.10.0/24", "203.0.113.0/24"}); len(got) != 3 {
+			t.Fatalf("expected overlapping CIDRs coalesced to 3 disjoint entries, got %v", got)
 		}
 		// Built-in Tailscale must NOT bypass 100.64.0.0/10 or 100.100.100.100.
 		if strings.Contains(nft, "100.64.0.0/10") || strings.Contains(nft, "100.100.100.100") {

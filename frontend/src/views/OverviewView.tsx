@@ -829,10 +829,12 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       {(() => {
         const routerTProxyEnabled = Boolean(routerTProxyCfg?.enabled ?? status?.tproxy_enabled);
         const routerTProxyLiveActive = Boolean(routerTProxyStatus?.active);
-        const bypassRangeLabel =
-          routerTProxyCfg?.bypass_start_ip && routerTProxyCfg?.bypass_end_ip
-            ? `${routerTProxyCfg.bypass_start_ip}–${routerTProxyCfg.bypass_end_ip}`
-            : ".1–.99";
+        const hasBypassRange = Boolean(
+          routerTProxyCfg?.bypass_start_ip?.trim() && routerTProxyCfg?.bypass_end_ip?.trim(),
+        );
+        const bypassRangeLabel = hasBypassRange
+          ? `${routerTProxyCfg?.bypass_start_ip}–${routerTProxyCfg?.bypass_end_ip}`
+          : "";
 
         const routerTProxyCard = (
           <Card
@@ -883,7 +885,9 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                             ? tr("overview.tproxyWaitingDesc")
                             : tr("overview.desktopTproxyOffDesc")
                         : routerTProxyLiveActive
-                          ? tr("overview.tproxyActiveDesc", { range: bypassRangeLabel })
+                          ? hasBypassRange
+                            ? tr("overview.tproxyActiveDesc", { range: bypassRangeLabel })
+                            : tr("overview.tproxyActiveAllDesc")
                           : routerTProxyEnabled
                             ? tr("overview.tproxyWaitingDesc")
                             : tr("overview.tproxyOffDesc")}
@@ -1328,7 +1332,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                   </Select>
                 </div>
               </div>
-              {!isAndroid && !isTunActive ? (
+              {!isAndroid && !isTunActive && !routerTProxyLiveActive ? (
                 <div className="flex items-start gap-2 rounded-[8px] border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-amber-700 dark:text-amber-300">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>{tr("overview.webrtcNonTunCaveat")}</span>

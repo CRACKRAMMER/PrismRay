@@ -68,3 +68,8 @@ func HasMarkCapability(_ string) bool {
 func CleanupStaleRoutes(_ context.Context, _ []byte) error {
 	return nil
 }
+
+// EnsureSystemdResolvedTUN is a no-op on Windows.
+func EnsureSystemdResolvedTUN(_ context.Context, _ []byte) string {
+	return ""
+}

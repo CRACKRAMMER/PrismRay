@@ -47,7 +47,7 @@ const DEFAULT_PROFILE: RoutingProfile = {
   mode: "rule",
   rule_strategy: "whitelist",
   blacklist_rule_set: "not_cn",
-  custom_final_outbound: "proxy",
+  custom_final_outbound: "direct",
   block_ads: true,
   bypass_lan: true,
   allow_lan_broadcast: false,
@@ -1061,9 +1061,6 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                         text={tr("routing.allowLanBroadcastHint")}
                       />
                     </div>
-                    <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
-                      {tr("routing.allowLanBroadcastRequiresBypassLan")}
-                    </p>
                   </div>
                   <Switch
                     className="shrink-0"
@@ -1547,7 +1544,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                   </div>
                 ) : null}
                 {draft.webrtc_mode === "proxy" ? (
-                  <p className="rounded-[8px] border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
+                  <p className="text-[11px] leading-snug text-muted-foreground">
                     {tr("routing.webrtcProxyTcpHint")}
                   </p>
                 ) : null}

@@ -239,7 +239,11 @@ func (s *Server) probeConfiguredDNS(ctx context.Context, name, serverSpec, domai
 }
 
 func (s *Server) queryDoT(ctx context.Context, spec, domain string, proxyPort int) ([]string, error) {
-	wireQuery, err := buildDNSAQuery(domain)
+	return s.queryDoTWithType(ctx, spec, domain, 1, proxyPort)
+}
+
+func (s *Server) queryDoTWithType(ctx context.Context, spec, domain string, qtype uint16, proxyPort int) ([]string, error) {
+	wireQuery, err := buildDNSQuery(domain, qtype)
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +346,11 @@ func dialViaLocalHTTPProxy(ctx context.Context, dialer *net.Dialer, proxyHost st
 }
 
 func (s *Server) queryDoH(ctx context.Context, endpoint, domain string, proxyPort int) ([]string, error) {
-	wireQuery, err := buildDNSAQuery(domain)
+	return s.queryDoHWithType(ctx, endpoint, domain, 1, proxyPort)
+}
+
+func (s *Server) queryDoHWithType(ctx context.Context, endpoint, domain string, qtype uint16, proxyPort int) ([]string, error) {
+	wireQuery, err := buildDNSQuery(domain, qtype)
 	if err != nil {
 		return nil, err
 	}
@@ -376,6 +384,13 @@ func (s *Server) queryDoH(ctx context.Context, endpoint, domain string, proxyPor
 }
 
 func buildDNSAQuery(domain string) ([]byte, error) {
+	return buildDNSQuery(domain, 1)
+}
+
+func buildDNSQuery(domain string, qtype uint16) ([]byte, error) {
+	if qtype == 0 {
+		qtype = 1
+	}
 	var idBuf [2]byte
 	_, _ = rand.Read(idBuf[:])
 	var buf bytes.Buffer
@@ -396,8 +411,8 @@ func buildDNSAQuery(domain string) ([]byte, error) {
 		buf.WriteString(label)
 	}
 	buf.WriteByte(0)
-	// QTYPE=A (1), QCLASS=IN (1)
-	_ = binary.Write(&buf, binary.BigEndian, uint16(1))
+	// QTYPE (1=A, 28=AAAA), QCLASS=IN (1)
+	_ = binary.Write(&buf, binary.BigEndian, qtype)
 	_ = binary.Write(&buf, binary.BigEndian, uint16(1))
 	return buf.Bytes(), nil
 }

@@ -14,11 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	authservice "github.com/CRACKRAMMER/PrismRay/backend/internal/auth"
+	sbcfg "github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/tun"
 )
 
@@ -428,6 +430,43 @@ func buildDesktopTProxyNftRuleset(cfg RouterTProxyConfig) string {
 // - Unified 4-mode LAN Transparent Relay (TPROXY + TUN-mixed/system/gvisor when LanRelayEnabled == true)
 // - Built-in Tailscale 100.64.0.0/10 & 100.100.100.100 routing adaptation
 // - Global IPv6 leak blocking (2000::/3 reject) when IPv6 is disabled
+// coalesceDisjointIPv4CIDRs removes duplicate and narrower overlapping IPv4 prefixes so
+// nftables anonymous interval sets never fail with "conflicting intervals specified".
+func coalesceDisjointIPv4CIDRs(raw []string) []string {
+	var prefixes []netip.Prefix
+	for _, s := range raw {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil || !pfx.IsValid() || !pfx.Addr().Is4() {
+			continue
+		}
+		prefixes = append(prefixes, pfx.Masked())
+	}
+	sort.Slice(prefixes, func(i, j int) bool {
+		if prefixes[i].Bits() != prefixes[j].Bits() {
+			return prefixes[i].Bits() < prefixes[j].Bits()
+		}
+		return prefixes[i].Addr().Compare(prefixes[j].Addr()) < 0
+	})
+	var kept []netip.Prefix
+	for _, cand := range prefixes {
+		covered := false
+		for _, prev := range kept {
+			if prev.Overlaps(cand) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, cand)
+		}
+	}
+	out := make([]string, 0, len(kept))
+	for _, p := range kept {
+		out = append(out, p.String())
+	}
+	return out
+}
+
 func buildDesktopTProxyNftRulesetWithOptions(cfg RouterTProxyConfig, builtInTailscale, blockIPv6 bool) string {
 	outMarkHex := fmt.Sprintf("0x%x", cfg.OutboundMark)
 	privateCIDRs := []string{
@@ -447,7 +486,22 @@ func buildDesktopTProxyNftRulesetWithOptions(cfg RouterTProxyConfig, builtInTail
 		"240.0.0.0/4",
 		"255.255.255.255/32",
 	)
+	var preDNSBypassV4 []string
+	if !builtInTailscale {
+		for _, sub := range sbcfg.DetectSystemTailscale().AdvertisedSubnets {
+			preDNSBypassV4 = append(preDNSBypassV4, sub)
+			privateCIDRs = append(privateCIDRs, sub)
+		}
+	}
+	if zt := sbcfg.DetectSystemZeroTier(); zt.Detected {
+		for _, sub := range zt.Subnets {
+			preDNSBypassV4 = append(preDNSBypassV4, sub)
+			privateCIDRs = append(privateCIDRs, sub)
+		}
+	}
 	privateCIDRs = append(privateCIDRs, cfg.ExtraBypassDst...)
+	preDNSBypassV4 = coalesceDisjointIPv4CIDRs(preDNSBypassV4)
+	privateCIDRs = coalesceDisjointIPv4CIDRs(privateCIDRs)
 
 	var b strings.Builder
 	b.WriteString("table inet " + desktopTProxyTableName + " {\n")
@@ -462,11 +516,14 @@ func buildDesktopTProxyNftRulesetWithOptions(cfg RouterTProxyConfig, builtInTail
 		// Prevent global IPv6 leaks on host while allowing loopback ::1, link-local fe80::/10, and Tailscale ULA fc00::/7.
 		b.WriteString("    meta nfproto ipv6 ip6 daddr 2000::/3 reject with icmpv6 admin-prohibited\n")
 	}
-	// 2. Skip local host addresses & loopback so local IPC and replies never loop.
+	// 2. Skip local host addresses, loopback, MagicDNS, and external Tailscale/ZeroTier subnets before DNS hijack.
 	b.WriteString("    fib daddr type local return\n")
 	b.WriteString("    ip daddr 127.0.0.0/8 return\n")
 	if !builtInTailscale {
 		b.WriteString("    ip daddr 100.100.100.100 return\n")
+	}
+	if len(preDNSBypassV4) > 0 {
+		b.WriteString("    ip daddr { " + strings.Join(preDNSBypassV4, ", ") + " } return\n")
 	}
 	// 3. Optional IPv4 DNS hijack before private-CIDR bypass (catches LAN router DNS such as 192.168.x.1:53).
 	if cfg.DNSEnabled {
@@ -502,6 +559,7 @@ func buildDesktopTProxyNftRulesetWithOptions(cfg RouterTProxyConfig, builtInTail
 		var allSrcBypass []string
 		allSrcBypass = append(allSrcBypass, cfg.BypassSrcCIDRs...)
 		allSrcBypass = append(allSrcBypass, cfg.ExtraBypassSrc...)
+		allSrcBypass = coalesceDisjointIPv4CIDRs(allSrcBypass)
 		if len(allSrcBypass) > 0 {
 			b.WriteString("    ip saddr { " + strings.Join(allSrcBypass, ", ") + " } return\n")
 		}
@@ -539,33 +597,36 @@ func buildDesktopTProxyNftRulesetWithOptions(cfg RouterTProxyConfig, builtInTail
 			b.WriteString("    iifname != { \"lo\", \"" + cfg.LanIface + "\" } meta l4proto { tcp, udp } th dport " + strconv.Itoa(cfg.DNSPort) + " drop\n")
 			b.WriteString("  }\n")
 
-			// Redirect LAN clients that point their DNS directly to this Linux host's IP (:53) to sing-box dns-in (:1053)
+			// Redirect non-bypassed LAN clients that point their DNS directly to this Linux host's IP (:53) to sing-box dns-in (:1053)
 			b.WriteString("  chain prerouting_dns_nat {\n")
 			b.WriteString("    type nat hook prerouting priority dstnat; policy accept;\n")
+			if len(allSrcBypass) > 0 {
+				b.WriteString("    iifname \"" + cfg.LanIface + "\" ip saddr { " + strings.Join(allSrcBypass, ", ") + " } return\n")
+			}
 			b.WriteString("    iifname \"" + cfg.LanIface + "\" fib daddr type local meta l4proto { tcp, udp } th dport 53 redirect to :" + strconv.Itoa(cfg.DNSPort) + "\n")
 			b.WriteString("  }\n")
 		}
 
-		// Forward chain: allow LAN relay & bypassed LAN forwarding + MSS clamping + optional IPv6 leak block
+		// Forward chain: MSS clamp BEFORE accept rules + allow LAN relay & bypassed LAN forwarding + optional IPv6 leak block
 		b.WriteString("  chain forward {\n")
 		b.WriteString("    type filter hook forward priority filter; policy accept;\n")
 		if blockIPv6 {
 			b.WriteString("    iifname \"" + cfg.LanIface + "\" meta nfproto ipv6 ip6 daddr 2000::/3 reject with icmpv6 admin-prohibited\n")
 		}
+		b.WriteString("    tcp flags syn tcp option maxseg size set rt mtu\n")
 		b.WriteString("    ct state established,related accept\n")
 		b.WriteString("    iifname \"" + cfg.LanIface + "\" accept\n")
 		if cfg.Mode != "tproxy" {
 			b.WriteString("    iifname \"prismray0\" accept\n")
 			b.WriteString("    oifname \"prismray0\" accept\n")
 		}
-		b.WriteString("    tcp flags syn tcp option maxseg size set rt mtu\n")
 		b.WriteString("  }\n")
 
-		// Postrouting NAT masquerade so bypassed (.1-.99 / direct) LAN clients reach WAN in both dual-NIC & single-NIC side-router topologies
+		// Postrouting NAT masquerade so bypassed/direct LAN clients reach WAN without SNATing packets steered into prismray0
 		if cfg.LanSubnet != "" {
 			b.WriteString("  chain postrouting {\n")
 			b.WriteString("    type nat hook postrouting priority srcnat; policy accept;\n")
-			b.WriteString("    oifname != \"lo\" ip saddr " + cfg.LanSubnet + " ip daddr != " + cfg.LanSubnet + " masquerade\n")
+			b.WriteString("    oifname != { \"lo\", \"prismray0\" } ip saddr " + cfg.LanSubnet + " ip daddr != " + cfg.LanSubnet + " masquerade\n")
 			b.WriteString("  }\n")
 		}
 	}
@@ -717,7 +778,8 @@ func (s *Server) queryDesktopTProxyStatus(ctx context.Context) RouterTProxyStatu
 			hasGvisor = meta.HasGvisor
 		}
 	}
-	privReady := os.Geteuid() == 0 || tun.CheckPrivilege(sbPath).ReadyWithoutPassword || len(s.effectiveSudoPassword()) > 0
+	// Align PrivilegeReady with applyDesktopTransparentConfig (requires root or sing-box setcap, not sudo alone).
+	privReady := os.Geteuid() == 0 || tun.CheckPrivilege(sbPath).ReadyWithoutPassword
 	sbListening := linuxTCPPortListening(cfg.TProxyPort)
 	_, tunErr := net.InterfaceByName("prismray0")
 	tunReady := tunErr == nil
@@ -789,7 +851,13 @@ func (s *Server) stopDesktopTProxyIfActive(ctx context.Context) {
 		return
 	}
 	script := buildDesktopTProxyDownScript(cfg.FWMark, cfg.RouteTable)
-	_, _ = desktopTProxyRunPrivFn(ctx, script, s.effectiveSudoPassword())
+	downCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		downCtx, cancel = context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+	}
+	_, _ = desktopTProxyRunPrivFn(downCtx, script, s.effectiveSudoPassword())
 	s.desktopTProxyMounted.Store(false)
 }
 
@@ -879,9 +947,13 @@ func (s *Server) applyDesktopTransparentConfig(ctx context.Context, next RouterT
 		}
 	}
 
-	// Tear down existing nftables rules before changing mode or disabling (Fail-Open).
-	if !needsNftables {
-		s.stopDesktopTProxyIfActive(ctx)
+	// Tear down existing nftables rules before changing mode, fwmark/table, or disabling (Fail-Open).
+	if !needsNftables || prevCfg.FWMark != next.FWMark || prevCfg.RouteTable != next.RouteTable {
+		if s.desktopTProxyMounted.Load() || linuxIPRulePresent(prevCfg.FWMark, prevCfg.RouteTable) {
+			downScript := buildDesktopTProxyDownScript(prevCfg.FWMark, prevCfg.RouteTable)
+			_, _ = desktopTProxyRunPrivFn(ctx, downScript, s.effectiveSudoPassword())
+			s.desktopTProxyMounted.Store(false)
+		}
 	}
 
 	if s.cfg != nil {

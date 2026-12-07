@@ -3,6 +3,8 @@
 package config
 
 import (
+	"context"
+	"encoding/json"
 	"net"
 	"net/netip"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
 
 var (
@@ -28,7 +31,14 @@ type SystemTailscaleInfo struct {
 	AdvertisedSubnets []string `json:"advertised_subnets,omitempty"`
 }
 
-// EffectiveBypassSubnets returns Tailscale CGNAT/ULA prefixes plus any detected Linux table-52 advertised subnet routes.
+// SystemZeroTierInfo describes active host-level ZeroTier (zt*) virtual interfaces and subnets/routes.
+type SystemZeroTierInfo struct {
+	Detected   bool     `json:"detected"`
+	Interfaces []string `json:"interfaces,omitempty"`
+	Subnets    []string `json:"subnets,omitempty"`
+}
+
+// EffectiveBypassSubnets returns Tailscale CGNAT/ULA prefixes plus any detected advertised subnet routes.
 func (s SystemTailscaleInfo) EffectiveBypassSubnets() []string {
 	seen := map[string]bool{
 		"100.64.0.0/10":       true,
@@ -65,8 +75,14 @@ func (s SystemTailscaleInfo) EffectiveSearchDomains() []string {
 	return out
 }
 
-// SystemTailscaleDetector allows tests to inject deterministic host interface detection.
+// SystemTailscaleDetector allows tests to inject deterministic host Tailscale detection.
 var SystemTailscaleDetector = detectSystemTailscaleHost
+
+// SystemZeroTierDetector allows tests to inject deterministic host ZeroTier detection.
+var SystemZeroTierDetector = detectSystemZeroTierHost
+
+// TUNExcludeInterfaceDetector allows tests to inject deterministic Linux TUN exclude_interface detection.
+var TUNExcludeInterfaceDetector = detectTUNExcludeInterfacesHost
 
 // DetectSystemTailscale inspects the local host for an active system Tailscale interface and MagicDNS resolver.
 func DetectSystemTailscale() SystemTailscaleInfo {
@@ -76,19 +92,34 @@ func DetectSystemTailscale() SystemTailscaleInfo {
 	return SystemTailscaleInfo{}
 }
 
-type ifaceProbe struct {
-	Name  string
-	Up    bool
-	Addrs []netip.Addr
+// DetectSystemZeroTier inspects the local host for active ZeroTier (zt*) interfaces, connected subnets, and managed routes.
+func DetectSystemZeroTier() SystemZeroTierInfo {
+	if SystemZeroTierDetector != nil {
+		return SystemZeroTierDetector()
+	}
+	return SystemZeroTierInfo{}
 }
 
-func detectSystemTailscaleHost() SystemTailscaleInfo {
-	if runtime.GOOS == "android" {
-		return SystemTailscaleInfo{}
+// DetectTUNExcludeInterfaces returns active Linux mesh/container/VM interfaces whose ingress traffic
+// should be excluded from auto_redirect prerouting interception.
+func DetectTUNExcludeInterfaces() []string {
+	if TUNExcludeInterfaceDetector != nil {
+		return TUNExcludeInterfaceDetector()
 	}
+	return nil
+}
+
+type ifaceProbe struct {
+	Name     string
+	Up       bool
+	Addrs    []netip.Addr
+	Prefixes []netip.Prefix
+}
+
+func probeHostInterfaces() []ifaceProbe {
 	netIfs, err := net.Interfaces()
 	if err != nil {
-		return SystemTailscaleInfo{}
+		return nil
 	}
 	probes := make([]ifaceProbe, 0, len(netIfs))
 	for _, iface := range netIfs {
@@ -100,23 +131,59 @@ func detectSystemTailscaleHost() SystemTailscaleInfo {
 			continue
 		}
 		parsed := make([]netip.Addr, 0, len(addrs))
+		prefixes := make([]netip.Prefix, 0, len(addrs))
 		for _, a := range addrs {
 			var ip net.IP
+			var mask net.IPMask
 			switch v := a.(type) {
 			case *net.IPNet:
 				ip = v.IP
+				mask = v.Mask
 			case *net.IPAddr:
 				ip = v.IP
 			}
 			if addr, ok := netip.AddrFromSlice(ip); ok {
-				parsed = append(parsed, addr.Unmap())
+				unmapped := addr.Unmap()
+				parsed = append(parsed, unmapped)
+				if mask != nil {
+					ones, bits := mask.Size()
+					if bits > 0 && ones > 0 && ones <= bits {
+						if unmapped.Is4() && bits == 32 && ones < 32 {
+							prefixes = append(prefixes, netip.PrefixFrom(unmapped, ones).Masked())
+						} else if unmapped.Is6() && bits == 128 && ones < 128 {
+							prefixes = append(prefixes, netip.PrefixFrom(unmapped, ones).Masked())
+						}
+					}
+				}
 			}
 		}
 		probes = append(probes, ifaceProbe{
-			Name:  iface.Name,
-			Up:    iface.Flags&net.FlagUp != 0,
-			Addrs: parsed,
+			Name:     iface.Name,
+			Up:       iface.Flags&net.FlagUp != 0,
+			Addrs:    parsed,
+			Prefixes: prefixes,
 		})
+	}
+	return probes
+}
+
+func runQuickCmdOutput(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func detectSystemTailscaleHost() SystemTailscaleInfo {
+	if runtime.GOOS == "android" {
+		return SystemTailscaleInfo{}
+	}
+	probes := probeHostInterfaces()
+	if len(probes) == 0 {
+		return SystemTailscaleInfo{}
 	}
 	var resolvRaw string
 	if runtime.GOOS != "windows" {
@@ -125,12 +192,309 @@ func detectSystemTailscaleHost() SystemTailscaleInfo {
 		}
 	}
 	info := analyzeSystemTailscale(probes, resolvRaw, runtime.GOOS)
-	if info.Detected && runtime.GOOS == "linux" {
-		if out, rErr := exec.Command("ip", "route", "show", "table", "52").Output(); rErr == nil {
-			info.AdvertisedSubnets = parseTailscaleTable52Subnets(string(out), info.Interface)
+	if !info.Detected {
+		return info
+	}
+
+	seenSubnets := map[string]bool{}
+	addSubnet := func(raw string) {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || !pfx.IsValid() || pfx.Bits() == 0 {
+			return
+		}
+		pfx = pfx.Masked()
+		addr := pfx.Addr()
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() ||
+			tailscaleCGNATPrefix.Overlaps(pfx) || tailscaleULAPrefix.Overlaps(pfx) {
+			return
+		}
+		canon := pfx.String()
+		if !seenSubnets[canon] {
+			seenSubnets[canon] = true
+			info.AdvertisedSubnets = append(info.AdvertisedSubnets, canon)
 		}
 	}
+
+	seenDomains := map[string]bool{}
+	for _, d := range info.SearchDomains {
+		seenDomains[d] = true
+	}
+	addDomain := func(raw string) {
+		clean := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
+		if clean == "" || seenDomains[clean] {
+			return
+		}
+		seenDomains[clean] = true
+		info.SearchDomains = append(info.SearchDomains, clean)
+	}
+
+	if runtime.GOOS == "linux" {
+		// Query both IPv4 and IPv6 Tailscale table 52 routes.
+		for _, family := range []string{"-4", "-6"} {
+			if out, rErr := runQuickCmdOutput(1200*time.Millisecond, "ip", family, "route", "show", "table", "52"); rErr == nil {
+				for _, s := range parseTailscaleTable52Subnets(out, info.Interface) {
+					addSubnet(s)
+				}
+			}
+		}
+		// On systemd-resolved Linux hosts, /etc/resolv.conf only lists 127.0.0.53 while Tailscale
+		// registers MagicDNS per-link on tailscale0 via D-Bus. Inspect `resolvectl status <iface>`.
+		if !info.MagicDNSActive && info.Interface != "" {
+			if out, rErr := runQuickCmdOutput(1200*time.Millisecond, "resolvectl", "status", info.Interface); rErr == nil {
+				magic, doms := parseResolvectlTailscaleStatus(out)
+				if magic {
+					info.MagicDNSActive = true
+				}
+				for _, d := range doms {
+					addDomain(d)
+				}
+			}
+		}
+	}
+
+	// Cross-platform fallback via `tailscale status --json` (discovers MagicDNS suffix on systemd-resolved
+	// and advertised IPv4/IPv6 subnet routes on macOS/Windows/Linux).
+	if !info.MagicDNSActive || runtime.GOOS != "linux" {
+		if tsBin, lookErr := exec.LookPath("tailscale"); lookErr == nil && tsBin != "" {
+			if out, tErr := runQuickCmdOutput(1500*time.Millisecond, tsBin, "status", "--json"); tErr == nil {
+				magic, doms, subnets := parseTailscaleStatusJSON(out)
+				if magic {
+					info.MagicDNSActive = true
+				}
+				for _, d := range doms {
+					addDomain(d)
+				}
+				for _, s := range subnets {
+					addSubnet(s)
+				}
+			}
+		}
+	}
+
+	sort.Strings(info.SearchDomains)
+	sort.Strings(info.AdvertisedSubnets)
 	return info
+}
+
+func parseResolvectlTailscaleStatus(raw string) (magicActive bool, domains []string) {
+	seen := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		low := strings.ToLower(trimmed)
+		if strings.Contains(low, "100.100.100.100") || strings.Contains(low, "fd7a:115c:a1e0::53") {
+			magicActive = true
+		}
+		if strings.HasPrefix(low, "dns domain:") || strings.HasPrefix(low, "current dns domain:") {
+			if _, rhs, ok := strings.Cut(trimmed, ":"); ok {
+				for _, tok := range strings.Fields(rhs) {
+					clean := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimSpace(tok), "~"), "."))
+					if clean == "" || seen[clean] {
+						continue
+					}
+					if clean == "ts.net" || strings.HasSuffix(clean, ".ts.net") {
+						magicActive = true
+						seen[clean] = true
+						domains = append(domains, clean)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(domains)
+	return magicActive, domains
+}
+
+func parseTailscaleStatusJSON(raw string) (magicActive bool, domains []string, subnets []string) {
+	var doc struct {
+		MagicDNSSuffix string `json:"MagicDNSSuffix"`
+		Peer           map[string]struct {
+			Online        bool     `json:"Online"`
+			PrimaryRoutes []string `json:"PrimaryRoutes"`
+		} `json:"Peer"`
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return false, nil, nil
+	}
+	if suffix := strings.ToLower(strings.Trim(strings.TrimSpace(doc.MagicDNSSuffix), ".")); suffix != "" {
+		magicActive = true
+		domains = append(domains, suffix)
+	}
+	seenSub := map[string]bool{}
+	for _, peer := range doc.Peer {
+		for _, r := range peer.PrimaryRoutes {
+			pfx, err := netip.ParsePrefix(strings.TrimSpace(r))
+			if err != nil || !pfx.IsValid() || pfx.Bits() == 0 {
+				continue
+			}
+			pfx = pfx.Masked()
+			addr := pfx.Addr()
+			if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() ||
+				tailscaleCGNATPrefix.Overlaps(pfx) || tailscaleULAPrefix.Overlaps(pfx) {
+				continue
+			}
+			canon := pfx.String()
+			if !seenSub[canon] {
+				seenSub[canon] = true
+				subnets = append(subnets, canon)
+			}
+		}
+	}
+	sort.Strings(domains)
+	sort.Strings(subnets)
+	return magicActive, domains, subnets
+}
+
+func isZeroTierIfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return len(low) >= 3 && strings.HasPrefix(low, "zt")
+}
+
+func detectSystemZeroTierHost() SystemZeroTierInfo {
+	if runtime.GOOS == "android" {
+		return SystemZeroTierInfo{}
+	}
+	probes := probeHostInterfaces()
+	if len(probes) == 0 {
+		return SystemZeroTierInfo{}
+	}
+	info := analyzeSystemZeroTier(probes)
+	if !info.Detected || runtime.GOOS != "linux" {
+		return info
+	}
+	seen := map[string]bool{}
+	for _, s := range info.Subnets {
+		seen[s] = true
+	}
+	for _, iface := range info.Interfaces {
+		for _, family := range []string{"-4", "-6"} {
+			if out, err := runQuickCmdOutput(1000*time.Millisecond, "ip", family, "route", "show", "dev", iface); err == nil {
+				for _, cidr := range parseInterfaceRouteSubnets(out) {
+					if !seen[cidr] {
+						seen[cidr] = true
+						info.Subnets = append(info.Subnets, cidr)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(info.Subnets)
+	return info
+}
+
+func analyzeSystemZeroTier(ifaces []ifaceProbe) SystemZeroTierInfo {
+	var info SystemZeroTierInfo
+	seenIf := map[string]bool{}
+	seenSub := map[string]bool{}
+	for _, iface := range ifaces {
+		if !iface.Up || !isZeroTierIfaceName(iface.Name) {
+			continue
+		}
+		if !seenIf[iface.Name] {
+			seenIf[iface.Name] = true
+			info.Interfaces = append(info.Interfaces, iface.Name)
+		}
+		for _, pfx := range iface.Prefixes {
+			if !pfx.IsValid() || pfx.Bits() == 0 {
+				continue
+			}
+			addr := pfx.Addr()
+			if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+				continue
+			}
+			canon := pfx.Masked().String()
+			if !seenSub[canon] {
+				seenSub[canon] = true
+				info.Subnets = append(info.Subnets, canon)
+			}
+		}
+	}
+	if len(info.Interfaces) > 0 {
+		info.Detected = true
+		sort.Strings(info.Interfaces)
+		sort.Strings(info.Subnets)
+	}
+	return info
+}
+
+func parseInterfaceRouteSubnets(raw string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		tok := fields[0]
+		if tok == "default" || tok == "throw" || tok == "local" || tok == "broadcast" || tok == "unreachable" || tok == "blackhole" {
+			continue
+		}
+		var pfx netip.Prefix
+		var err error
+		if strings.Contains(tok, "/") {
+			pfx, err = netip.ParsePrefix(tok)
+		} else if addr, aErr := netip.ParseAddr(tok); aErr == nil {
+			if addr.Is4() {
+				pfx = netip.PrefixFrom(addr, 32)
+			} else {
+				pfx = netip.PrefixFrom(addr, 128)
+			}
+		} else {
+			err = aErr
+		}
+		if err != nil || !pfx.IsValid() || pfx.Bits() == 0 {
+			continue
+		}
+		pfx = pfx.Masked()
+		addr := pfx.Addr()
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+			continue
+		}
+		canon := pfx.String()
+		if !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isTUNExcludeVirtualIface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" || low == "lo" || strings.HasPrefix(low, "prismray") {
+		return false
+	}
+	for _, pfx := range []string{
+		"tailscale", "zt", "docker", "br-", "podman", "cni", "virbr", "wg", "veth",
+	} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectTUNExcludeInterfacesHost() []string {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	netIfs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, iface := range netIfs {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isTUNExcludeVirtualIface(iface.Name) && !seen[iface.Name] {
+			seen[iface.Name] = true
+			out = append(out, iface.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func parseTailscaleTable52Subnets(raw, tsIface string) []string {

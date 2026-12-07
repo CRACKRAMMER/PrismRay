@@ -394,13 +394,23 @@ func parseTProxyConfFile(path string) (RouterTProxyConfig, error) {
 		b := v == "1" || strings.EqualFold(v, "true")
 		cfg.BlockIPv6 = &b
 	}
-	if cidrs, err := ipv4RangeToCIDRs(cfg.BypassStartIP, cfg.BypassEndIP, cfg.LanSubnet); err == nil && (cfg.BypassStartIP != "" || cfg.BypassEndIP != "") {
+	if cfg.BypassStartIP == "" && cfg.BypassEndIP == "" {
+		if _, hadStart := kv["BYPASS_START_IP"]; hadStart {
+			if _, hadCIDRs := kv["BYPASS_SRC_CIDRS"]; !hadCIDRs {
+				cfg.BypassSrcCIDRs = []string{}
+			}
+		}
+	} else if cidrs, err := ipv4RangeToCIDRs(cfg.BypassStartIP, cfg.BypassEndIP, cfg.LanSubnet); err == nil {
 		cfg.BypassSrcCIDRs = cidrs
 	}
 	return cfg, nil
 }
 
 func formatTProxyConfFile(cfg RouterTProxyConfig) string {
+	return formatTProxyConfFileWithOptions(cfg, false, false)
+}
+
+func formatTProxyConfFileWithOptions(cfg RouterTProxyConfig, disableIPv6, builtInTailscale bool) string {
 	btoi := func(v bool) string {
 		if v {
 			return "1"
@@ -428,6 +438,7 @@ ROUTE_TABLE=%d
 ROUTE_PREF=%d
 DISABLE_HWNAT=%s
 BLOCK_IPV6=%s
+BUILTIN_TAILSCALE=%s
 `,
 		btoi(cfg.Enabled),
 		normalizeRouterTransparentMode(cfg.Mode),
@@ -448,7 +459,8 @@ BLOCK_IPV6=%s
 		cfg.RouteTable,
 		cfg.RoutePref,
 		btoi(cfg.DisableHWNAT),
-		btoi(cfg.EffectiveBlockIPv6(false)),
+		btoi(cfg.EffectiveBlockIPv6(disableIPv6)),
+		btoi(builtInTailscale),
 	)
 }
 
@@ -668,8 +680,45 @@ func (s *Server) syncRouterTProxyAfterStart(ctx context.Context) {
 	if out, runErr := routerTProxyExecFn(ctx, scriptPath, "start"); runErr != nil {
 		s.ensureOrchestrator().AppendLog("tproxy", "warn", "TPROXY 透明代理规则自动挂载失败: "+strings.TrimSpace(string(out))+" ("+runErr.Error()+")")
 	} else {
-		s.ensureOrchestrator().AppendLog("tproxy", "info", fmt.Sprintf("TPROXY 透明代理已激活（端口 %d，绕过段 %s–%s）", cfg.TProxyPort, cfg.BypassStartIP, cfg.BypassEndIP))
+		bypassNote := "全段代理"
+		if cfg.BypassStartIP != "" && cfg.BypassEndIP != "" {
+			bypassNote = fmt.Sprintf("绕过 %s–%s", cfg.BypassStartIP, cfg.BypassEndIP)
+		}
+		s.ensureOrchestrator().AppendLog("tproxy", "info", fmt.Sprintf("TPROXY 透明代理已激活（端口 %d，%s）", cfg.TProxyPort, bypassNote))
 	}
+}
+
+// resyncTransparentFirewallOnRoutingChange re-writes tproxy.conf / nftables when DisableIPv6 or
+// built-in Tailscale changes while transparent proxy is active. Caller holds s.opMu.
+func (s *Server) resyncTransparentFirewallOnRoutingChange(ctx context.Context) {
+	if s.isLinuxDesktopTProxyMode() {
+		s.syncDesktopTProxyAfterStart(ctx)
+		return
+	}
+	if !s.routerTProxyCapability().Supported {
+		return
+	}
+	scriptPath, confPath := s.routerTProxyPaths()
+	cfg, err := parseTProxyConfFile(confPath)
+	if err != nil || !cfg.Enabled {
+		return
+	}
+	disableIPv6, builtInTS := s.routerTransparentRuntimeFlags()
+	if err := fileutil.WritePrivate(confPath, []byte(formatTProxyConfFileWithOptions(cfg, disableIPv6, builtInTS))); err != nil {
+		return
+	}
+	_, _ = routerTProxyExecFn(ctx, scriptPath, "start")
+}
+
+func (s *Server) routerTransparentRuntimeFlags() (disableIPv6, builtInTailscale bool) {
+	disableIPv6 = true
+	if p, err := s.routingProfile(); err == nil {
+		disableIPv6 = !p.IPv6Enabled()
+	}
+	if tsCfg, err := s.tailscaleConfig(false); err == nil && tsCfg.Enabled {
+		builtInTailscale = true
+	}
+	return disableIPv6, builtInTailscale
 }
 
 // stopRouterTProxyIfActive tears down iptables/nftables TPROXY chains & /tmp/dnsmasq.d drop-in (Fail-Open).
@@ -736,7 +785,8 @@ func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyC
 		}
 	}
 
-	if err := fileutil.WritePrivate(confPath, []byte(formatTProxyConfFile(next))); err != nil {
+	disableIPv6, builtInTS := s.routerTransparentRuntimeFlags()
+	if err := fileutil.WritePrivate(confPath, []byte(formatTProxyConfFileWithOptions(next, disableIPv6, builtInTS))); err != nil {
 		return next, RouterTProxyStatus{}, fmt.Errorf("写入 %s 失败: %w", confPath, err)
 	}
 
@@ -815,7 +865,7 @@ func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyC
 			// Proxy has no nodes yet; keep tproxy.conf saved with Fail-Open (rules will mount once proxy starts).
 			return next, s.queryRouterTProxyStatus(ctx), nil
 		}
-		if out, runErr := routerTProxyExecFn(ctx, scriptPath, "reload"); runErr != nil {
+		if out, runErr := routerTProxyExecFn(ctx, scriptPath, "start"); runErr != nil {
 			_, _ = routerTProxyExecFn(ctx, scriptPath, "stop")
 			rollbackAll()
 			if st.Running {

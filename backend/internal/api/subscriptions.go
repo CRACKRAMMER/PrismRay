@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
+	sbcfg "github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/storage"
 )
 
@@ -788,23 +789,54 @@ func (s *Server) RunMaintenance(ctx context.Context) {
 	}
 }
 
-// maintainMultiNICFailover periodically checks whether the active pinned outbound physical NIC
-// went offline or lost IPv4 connectivity on Linux/macOS desktops, and automatically re-reconciles
-// to fail over to the currently healthy primary default interface (B7).
+func buildHostNetTopologyFingerprint(
+	effectiveDefault string,
+	secondary []sbcfg.InterfaceDirectSubnet,
+	sysTS *sbcfg.SystemTailscaleInfo,
+	sysZT *sbcfg.SystemZeroTierInfo,
+	excludeIfaces []string,
+) string {
+	raw, _ := json.Marshal(struct {
+		Default       string                        `json:"d"`
+		Secondary     []sbcfg.InterfaceDirectSubnet `json:"s,omitempty"`
+		SysTS         *sbcfg.SystemTailscaleInfo    `json:"ts,omitempty"`
+		SysZT         *sbcfg.SystemZeroTierInfo     `json:"zt,omitempty"`
+		ExcludeIfaces []string                      `json:"ex,omitempty"`
+	}{
+		Default:       effectiveDefault,
+		Secondary:     secondary,
+		SysTS:         sysTS,
+		SysZT:         sysZT,
+		ExcludeIfaces: excludeIfaces,
+	})
+	return string(raw)
+}
+
+// maintainMultiNICFailover periodically checks whether the host network topology changed
+// (primary NIC failover, late-booting tailscale0 / table-52 routes, ZeroTier zt* interfaces,
+// or bridge exclude_interface changes on Linux/macOS desktops) and automatically re-reconciles.
 func (s *Server) maintainMultiNICFailover(ctx context.Context) {
 	if s.isAndroidPowerMode() || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") {
 		return
 	}
-	if !s.ensureOrchestrator().Status().Running {
+	st := s.ensureOrchestrator().Status()
+	if !st.Running {
 		return
 	}
 	s.stateMu.Lock()
-	if !s.lastMultiNICCheck.IsZero() && time.Since(s.lastMultiNICCheck) < 30*time.Second {
+	// Check more frequently during the first 90s after process launch to catch boot-order races
+	// where tailscale0 / ZeroTier / DHCP finishes coming up after PrismRay autostarted.
+	checkInterval := 30 * time.Second
+	if !s.startedAt.IsZero() && time.Since(s.startedAt) < 90*time.Second {
+		checkInterval = 12 * time.Second
+	}
+	if !s.lastMultiNICCheck.IsZero() && time.Since(s.lastMultiNICCheck) < checkInterval {
 		s.stateMu.Unlock()
 		return
 	}
 	s.lastMultiNICCheck = time.Now()
 	pinned := s.activePinnedNIC
+	prevFP := s.activeNetTopologyFP
 	s.stateMu.Unlock()
 
 	ifaces, primaryDefault, physCount, err := inspectNetworkInterfaces()
@@ -816,7 +848,28 @@ func (s *Server) maintainMultiNICFailover(ctx context.Context) {
 		configured = strings.TrimSpace(cfg.SingBox.DefaultInterface)
 	}
 	resolved := resolveEffectiveMultiNICRouting(configured, ifaces, primaryDefault, physCount)
-	if resolved.EffectiveDefault == pinned {
+
+	var sysTSPtr *sbcfg.SystemTailscaleInfo
+	routing, _ := s.routingProfile()
+	builtInTS := false
+	if tsCfg, tsErr := s.tailscaleConfig(false); tsErr == nil && tsCfg.Enabled {
+		builtInTS = true
+	}
+	if !builtInTS && routing.BypassSystemTailscaleEnabled() {
+		tsInfo := sbcfg.DetectSystemTailscale()
+		sysTSPtr = &tsInfo
+	}
+	ztInfo := sbcfg.DetectSystemZeroTier()
+	sysZTPtr := &ztInfo
+	var tunExcludeIfaces []string
+	if st.TUNEnabled && runtime.GOOS == "linux" {
+		tunExcludeIfaces = sbcfg.DetectTUNExcludeInterfaces()
+	}
+	nextFP := buildHostNetTopologyFingerprint(resolved.EffectiveDefault, resolved.SecondarySubnets, sysTSPtr, sysZTPtr, tunExcludeIfaces)
+
+	nicChanged := resolved.EffectiveDefault != pinned
+	topoChanged := prevFP != "" && nextFP != prevFP
+	if !nicChanged && !topoChanged {
 		return
 	}
 	if !s.opMu.TryLock() {
@@ -825,7 +878,11 @@ func (s *Server) maintainMultiNICFailover(ctx context.Context) {
 	defer s.opMu.Unlock()
 	if s.ensureOrchestrator().Status().Running {
 		rs := s.runtimeState()
-		s.ensureOrchestrator().AppendLog("system", "warn", fmt.Sprintf("检测到主出站网卡拓扑变化 (%q -> %q)，正在自动热重载切换出口网卡", pinned, resolved.EffectiveDefault))
+		if nicChanged {
+			s.ensureOrchestrator().AppendLog("system", "warn", fmt.Sprintf("检测到主出站网卡拓扑变化 (%q -> %q)，正在自动热重载切换出口网卡", pinned, resolved.EffectiveDefault))
+		} else {
+			s.ensureOrchestrator().AppendLog("system", "info", "检测到宿主机网卡 / Tailscale / ZeroTier 拓扑更新，正在自动同步路由配置")
+		}
 		_, _ = s.reconcileRuntime(ctx, rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 	}
 }

@@ -634,3 +634,37 @@ func TestRouterModeSwitchingSilentRestoreAndCommonRulesSeed(t *testing.T) {
 		t.Fatalf("expected single-NIC host to remain auto_detect_interface, got %+v", singleRes)
 	}
 }
+
+func TestRouterTProxyEmptyBypassBlockIPv6AndNodeIPRollingMerge(t *testing.T) {
+	// 1. Empty BYPASS_START_IP / BYPASS_END_IP clears default BypassSrcCIDRs even if BYPASS_SRC_CIDRS is omitted.
+	tmpConf := filepath.Join(t.TempDir(), "tproxy.conf")
+	rawConf := "ENABLED=1\nMODE=\"tproxy\"\nLAN_IFACE=\"br-lan\"\nLAN_SUBNET=\"192.168.8.0/24\"\nBYPASS_START_IP=\"\"\nBYPASS_END_IP=\"\"\n"
+	if err := os.WriteFile(tmpConf, []byte(rawConf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseTProxyConfFile(tmpConf)
+	if err != nil {
+		t.Fatalf("parseTProxyConfFile failed: %v", err)
+	}
+	if len(parsed.BypassSrcCIDRs) != 0 {
+		t.Fatalf("expected empty BypassSrcCIDRs when start/end IPs are explicitly blank, got %v", parsed.BypassSrcCIDRs)
+	}
+
+	// 2. formatTProxyConfFileWithOptions honors disableIPv6 when BlockIPv6==nil and emits BUILTIN_TAILSCALE.
+	formatted := formatTProxyConfFileWithOptions(parsed, true, true)
+	if !strings.Contains(formatted, "BLOCK_IPV6=1") || !strings.Contains(formatted, "BUILTIN_TAILSCALE=1") {
+		t.Fatalf("expected BLOCK_IPV6=1 and BUILTIN_TAILSCALE=1 in formatted tproxy.conf, got:\n%s", formatted)
+	}
+
+	// 3. mergeObservedNodeIPs retains Anycast/CDN IPs across rotating responses within rolling window.
+	t0 := time.Now()
+	e1 := mergeObservedNodeIPs(resolvedNodeIPEntry{}, []string{"1.1.1.1", "1.1.1.2"}, t0)
+	e2 := mergeObservedNodeIPs(e1, []string{"1.1.1.2", "1.1.1.3"}, t0.Add(5*time.Minute))
+	if len(e2.ips) != 3 || e2.ips[0] != "1.1.1.1" || e2.ips[2] != "1.1.1.3" {
+		t.Fatalf("expected merged rolling IP set [1.1.1.1 1.1.1.2 1.1.1.3], got %v", e2.ips)
+	}
+	e3 := mergeObservedNodeIPs(e2, []string{"1.1.1.1", "1.1.1.3"}, t0.Add(10*time.Minute))
+	if strings.Join(e3.ips, ",") != strings.Join(e2.ips, ",") {
+		t.Fatalf("expected rotating subset to preserve stable IP set without cold-restart churn: %v vs %v", e3.ips, e2.ips)
+	}
+}

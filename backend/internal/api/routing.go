@@ -128,6 +128,9 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		_, applyErr = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 		if applyErr != nil {
 			_ = s.saveRoutingProfile(prev)
+		} else if prev.IPv6Enabled() != profile.IPv6Enabled() {
+			// Re-sync OpenWrt / Linux Desktop transparent firewall IPv6 guard when DisableIPv6 toggles.
+			s.resyncTransparentFirewallOnRoutingChange(r.Context())
 		}
 	}
 	s.opMu.Unlock()
@@ -699,7 +702,108 @@ func (s *Server) syncMissingRuleSetByTagAsync(tag string) {
 
 type resolvedNodeIPEntry struct {
 	ips       []string
+	seenAt    map[string]time.Time
 	updatedAt time.Time
+}
+
+func (s *Server) lookupProxyBypassHost(ctx context.Context, localDNS, host string, udpResolver *net.Resolver) []netip.Addr {
+	raw := strings.TrimSpace(localDNS)
+	low := strings.ToLower(raw)
+	if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "h3://") {
+		endpoint := raw
+		if strings.HasPrefix(low, "h3://") {
+			endpoint = "https://" + raw[len("h3://"):]
+		}
+		var out []netip.Addr
+		for _, qt := range []uint16{1, 28} {
+			if ips, err := s.queryDoHWithType(ctx, endpoint, host, qt, 0); err == nil {
+				for _, ipStr := range ips {
+					if a, pErr := netip.ParseAddr(strings.TrimSpace(ipStr)); pErr == nil {
+						out = append(out, a)
+					}
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	} else if strings.HasPrefix(low, "tls://") {
+		var out []netip.Addr
+		for _, qt := range []uint16{1, 28} {
+			if ips, err := s.queryDoTWithType(ctx, raw, host, qt, 0); err == nil {
+				for _, ipStr := range ips {
+					if a, pErr := netip.ParseAddr(strings.TrimSpace(ipStr)); pErr == nil {
+						out = append(out, a)
+					}
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if udpResolver == nil {
+		udpResolver = net.DefaultResolver
+	}
+	addrs, err := udpResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil && udpResolver != net.DefaultResolver {
+		addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+	if err != nil {
+		return nil
+	}
+	return addrs
+}
+
+func mergeObservedNodeIPs(prev resolvedNodeIPEntry, fresh []string, now time.Time) resolvedNodeIPEntry {
+	const rollingWindow = 30 * time.Minute
+	const maxIPsPerDomain = 16
+	seenAt := make(map[string]time.Time, len(prev.seenAt)+len(fresh))
+	for ip, ts := range prev.seenAt {
+		if now.Sub(ts) <= rollingWindow {
+			seenAt[ip] = ts
+		}
+	}
+	if len(prev.seenAt) == 0 && len(prev.ips) > 0 && now.Sub(prev.updatedAt) <= rollingWindow {
+		for _, ip := range prev.ips {
+			seenAt[ip] = prev.updatedAt
+		}
+	}
+	for _, ip := range fresh {
+		seenAt[ip] = now
+	}
+	type ipRec struct {
+		ip string
+		ts time.Time
+	}
+	recs := make([]ipRec, 0, len(seenAt))
+	for ip, ts := range seenAt {
+		recs = append(recs, ipRec{ip: ip, ts: ts})
+	}
+	if len(recs) > maxIPsPerDomain {
+		sort.Slice(recs, func(i, j int) bool {
+			if !recs[i].ts.Equal(recs[j].ts) {
+				return recs[i].ts.After(recs[j].ts)
+			}
+			return recs[i].ip < recs[j].ip
+		})
+		recs = recs[:maxIPsPerDomain]
+		trimmed := make(map[string]time.Time, len(recs))
+		for _, r := range recs {
+			trimmed[r.ip] = r.ts
+		}
+		seenAt = trimmed
+	}
+	ips := make([]string, 0, len(seenAt))
+	for ip := range seenAt {
+		ips = append(ips, ip)
+	}
+	sort.Strings(ips)
+	return resolvedNodeIPEntry{
+		ips:       ips,
+		seenAt:    seenAt,
+		updatedAt: now,
+	}
 }
 
 func localResolverForNodeBypass(localDNS string) *net.Resolver {
@@ -726,13 +830,14 @@ func localResolverForNodeBypass(localDNS string) *net.Resolver {
 	}
 }
 
-// resolveProxyNodeDomainIPs resolves domain-based saved nodes to IPv4/IPv6 addresses with a 3-minute cache
-// so BypassProxyNodes catches REALITY/Shadowsocks/WireGuard/Hysteria2 traffic even without SNI.
+// resolveProxyNodeDomainIPs resolves domain-based saved nodes to IPv4/IPv6 addresses with a rolling
+// cache so BypassProxyNodes catches REALITY/Shadowsocks/WireGuard/Hysteria2 traffic without
+// triggering cold-restart churn on CDN/Anycast DNS round-robin rotations.
 func (s *Server) resolveProxyNodeDomainIPs(ctx context.Context, nodes []*config.Node, localDNS string, forceRefresh bool) map[string][]string {
 	if len(nodes) == 0 {
 		return nil
 	}
-	const ttl = 3 * time.Minute
+	const ttl = 10 * time.Minute
 	now := time.Now()
 	domainToNodeIDs := map[string][]string{}
 	for _, n := range nodes {
@@ -779,13 +884,10 @@ func (s *Server) resolveProxyNodeDomainIPs(ctx context.Context, nodes []*config.
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				lctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+				lctx, cancel := context.WithTimeout(ctx, 2200*time.Millisecond)
 				defer cancel()
-				addrs, err := resolver.LookupNetIP(lctx, "ip", host)
-				if err != nil && resolver != net.DefaultResolver {
-					addrs, err = net.DefaultResolver.LookupNetIP(lctx, "ip", host)
-				}
-				if err != nil || len(addrs) == 0 {
+				addrs := s.lookupProxyBypassHost(lctx, localDNS, host, resolver)
+				if len(addrs) == 0 {
 					return
 				}
 				seen := map[string]bool{}
@@ -817,10 +919,13 @@ func (s *Server) resolveProxyNodeDomainIPs(ctx context.Context, nodes []*config.
 			s.nodeIPCache = map[string]resolvedNodeIPEntry{}
 		}
 		for _, dom := range needLookup {
-			ips := resolvedByDomain[dom]
-			if len(ips) > 0 {
-				s.nodeIPCache[dom] = resolvedNodeIPEntry{ips: append([]string(nil), ips...), updatedAt: now}
-			} else if prev, ok := s.nodeIPCache[dom]; ok && len(prev.ips) > 0 {
+			freshIPs := resolvedByDomain[dom]
+			prev := s.nodeIPCache[dom]
+			if len(freshIPs) > 0 {
+				merged := mergeObservedNodeIPs(prev, freshIPs, now)
+				s.nodeIPCache[dom] = merged
+				resolvedByDomain[dom] = append([]string(nil), merged.ips...)
+			} else if len(prev.ips) > 0 {
 				// Keep stale IPs on transient DNS failure rather than dropping anti-nesting rules.
 				resolvedByDomain[dom] = append([]string(nil), prev.ips...)
 			}
@@ -901,7 +1006,7 @@ func (s *Server) maintainProxyNodeBypassIPs(ctx context.Context) {
 	s.nodeIPCacheMu.RLock()
 	lastRefresh := s.lastNodeIPRefresh
 	s.nodeIPCacheMu.RUnlock()
-	if !lastRefresh.IsZero() && time.Since(lastRefresh) < 3*time.Minute {
+	if !lastRefresh.IsZero() && time.Since(lastRefresh) < 10*time.Minute {
 		return
 	}
 	s.nodeIPCacheMu.Lock()
