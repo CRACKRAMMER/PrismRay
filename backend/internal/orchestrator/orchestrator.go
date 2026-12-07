@@ -56,36 +56,39 @@ type Options struct {
 
 // ApplyInput captures the complete runtime snapshot compiled and reconciled by the Orchestrator.
 type ApplyInput struct {
-	Nodes               []*config.Node
-	Groups              []storage.Group
-	Listeners           []*config.ListenConfig
-	Routing             ruleset.RoutingProfile
-	RuleSets            []ruleset.RuleSetSpec
-	ActiveNodeID        string
-	ActiveGroupID       string
-	MixedListen         string
-	MixedPort           int
-	DefaultInterface    string
-	SecondaryNICSubnets []sbcfg.InterfaceDirectSubnet
-	TProxyListen        string
-	TProxyPort          int
-	RouterTUNStack      string
-	DNSListen           string
-	DNSPort             int
-	DefaultMark         uint32
-	ClashAPIPort        int
-	ClashAPISecret      string
-	EnableTUN           bool
-	TUNStack            string
-	MultiNIC            bool
-	AndroidMode         bool
-	ProtectPath         string
-	AndroidNetIfPath    string
-	SudoPassword        []byte
-	HighLatencyMS       int
-	Tailscale           *ruleset.TailscaleConfig
-	TailscaleStateDir   string
-	TailscaleStatusPath string
+	Nodes                 []*config.Node
+	Groups                []storage.Group
+	Listeners             []*config.ListenConfig
+	Routing               ruleset.RoutingProfile
+	RuleSets              []ruleset.RuleSetSpec
+	ActiveNodeID          string
+	ActiveGroupID         string
+	MixedListen           string
+	MixedPort             int
+	DefaultInterface      string
+	SecondaryNICSubnets   []sbcfg.InterfaceDirectSubnet
+	TProxyListen          string
+	TProxyPort            int
+	RouterTUNStack        string
+	DNSListen             string
+	DNSPort               int
+	DefaultMark           uint32
+	ClashAPIPort          int
+	ClashAPISecret        string
+	EnableTUN             bool
+	TUNStack              string
+	MultiNIC              bool
+	AndroidMode           bool
+	ProtectPath           string
+	AndroidNetIfPath      string
+	SudoPassword          []byte
+	HighLatencyMS         int
+	ProbeURL              string
+	ConnectTimeoutSeconds int
+	ResolvedNodeIPs       map[string][]string
+	Tailscale             *ruleset.TailscaleConfig
+	TailscaleStateDir     string
+	TailscaleStatusPath   string
 }
 
 // Status summarizes the live state of sing-box and the on-demand Xray coprocessor.
@@ -302,6 +305,7 @@ type Orchestrator struct {
 	lastError            string
 	resolvedSB           string
 	resolvedXray         string
+	lastApplyInput       *ApplyInput
 
 	// Redacted structured log ring buffer + pub/sub
 	logMu             sync.Mutex
@@ -523,7 +527,10 @@ func ResolveBinary(name, configured, envVar, androidSOName string) (string, erro
 func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error) {
 	o.opMu.Lock()
 	defer o.opMu.Unlock()
+	return o.applyLocked(ctx, in, true)
+}
 
+func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRollback bool) (Status, error) {
 	o.registerSecrets(in)
 
 	if in.MixedPort <= 0 {
@@ -543,6 +550,10 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 
 	// Zero-interruption Clash API hot-switch path when already running & topology matches.
 	if o.tryHotSwitch(ctx, in, topoHash) {
+		o.mu.Lock()
+		cp := in
+		o.lastApplyInput = &cp
+		o.mu.Unlock()
 		return o.Status(), nil
 	}
 
@@ -560,8 +571,13 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 	}
 
 	var xrayMark uint32
-	if in.EnableTUN && !in.AndroidMode && runtime.GOOS == "linux" {
-		xrayMark = sbcfg.LinuxAutoRedirectOutputMark
+	if !in.AndroidMode && runtime.GOOS == "linux" {
+		if in.EnableTUN && in.TProxyPort == 0 && strings.TrimSpace(in.RouterTUNStack) == "" {
+			xrayMark = sbcfg.LinuxAutoRedirectOutputMark
+		} else if (in.TProxyPort > 0 || strings.TrimSpace(in.RouterTUNStack) != "") && in.DefaultMark != 0 {
+			// Match sing-box default_mark on Linux TPROXY / LAN-relay TUN so Xray sidecar traffic never loops.
+			xrayMark = in.DefaultMark
+		}
 	}
 
 	// Allocate loopback SOCKS5 bridge ports for Xray-exclusive nodes.
@@ -604,7 +620,11 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 				xrayUseSudo = true
 			}
 		}
-		xrayDoc, err := xraycfg.GenerateSidecarConfig(xraySpecs, mapXrayLogLevel(in.Routing.LogLevel), xrayDefaultMark)
+		xrayIface := ""
+		if !in.AndroidMode && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			xrayIface = strings.TrimSpace(in.DefaultInterface)
+		}
+		xrayDoc, err := xraycfg.GenerateSidecarConfigWithInterface(xraySpecs, mapXrayLogLevel(in.Routing.LogLevel), xrayDefaultMark, xrayIface)
 		if err != nil {
 			o.setLastError(err.Error())
 			return o.Status(), err
@@ -679,6 +699,9 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		IncludeNaive:          includeNaive,
 		CacheFilePath:         filepath.Join(o.workDir, "cache.db"),
 		HighLatencyMS:         in.HighLatencyMS,
+		ProbeURL:              in.ProbeURL,
+		ConnectTimeoutSeconds: in.ConnectTimeoutSeconds,
+		ResolvedNodeIPs:       in.ResolvedNodeIPs,
 		Tailscale:             in.Tailscale,
 		TailscaleStateDir:     in.TailscaleStateDir,
 	})
@@ -698,6 +721,27 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		o.AppendLog("sing-box", "error", msg)
 		o.setLastError(msg)
 		return o.Status(), errors.New(msg)
+	}
+
+	o.mu.RLock()
+	wasRunning := o.running
+	var prevApply *ApplyInput
+	if wasRunning && o.lastApplyInput != nil {
+		cp := *o.lastApplyInput
+		prevApply = &cp
+	}
+	o.mu.RUnlock()
+
+	rollbackOnFailure := func(origErr error) (Status, error) {
+		if allowRollback && prevApply != nil {
+			o.AppendLog("system", "warn", "新配置启动失败，正在自动回滚并恢复先前运行中的核心配置")
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer rbCancel()
+			if _, rbErr := o.applyLocked(rbCtx, *prevApply, false); rbErr != nil {
+				o.AppendLog("system", "error", "自动回滚启动先前配置失败: "+rbErr.Error())
+			}
+		}
+		return o.Status(), origErr
 	}
 
 	// Preflight succeeded; tear down any currently running processes cleanly before starting the new topology.
@@ -722,14 +766,14 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		if err != nil {
 			msg := o.redactString(fmt.Sprintf("failed to start xray coprocessor: %v", err))
 			o.setLastError(msg)
-			return o.Status(), errors.New(msg)
+			return rollbackOnFailure(errors.New(msg))
 		}
 		if err := waitPortOrExit(ctx, xraySpecs[0].ListenPort, 3*time.Second, xProc.doneCh); err != nil {
 			_ = terminateAndWait(xProc, 2*time.Second)
 			msg := o.redactString(fmt.Sprintf("xray coprocessor failed to become ready: %v", err))
 			o.AppendLog("xray", "error", msg)
 			o.setLastError(msg)
-			return o.Status(), errors.New(msg)
+			return rollbackOnFailure(errors.New(msg))
 		}
 		o.AppendLog("system", "info", fmt.Sprintf("xray v26 coprocessor started for %d node(s)", len(xraySpecs)))
 	}
@@ -810,7 +854,7 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		_ = terminateAndWait(xProc, 2*time.Second)
 		msg := o.redactString(fmt.Sprintf("failed to start sing-box: %v", err))
 		o.setLastError(msg)
-		return o.Status(), errors.New(msg)
+		return rollbackOnFailure(errors.New(msg))
 	}
 
 	clashClient := clashapi.New(fmt.Sprintf("127.0.0.1:%d", in.ClashAPIPort), in.ClashAPISecret)
@@ -827,7 +871,7 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 		}
 		o.AppendLog("sing-box", "error", msg)
 		o.setLastError(msg)
-		return o.Status(), errors.New(msg)
+		return rollbackOnFailure(errors.New(msg))
 	}
 	if coreCtrlTokenFile != "" {
 		_ = os.Remove(coreCtrlTokenFile)
@@ -868,6 +912,8 @@ func (o *Orchestrator) Apply(ctx context.Context, in ApplyInput) (Status, error)
 	o.skippedNaive = compiled.SkippedNaive
 	o.resolvedSB = sbBin
 	o.resolvedXray = xrayBin
+	cpApply := in
+	o.lastApplyInput = &cpApply
 	o.lastError = ""
 	o.mu.Unlock()
 
@@ -1018,6 +1064,46 @@ func (o *Orchestrator) HotSwitch(ctx context.Context, selectorTag, targetTag str
 	}
 	o.mu.Unlock()
 	return nil
+}
+
+// ProbeGroupDelay invokes Clash API GET /group/{groupTag}/delay against the running sing-box instance,
+// concurrently testing all members and immediately updating urltest selection.
+func (o *Orchestrator) ProbeGroupDelay(ctx context.Context, groupTag, testURL string, timeoutMS int) (map[string]int, error) {
+	o.mu.RLock()
+	running := o.running
+	clash := o.clash
+	included := o.includedTags
+	o.mu.RUnlock()
+	if !running || clash == nil {
+		return nil, fmt.Errorf("proxy core is not running")
+	}
+	if !included[groupTag] {
+		return nil, fmt.Errorf("group %q not loaded in active topology", groupTag)
+	}
+	return clash.ProbeGroupDelay(ctx, groupTag, testURL, timeoutMS)
+}
+
+// ProbeProxyDelay invokes Clash API GET /proxies/{tag}/delay against a single loaded outbound tag.
+func (o *Orchestrator) ProbeProxyDelay(ctx context.Context, tag, testURL string, timeoutMS int) (int, error) {
+	o.mu.RLock()
+	running := o.running
+	clash := o.clash
+	included := o.includedTags
+	o.mu.RUnlock()
+	if !running || clash == nil {
+		return 0, fmt.Errorf("proxy core is not running")
+	}
+	if !included[tag] {
+		return 0, fmt.Errorf("proxy %q not loaded in active topology", tag)
+	}
+	return clash.ProbeDelay(ctx, tag, testURL, timeoutMS)
+}
+
+// HasLoadedTag reports whether outbound/group tag exists in the active compiled sing-box topology.
+func (o *Orchestrator) HasLoadedTag(tag string) bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.running && o.includedTags != nil && o.includedTags[tag]
 }
 
 // SetLBShardsBlocked switches every shard selector wrapper of the specified load-balance group
@@ -1314,8 +1400,9 @@ var (
 	ansiEscapeRE = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
 	// Matches orphaned SGR color sequences when ESC byte was stripped (e.g. "[36m", "[38;5;184m", "[0m").
 	bareSGRRE = regexp.MustCompile(`\[(?:\d{1,3}(?:;\d{1,3})*)m`)
-	// Matches sing-box outbound node tags in log lines (e.g. outbound/vless[node-xxx]: ...).
-	outboundNodeLogRE = regexp.MustCompile(`outbound/[a-zA-Z0-9_-]+\[(node-[^\]]+)\]`)
+	// Matches sing-box outbound/endpoint node or urltest group tags in log lines
+	// (e.g. outbound/vless[node-xxx], endpoint/wireguard[node-xxx], outbound/urltest[group-xxx-auto]).
+	outboundNodeLogRE = regexp.MustCompile(`(?:outbound|endpoint)/[a-zA-Z0-9_-]+\[((?:node-|group-)[^\]]+)\]`)
 	// Matches Tailscale interactive login URLs logged by sing-box endpoint/tailscale.
 	tailscaleAuthURLRE = regexp.MustCompile(`Waiting for authentication:\s*(https?://\S+)`)
 )
@@ -2671,53 +2758,63 @@ func topologyFingerprint(in ApplyInput, includeNaive bool) (string, error) {
 		})
 	}
 	payload := struct {
-		Nodes             []config.Node
-		Groups            []fpGroup
-		Listeners         []*config.ListenConfig
-		Routing           ruleset.RoutingProfile
-		RuleSets          []ruleset.RuleSetSpec
-		ActiveLBGroupID   string
-		HighLatencyMS     int
-		MixedListen       string
-		MixedPort         int
-		DefaultInterface  string
-		TProxyListen      string
-		TProxyPort        int
-		RouterTUNStack    string
-		DNSListen         string
-		DNSPort           int
-		DefaultMark       uint32
-		EnableTUN         bool
-		TUNStack          string
-		AndroidMode       bool
-		ProtectPath       string
-		IncludeNaive      bool
-		Tailscale         *ruleset.TailscaleConfig
-		TailscaleStateDir string
+		Nodes                 []config.Node
+		Groups                []fpGroup
+		Listeners             []*config.ListenConfig
+		Routing               ruleset.RoutingProfile
+		RuleSets              []ruleset.RuleSetSpec
+		ActiveLBGroupID       string
+		HighLatencyMS         int
+		ProbeURL              string
+		ConnectTimeoutSeconds int
+		ResolvedNodeIPs       map[string][]string
+		MixedListen           string
+		MixedPort             int
+		DefaultInterface      string
+		SecondaryNICSubnets   []sbcfg.InterfaceDirectSubnet
+		TProxyListen          string
+		TProxyPort            int
+		RouterTUNStack        string
+		DNSListen             string
+		DNSPort               int
+		DefaultMark           uint32
+		EnableTUN             bool
+		TUNStack              string
+		MultiNIC              bool
+		AndroidMode           bool
+		ProtectPath           string
+		IncludeNaive          bool
+		Tailscale             *ruleset.TailscaleConfig
+		TailscaleStateDir     string
 	}{
-		Nodes:             nodes,
-		Groups:            groups,
-		Listeners:         in.Listeners,
-		Routing:           in.Routing,
-		RuleSets:          in.RuleSets,
-		ActiveLBGroupID:   activeLBGroupID,
-		HighLatencyMS:     in.HighLatencyMS,
-		MixedListen:       in.MixedListen,
-		MixedPort:         in.MixedPort,
-		DefaultInterface:  in.DefaultInterface,
-		TProxyListen:      in.TProxyListen,
-		TProxyPort:        in.TProxyPort,
-		RouterTUNStack:    in.RouterTUNStack,
-		DNSListen:         in.DNSListen,
-		DNSPort:           in.DNSPort,
-		DefaultMark:       in.DefaultMark,
-		EnableTUN:         in.EnableTUN,
-		TUNStack:          in.TUNStack,
-		AndroidMode:       in.AndroidMode,
-		ProtectPath:       in.ProtectPath,
-		IncludeNaive:      includeNaive,
-		Tailscale:         in.Tailscale,
-		TailscaleStateDir: in.TailscaleStateDir,
+		Nodes:                 nodes,
+		Groups:                groups,
+		Listeners:             in.Listeners,
+		Routing:               in.Routing,
+		RuleSets:              in.RuleSets,
+		ActiveLBGroupID:       activeLBGroupID,
+		HighLatencyMS:         in.HighLatencyMS,
+		ProbeURL:              in.ProbeURL,
+		ConnectTimeoutSeconds: in.ConnectTimeoutSeconds,
+		ResolvedNodeIPs:       in.ResolvedNodeIPs,
+		MixedListen:           in.MixedListen,
+		MixedPort:             in.MixedPort,
+		DefaultInterface:      in.DefaultInterface,
+		SecondaryNICSubnets:   in.SecondaryNICSubnets,
+		TProxyListen:          in.TProxyListen,
+		TProxyPort:            in.TProxyPort,
+		RouterTUNStack:        in.RouterTUNStack,
+		DNSListen:             in.DNSListen,
+		DNSPort:               in.DNSPort,
+		DefaultMark:           in.DefaultMark,
+		EnableTUN:             in.EnableTUN,
+		TUNStack:              in.TUNStack,
+		MultiNIC:              in.MultiNIC,
+		AndroidMode:           in.AndroidMode,
+		ProtectPath:           in.ProtectPath,
+		IncludeNaive:          includeNaive,
+		Tailscale:             in.Tailscale,
+		TailscaleStateDir:     in.TailscaleStateDir,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

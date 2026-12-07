@@ -739,6 +739,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                   onChange={(e) => setField("fingerprint", e.target.value)}
                 >
                   <option value="">Default</option>
+                  <option value="none">none (Disable uTLS)</option>
                   <option value="chrome">chrome</option>
                   <option value="firefox">firefox</option>
                   <option value="safari">safari</option>

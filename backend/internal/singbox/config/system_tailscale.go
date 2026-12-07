@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strings"
@@ -18,12 +19,34 @@ var (
 
 // SystemTailscaleInfo describes an active host-level (external) Tailscale daemon/interface.
 type SystemTailscaleInfo struct {
-	Detected       bool     `json:"detected"`
-	Interface      string   `json:"interface,omitempty"`
-	IPv4           string   `json:"ipv4,omitempty"`
-	IPv6           string   `json:"ipv6,omitempty"`
-	MagicDNSActive bool     `json:"magic_dns_active"`
-	SearchDomains  []string `json:"search_domains,omitempty"`
+	Detected          bool     `json:"detected"`
+	Interface         string   `json:"interface,omitempty"`
+	IPv4              string   `json:"ipv4,omitempty"`
+	IPv6              string   `json:"ipv6,omitempty"`
+	MagicDNSActive    bool     `json:"magic_dns_active"`
+	SearchDomains     []string `json:"search_domains,omitempty"`
+	AdvertisedSubnets []string `json:"advertised_subnets,omitempty"`
+}
+
+// EffectiveBypassSubnets returns Tailscale CGNAT/ULA prefixes plus any detected Linux table-52 advertised subnet routes.
+func (s SystemTailscaleInfo) EffectiveBypassSubnets() []string {
+	seen := map[string]bool{
+		"100.64.0.0/10":       true,
+		"fd7a:115c:a1e0::/48": true,
+	}
+	out := []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"}
+	for _, raw := range s.AdvertisedSubnets {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		canon := pfx.Masked().String()
+		if !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	return out
 }
 
 // EffectiveSearchDomains returns deduplicated DNS suffixes (always including "ts.net") for system MagicDNS.
@@ -101,7 +124,71 @@ func detectSystemTailscaleHost() SystemTailscaleInfo {
 			resolvRaw = string(data)
 		}
 	}
-	return analyzeSystemTailscale(probes, resolvRaw, runtime.GOOS)
+	info := analyzeSystemTailscale(probes, resolvRaw, runtime.GOOS)
+	if info.Detected && runtime.GOOS == "linux" {
+		if out, rErr := exec.Command("ip", "route", "show", "table", "52").Output(); rErr == nil {
+			info.AdvertisedSubnets = parseTailscaleTable52Subnets(string(out), info.Interface)
+		}
+	}
+	return info
+}
+
+func parseTailscaleTable52Subnets(raw, tsIface string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 3 {
+			continue
+		}
+		if fields[0] == "default" || fields[0] == "throw" || fields[0] == "local" || fields[0] == "broadcast" {
+			continue
+		}
+		// Only collect routes explicitly pointing out the Tailscale interface.
+		if tsIface != "" {
+			matchedDev := false
+			for i := 0; i < len(fields)-1; i++ {
+				if fields[i] == "dev" && fields[i+1] == tsIface {
+					matchedDev = true
+					break
+				}
+			}
+			if !matchedDev {
+				continue
+			}
+		}
+		tok := fields[0]
+		var pfx netip.Prefix
+		var err error
+		if strings.Contains(tok, "/") {
+			pfx, err = netip.ParsePrefix(tok)
+		} else if addr, aErr := netip.ParseAddr(tok); aErr == nil {
+			if addr.Is4() {
+				pfx = netip.PrefixFrom(addr, 32)
+			} else {
+				pfx = netip.PrefixFrom(addr, 128)
+			}
+		} else {
+			err = aErr
+		}
+		if err != nil || !pfx.IsValid() || pfx.Bits() == 0 {
+			continue
+		}
+		pfx = pfx.Masked()
+		// Skip already-covered Tailscale CGNAT/ULA prefixes and loopback/link-local.
+		addr := pfx.Addr()
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() ||
+			tailscaleCGNATPrefix.Overlaps(pfx) || tailscaleULAPrefix.Overlaps(pfx) {
+			continue
+		}
+		canon := pfx.String()
+		if !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func isLikelySystemTailscaleIface(name string, goos string) bool {

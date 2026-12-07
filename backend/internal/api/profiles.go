@@ -202,11 +202,14 @@ func buildTemplateRoutingProfile(template string, base ruleset.RoutingProfile, a
 	case "travel":
 		p = ruleset.DefaultRoutingProfile()
 		p.Mode = "global"
+		p.RuleStrategy = "custom"
+		p.CustomFinalOutbound = "proxy"
 		p.BypassLAN = true
 		p.AllowLANBroadcast = false
 		p.BypassCN = false
 		p.BlockAds = true
 		p.KillSwitch = ruleset.BoolPtr(true)
+		p.OutagePolicy = "kill_switch"
 		p.WebRTCMode = "block"
 	default:
 		// Keep cloned base document.

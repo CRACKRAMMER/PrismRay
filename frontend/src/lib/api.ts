@@ -188,12 +188,17 @@ export interface RoutingRule {
 
 export interface RoutingProfile {
   mode: string;
+  rule_strategy?: "whitelist" | "blacklist" | "custom";
+  blacklist_rule_set?: "not_cn" | "gfw";
+  custom_final_outbound?: "direct" | "proxy";
   block_ads: boolean;
   bypass_lan: boolean;
   allow_lan_broadcast?: boolean;
   bypass_cn: boolean;
+  bypass_proxy_nodes?: boolean;
   bypass_system_tailscale?: boolean;
   disable_ipv6?: boolean;
+  pre_resolve_ipv4?: boolean;
   local_dns: string;
   remote_dns: string;
   domain_strategy?: string;
@@ -203,7 +208,9 @@ export interface RoutingProfile {
   fake_ip_v6_range?: string;
   fake_ip_filter?: string[];
   kill_switch?: boolean;
+  outage_policy?: "kill_switch" | "keep_retrying" | "direct_fallback";
   webrtc_mode?: "block" | "proxy" | "direct";
+  webrtc_exempt_p2p?: boolean;
   log_level?: string;
   per_app_mode?: string;
   per_app_packages?: string[];
@@ -218,6 +225,7 @@ export interface SystemTailscaleInfo {
   ipv6?: string;
   magic_dns_active?: boolean;
   search_domains?: string[];
+  advertised_subnets?: string[];
 }
 
 export interface TailscaleConfig {
@@ -231,6 +239,7 @@ export interface TailscaleConfig {
   accept_routes: boolean;
   exit_node?: string;
   exit_node_allow_lan?: boolean;
+  exit_node_route_all?: boolean;
   advertise_routes?: string[];
   advertise_exit_node?: boolean;
   magic_dns: boolean;
@@ -351,6 +360,7 @@ export interface HealthSettings {
   speed_down_url: string;
   speed_up_url: string;
   interval_seconds: number;
+  connect_timeout_seconds?: number;
   tolerance_ms: number;
   high_latency_ms?: number;
   priority_rule: "latency_first" | "speed_first" | "hybrid_score";
@@ -536,6 +546,8 @@ export type RouterTransparentMode = "tproxy" | "tun-system" | "tun-gvisor" | "tu
 export interface RouterTProxyConfig {
   enabled: boolean;
   mode?: RouterTransparentMode;
+  lan_relay_enabled?: boolean;
+  block_ipv6?: boolean;
   lan_iface: string;
   lan_subnet: string;
   bypass_start_ip: string;
@@ -561,6 +573,9 @@ export interface RouterTProxyStatus {
   privilege_ready?: boolean;
   unsupported_reason?: string;
   active: boolean;
+  lan_relay_active?: boolean;
+  ip_forward_enabled?: boolean;
+  block_ipv6_active?: boolean;
   mode?: RouterTransparentMode | string;
   iptables_rules: number;
   ip_rule_present: boolean;
@@ -620,6 +635,8 @@ export interface ProcessStatus {
   active_tag: string;
   tun_enabled: boolean;
   tproxy_enabled?: boolean;
+  lan_relay_active?: boolean;
+  fakeip_disabled?: boolean;
   tproxy_port?: number;
   tproxy_mode?: RouterTransparentMode | string;
   default_interface?: string;
@@ -646,6 +663,11 @@ export interface ProcessStatus {
   kill_switch_enabled?: boolean;
   kill_switch_tripped?: boolean;
   kill_switch_reason?: string;
+  outage_policy?: "kill_switch" | "keep_retrying" | "direct_fallback";
+  outage_active?: boolean;
+  all_nodes_timed_out?: boolean;
+  recovery_attempt?: number;
+  next_recovery_probe_at?: string;
 }
 
 export interface AuthStatus {
@@ -660,6 +682,7 @@ export interface AuthStatus {
   biometric_enabled?: boolean;
   bootstrap_token_required?: boolean;
   proxy_running?: boolean;
+  tailscale_running?: boolean;
   idle_lock_minutes?: number;
   auto_start_proxy_when_locked?: boolean;
   biometric_auto_prompt?: boolean;

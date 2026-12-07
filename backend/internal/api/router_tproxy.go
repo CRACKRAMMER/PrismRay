@@ -24,25 +24,35 @@ import (
 
 // RouterTProxyConfig models /opt/prismray/tproxy.conf for direct editing from PrismRay UI/API.
 type RouterTProxyConfig struct {
-	Enabled        bool     `json:"enabled"`
-	Mode           string   `json:"mode"` // "tproxy" | "tun-system" | "tun-gvisor" | "tun-mixed"
-	LanIface       string   `json:"lan_iface"`
-	LanSubnet      string   `json:"lan_subnet"`
-	BypassStartIP  string   `json:"bypass_start_ip"`
-	BypassEndIP    string   `json:"bypass_end_ip"`
-	BypassSrcCIDRs []string `json:"bypass_src_cidrs"`
-	ExtraBypassSrc []string `json:"extra_bypass_src"`
-	ExtraBypassDst []string `json:"extra_bypass_dst"`
-	TProxyListen   string   `json:"tproxy_listen"`
-	TProxyPort     int      `json:"tproxy_port"`
-	DNSEnabled     bool     `json:"dns_enabled"`
-	DNSListen      string   `json:"dns_listen"`
-	DNSPort        int      `json:"dns_port"`
-	FWMark         string   `json:"fwmark"`
-	OutboundMark   uint32   `json:"outbound_mark"`
-	RouteTable     int      `json:"route_table"`
-	RoutePref      int      `json:"route_pref"`
-	DisableHWNAT   bool     `json:"disable_hwnat"`
+	Enabled         bool     `json:"enabled"`
+	Mode            string   `json:"mode"` // "tproxy" | "tun-system" | "tun-gvisor" | "tun-mixed"
+	LanRelayEnabled bool     `json:"lan_relay_enabled,omitempty"`
+	BlockIPv6       *bool    `json:"block_ipv6,omitempty"`
+	LanIface        string   `json:"lan_iface"`
+	LanSubnet       string   `json:"lan_subnet"`
+	BypassStartIP   string   `json:"bypass_start_ip"`
+	BypassEndIP     string   `json:"bypass_end_ip"`
+	BypassSrcCIDRs  []string `json:"bypass_src_cidrs"`
+	ExtraBypassSrc  []string `json:"extra_bypass_src"`
+	ExtraBypassDst  []string `json:"extra_bypass_dst"`
+	TProxyListen    string   `json:"tproxy_listen"`
+	TProxyPort      int      `json:"tproxy_port"`
+	DNSEnabled      bool     `json:"dns_enabled"`
+	DNSListen       string   `json:"dns_listen"`
+	DNSPort         int      `json:"dns_port"`
+	FWMark          string   `json:"fwmark"`
+	OutboundMark    uint32   `json:"outbound_mark"`
+	RouteTable      int      `json:"route_table"`
+	RoutePref       int      `json:"route_pref"`
+	DisableHWNAT    bool     `json:"disable_hwnat"`
+}
+
+// EffectiveBlockIPv6 resolves whether firewall-level global IPv6 blocking should be enforced.
+func (c RouterTProxyConfig) EffectiveBlockIPv6(disableIPv6 bool) bool {
+	if c.BlockIPv6 != nil {
+		return *c.BlockIPv6
+	}
+	return disableIPv6
 }
 
 // RouterTProxyStatus summarizes live transparent proxy (TPROXY / TUN), firewall, dnsmasq, and mtkhnat status.
@@ -53,6 +63,9 @@ type RouterTProxyStatus struct {
 	UnsupportedReason string `json:"unsupported_reason,omitempty"`
 	Mode              string `json:"mode,omitempty"`
 	Active            bool   `json:"active"`
+	LanRelayActive    bool   `json:"lan_relay_active,omitempty"`
+	IPForwardEnabled  bool   `json:"ip_forward_enabled,omitempty"`
+	BlockIPv6Active   bool   `json:"block_ipv6_active,omitempty"`
 	IPTablesRules     int    `json:"iptables_rules"`
 	IPRulePresent     bool   `json:"ip_rule_present"`
 	DNSMasqActive     bool   `json:"dnsmasq_active"`
@@ -377,6 +390,10 @@ func parseTProxyConfFile(path string) (RouterTProxyConfig, error) {
 	if v, ok := kv["DISABLE_HWNAT"]; ok {
 		cfg.DisableHWNAT = v == "1" || strings.EqualFold(v, "true")
 	}
+	if v, ok := kv["BLOCK_IPV6"]; ok {
+		b := v == "1" || strings.EqualFold(v, "true")
+		cfg.BlockIPv6 = &b
+	}
 	if cidrs, err := ipv4RangeToCIDRs(cfg.BypassStartIP, cfg.BypassEndIP, cfg.LanSubnet); err == nil && (cfg.BypassStartIP != "" || cfg.BypassEndIP != "") {
 		cfg.BypassSrcCIDRs = cidrs
 	}
@@ -410,6 +427,7 @@ OUTBOUND_MARK="0x%x"
 ROUTE_TABLE=%d
 ROUTE_PREF=%d
 DISABLE_HWNAT=%s
+BLOCK_IPV6=%s
 `,
 		btoi(cfg.Enabled),
 		normalizeRouterTransparentMode(cfg.Mode),
@@ -430,6 +448,7 @@ DISABLE_HWNAT=%s
 		cfg.RouteTable,
 		cfg.RoutePref,
 		btoi(cfg.DisableHWNAT),
+		btoi(cfg.EffectiveBlockIPv6(false)),
 	)
 }
 

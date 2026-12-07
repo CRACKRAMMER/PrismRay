@@ -396,6 +396,8 @@ func (s *Server) RestoreLastSession(ctx context.Context) {
 		return
 	}
 	s.maybeSeedCommonRules()
+	// Hydrate persisted Linux desktop TPROXY / LAN-relay TUN configuration before reconciling (B4).
+	s.hydrateDesktopTransparentConfig()
 
 	effectiveTUN := wantTUN
 	if effectiveTUN && !s.runtimeCapabilities().TUN.Supported {
@@ -527,6 +529,8 @@ func (s *Server) reconcileRuntime(ctx context.Context, activeNodeID, activeGroup
 }
 
 func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, activeGroupID string, enableTUN, syncTProxy bool) (orchestrator.Status, error) {
+	s.reconciling.Add(1)
+	defer s.reconciling.Add(-1)
 	orch := s.ensureOrchestrator()
 	androidMode, protectPath := s.androidRuntimeSettings()
 
@@ -641,6 +645,10 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		tsStateDir = s.tailscaleStateDir()
 		_ = os.MkdirAll(tsStateDir, 0o700)
 	}
+	var resolvedNodeIPs map[string][]string
+	if routing.BypassProxyNodes && routing.Mode != "direct" {
+		resolvedNodeIPs = s.resolveProxyNodeDomainIPs(ctx, nodes, routing.LocalDNS, false)
+	}
 	multiNIC := false
 	effectiveDefaultInterface := defaultInterface
 	var secondaryNICSubnets []sbcfg.InterfaceDirectSubnet
@@ -662,42 +670,48 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		}
 	}
 	in := orchestrator.ApplyInput{
-		Nodes:               nodes,
-		Groups:              groups,
-		Listeners:           listeners,
-		Routing:             routing,
-		RuleSets:            ruleSets,
-		ActiveNodeID:        activeNodeID,
-		ActiveGroupID:       activeGroupID,
-		MixedListen:         mixedListen,
-		MixedPort:           mixedPort,
-		DefaultInterface:    effectiveDefaultInterface,
-		SecondaryNICSubnets: secondaryNICSubnets,
-		TProxyListen:        tproxyListen,
-		TProxyPort:          tproxyPort,
-		RouterTUNStack:      routerTUNStack,
-		DNSListen:           dnsListen,
-		DNSPort:             dnsPort,
-		DefaultMark:         defaultMark,
-		ClashAPIPort:        clashPort,
-		ClashAPISecret:      clashSecret,
-		EnableTUN:           enableTUN,
-		TUNStack:            s.runtimeState().tunStack,
-		MultiNIC:            multiNIC,
-		AndroidMode:         androidMode,
-		ProtectPath:         protectPath,
-		AndroidNetIfPath:    s.androidNetIfPath(),
-		SudoPassword:        sudoPass,
-		HighLatencyMS:       hs.HighLatencyMS,
-		Tailscale:           tsCfgPtr,
-		TailscaleStateDir:   tsStateDir,
-		TailscaleStatusPath: s.tailscaleStatusPath(),
+		Nodes:                 nodes,
+		Groups:                groups,
+		Listeners:             listeners,
+		Routing:               routing,
+		RuleSets:              ruleSets,
+		ActiveNodeID:          activeNodeID,
+		ActiveGroupID:         activeGroupID,
+		MixedListen:           mixedListen,
+		MixedPort:             mixedPort,
+		DefaultInterface:      effectiveDefaultInterface,
+		SecondaryNICSubnets:   secondaryNICSubnets,
+		TProxyListen:          tproxyListen,
+		TProxyPort:            tproxyPort,
+		RouterTUNStack:        routerTUNStack,
+		DNSListen:             dnsListen,
+		DNSPort:               dnsPort,
+		DefaultMark:           defaultMark,
+		ClashAPIPort:          clashPort,
+		ClashAPISecret:        clashSecret,
+		EnableTUN:             enableTUN,
+		TUNStack:              s.runtimeState().tunStack,
+		MultiNIC:              multiNIC,
+		AndroidMode:           androidMode,
+		ProtectPath:           protectPath,
+		AndroidNetIfPath:      s.androidNetIfPath(),
+		SudoPassword:          sudoPass,
+		HighLatencyMS:         hs.HighLatencyMS,
+		ProbeURL:              hs.URL,
+		ConnectTimeoutSeconds: hs.ConnectTimeoutSeconds,
+		ResolvedNodeIPs:       resolvedNodeIPs,
+		Tailscale:             tsCfgPtr,
+		TailscaleStateDir:     tsStateDir,
+		TailscaleStatusPath:   s.tailscaleStatusPath(),
 	}
 
 	st, err := orch.Apply(ctx, in)
 	if err != nil {
 		return st, &httpError{Code: http.StatusBadGateway, Msg: err.Error()}
 	}
+	s.stateMu.Lock()
+	s.activePinnedNIC = effectiveDefaultInterface
+	s.stateMu.Unlock()
 	s.persistRuntimeSelection(activeNodeID, activeGroupID, enableTUN)
 	s.persistWantRunning(true)
 	if androidMode {

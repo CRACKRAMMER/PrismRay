@@ -29,6 +29,7 @@ import {
 } from "../lib/api.ts";
 import { formatBytes } from "../lib/helpers.ts";
 import { useAppStore } from "../store/appStore.ts";
+import { HelpTip } from "./HelpTip.tsx";
 import { Button } from "./ui/button.tsx";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card.tsx";
 import { Input } from "./ui/input.tsx";
@@ -45,6 +46,7 @@ const DEFAULT_TS: TailscaleConfig = {
   accept_routes: true,
   exit_node: "",
   exit_node_allow_lan: false,
+  exit_node_route_all: false,
   magic_dns: true,
   extra_domains: [],
   extra_subnets: [],
@@ -468,6 +470,30 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
                   {tr("tailscale.systemDetectedBadge", { iface: sysTailscale.interface || "tailscale0" })}
                 </span>
               ) : null}
+              {!isAndroidClient() ? (
+                <span className="badge-radius border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {tr("tailscale.modeLabel")}:{" "}
+                  {cfg.enabled
+                    ? tr("tailscale.modeBuiltin")
+                    : routing?.bypass_system_tailscale !== false
+                      ? tr("tailscale.modeBypassSystem")
+                      : tr("tailscale.modeOff")}
+                </span>
+              ) : null}
+              {!cfg.enabled &&
+              !isAndroidClient() &&
+              sysTailscale?.advertised_subnets &&
+              sysTailscale.advertised_subnets.length > 0 ? (
+                <span
+                  title={sysTailscale.advertised_subnets.join(", ")}
+                  className="badge-radius border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary"
+                >
+                  {tr("tailscale.table52Subnets")}: {sysTailscale.advertised_subnets.slice(0, 2).join(", ")}
+                  {sysTailscale.advertised_subnets.length > 2
+                    ? ` +${sysTailscale.advertised_subnets.length - 2}`
+                    : ""}
+                </span>
+              ) : null}
             </div>
             <CardDescription className="text-xs leading-relaxed">{tr("tailscale.subtitle")}</CardDescription>
             {tailscaleUnsupported ? (
@@ -876,13 +902,28 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
               />
             </label>
             {cfg.exit_node?.trim() ? (
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span>{tr("tailscale.exitNodeAllowLan")}</span>
-                <Switch
-                  checked={Boolean(cfg.exit_node_allow_lan)}
-                  onCheckedChange={(checked) => setCfg((prev) => ({ ...prev, exit_node_allow_lan: checked }))}
-                />
-              </label>
+              <>
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <span>{tr("tailscale.exitNodeAllowLan")}</span>
+                  <Switch
+                    checked={Boolean(cfg.exit_node_allow_lan)}
+                    onCheckedChange={(checked) => setCfg((prev) => ({ ...prev, exit_node_allow_lan: checked }))}
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-1">
+                    <span>{tr("tailscale.exitNodeRouteAll")}</span>
+                    <HelpTip
+                      ariaLabel={tr("tailscale.exitNodeRouteAll")}
+                      text={tr("tailscale.exitNodeRouteAllHint")}
+                    />
+                  </span>
+                  <Switch
+                    checked={Boolean(cfg.exit_node_route_all)}
+                    onCheckedChange={(checked) => setCfg((prev) => ({ ...prev, exit_node_route_all: checked }))}
+                  />
+                </label>
+              </>
             ) : null}
           </div>
 

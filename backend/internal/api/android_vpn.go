@@ -275,8 +275,14 @@ func (s *Server) handleAndroidVPNTelemetry(w http.ResponseWriter, r *http.Reques
 		activeGroupID = st.ActiveGroupID
 	}
 
+	uiLocked := s.auth != nil && s.auth.UILocked()
 	activeLabel := ""
-	if activeGroupID != "" && s.store != nil {
+	if uiLocked {
+		// Hide sensitive node/group names while the UI is locked; keep VPN notification & live throughput active.
+		if st.Running {
+			activeLabel = "PrismRay VPN"
+		}
+	} else if activeGroupID != "" && s.store != nil {
 		var groupName, selectedNodeID string
 		if groups, err := s.store.ListGroups(); err == nil {
 			for _, g := range groups {
@@ -506,4 +512,104 @@ func (s *Server) handleAndroidVPNError(w http.ResponseWriter, r *http.Request) {
 		s.ensureOrchestrator().AppendLog("android-vpn", "error", msg)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recorded": msg != ""})
+}
+
+func (s *Server) buildAndroidTailscaleTilePayload() (map[string]any, error) {
+	cfg, err := s.tailscaleConfig(false)
+	if err != nil {
+		return nil, err
+	}
+	stateInit := s.tailscaleStateExists()
+	rtStatus := s.tailscaleRuntimeStatus(cfg, stateInit)
+	vpnActive := s.ensureAndroidVPN().Status().Active && s.ensureOrchestrator().Status().Running
+	allowLANBroadcast := false
+	if prof, pErr := s.routingProfile(); pErr == nil {
+		allowLANBroadcast = prof.BypassLAN && prof.AllowLANBroadcast
+	}
+	uiLocked := s.auth != nil && s.auth.UILocked()
+	payload := map[string]any{
+		"enabled":             cfg.Enabled,
+		"state":               rtStatus.State,
+		"configured":          cfg.HasAuthKey || stateInit,
+		"vpn_active":          vpnActive,
+		"allow_lan_broadcast": allowLANBroadcast,
+	}
+	// Expose non-essential display details (hostname / Tailscale IPv4) only when UI is unlocked.
+	if !uiLocked {
+		payload["hostname"] = strings.TrimSpace(rtStatus.Hostname)
+		payload["ipv4"] = strings.TrimSpace(rtStatus.IPv4)
+	}
+	return payload, nil
+}
+
+// handleAndroidTailscaleStatus serves minimal, non-sensitive Tailscale status for Android Quick Settings tiles
+// even when the app UI session is locked (never exposes peers, control URLs, exit nodes, or auth keys).
+func (s *Server) handleAndroidTailscaleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	payload, err := s.buildAndroidTailscaleTilePayload()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// handleAndroidTailscaleToggle flips ONLY TailscaleConfig.Enabled from the Android Quick Settings tile
+// without exposing or overwriting stored credentials or Tailnet configuration while UI-locked.
+func (s *Server) handleAndroidTailscaleToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if s.store == nil {
+		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	s.opMu.Lock()
+	cfg, err := s.tailscaleConfig(false)
+	if err != nil {
+		s.opMu.Unlock()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	prev := cfg
+	cfg.Enabled = req.Enabled
+	cfg.AuthKey = ""
+	cfg.ClearAuthKey = false
+	if err := s.store.PutSetting(tailscaleSettingKey, cfg); err != nil {
+		s.opMu.Unlock()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var applyErr error
+	if s.ensureOrchestrator().Status().Running {
+		rs := s.runtimeState()
+		_, applyErr = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
+		if applyErr != nil {
+			_ = s.store.PutSetting(tailscaleSettingKey, prev)
+		}
+	}
+	s.opMu.Unlock()
+
+	if applyErr != nil {
+		respondError(w, applyErr, http.StatusBadGateway)
+		return
+	}
+	payload, err := s.buildAndroidTailscaleTilePayload()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }

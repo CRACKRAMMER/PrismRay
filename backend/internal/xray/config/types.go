@@ -110,7 +110,8 @@ type StreamSettings struct {
 }
 
 type SockoptConfig struct {
-	Mark uint32 `json:"mark,omitempty"`
+	Mark      uint32 `json:"mark,omitempty"`
+	Interface string `json:"interface,omitempty"`
 }
 
 type HTTPUpgradeConfig struct {

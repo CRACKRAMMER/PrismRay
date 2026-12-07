@@ -73,18 +73,29 @@ type Server struct {
 	cachedRoutingMode       string
 	allowLANFetch           atomic.Bool
 	desktopTProxyMounted    atomic.Bool
+	reconciling             atomic.Int32
 	ksMu                    sync.RWMutex
 	intendedActiveTag       string
 	killSwitchTripped       bool
 	killSwitchFailures      int
 	killSwitchReason        string
+	outageActive            bool
+	outageAllTimedOut       bool
+	recoveryAttempt         int
+	nextRecoveryProbeAt     time.Time
 	lastKillSwitchCheck     time.Time
+	lastMultiNICCheck       time.Time
+	activePinnedNIC         string
+	nodeIPCacheMu           sync.RWMutex
+	nodeIPCache             map[string]resolvedNodeIPEntry
+	lastNodeIPRefresh       time.Time
 	ruleSetSyncMu           sync.Mutex
 	lastRuleSetCheck        time.Time
 	autoSyncedRuleSets      atomic.Bool
 	failMu                  sync.Mutex
 	nodeFailTimes           map[string][]time.Time
 	nodeFastProbeAt         map[string]time.Time
+	groupFastProbeAt        map[string]time.Time
 	subBackoffMu            sync.Mutex
 	subBackoff              map[string]subRetryState
 	bioMu                   sync.Mutex
@@ -279,7 +290,8 @@ func isBackgroundPollingRoute(r *http.Request) bool {
 		"/api/auth/status",
 		"/api/router/tproxy",
 		"/api/vpn/android/status",
-		"/api/vpn/android/telemetry":
+		"/api/vpn/android/telemetry",
+		"/api/vpn/android/tailscale/status":
 		return true
 	default:
 		return false
@@ -316,6 +328,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tun/authorize", s.handleTUNAuthorize)
 	mux.HandleFunc("GET /api/vpn/android/status", s.handleAndroidVPNStatus)
 	mux.HandleFunc("GET /api/vpn/android/telemetry", s.handleAndroidVPNTelemetry)
+	mux.HandleFunc("GET /api/vpn/android/tailscale/status", s.handleAndroidTailscaleStatus)
+	mux.HandleFunc("POST /api/vpn/android/tailscale/toggle", s.handleAndroidTailscaleToggle)
 	mux.HandleFunc("POST /api/vpn/android/start", s.handleAndroidVPNStart)
 	mux.HandleFunc("POST /api/vpn/android/stop", s.handleAndroidVPNStop)
 	mux.HandleFunc("POST /api/vpn/android/dns", s.handleAndroidVPNDNS)
@@ -814,6 +828,54 @@ func safeHTTPClient(timeout time.Duration) *http.Client {
 type ssrfGuardTransport struct {
 	base            *http.Transport
 	allowPrivateLAN bool
+	dohEndpoint     string
+}
+
+func (t *ssrfGuardTransport) verifyProxiedHostnamePublic(ctx context.Context, host string) error {
+	if t.allowPrivateLAN || safeHTTPAllowLoopbackForTest.Load() {
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil // literal IP already validated
+	}
+	// Resolve host via Cloudflare DoH OVER THE SAME PROXY (zero local OS DNS leak, immune to GFW local DNS poisoning)
+	// to block DNS-rebinding / private-IP SSRF (RFC1918 / CGNAT / ULA / loopback) when allow_lan_subscription_fetch=false (S1).
+	dohBase := strings.TrimSpace(t.dohEndpoint)
+	if dohBase == "" {
+		dohBase = "https://1.1.1.1/dns-query"
+	}
+	dohCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancel()
+	client := &http.Client{Transport: t.base, Timeout: 3500 * time.Millisecond}
+	for _, rrType := range []string{"A", "AAAA"} {
+		u := dohBase + "?name=" + url.QueryEscape(host) + "&type=" + rrType
+		req, err := http.NewRequestWithContext(dohCtx, http.MethodGet, u, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := client.Do(req)
+		if err != nil {
+			// If remote DoH is unreachable (e.g. offline/isolated test proxy), fail-open on DoH check only;
+			// literal/host SSRF guards have already been enforced.
+			return nil
+		}
+		var body struct {
+			Answer []struct {
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		_ = resp.Body.Close()
+		for _, ans := range body.Answer {
+			if addr, parseErr := netip.ParseAddr(strings.TrimSpace(ans.Data)); parseErr == nil {
+				if isBlockedSSRFIpWithPolicy(addr, false) {
+					return fmt.Errorf("%w: proxied DNS resolved private/internal address %s for host %s", errSSRFBlocked, addr.Unmap().String(), host)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (t *ssrfGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -821,6 +883,9 @@ func (t *ssrfGuardTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, fmt.Errorf("%w: missing request url", errSSRFBlocked)
 	}
 	if err := validateFetchTargetURLWithOptions(req.Context(), req.URL.String(), t.allowPrivateLAN, true); err != nil {
+		return nil, err
+	}
+	if err := t.verifyProxiedHostnamePublic(req.Context(), strings.TrimSpace(req.URL.Hostname())); err != nil {
 		return nil, err
 	}
 	return t.base.RoundTrip(req)

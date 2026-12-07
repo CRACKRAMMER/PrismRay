@@ -80,6 +80,9 @@ type CompileInput struct {
 	ForceRemoteRules      bool
 	CacheFilePath         string
 	HighLatencyMS         int
+	ProbeURL              string
+	ConnectTimeoutSeconds int
+	ResolvedNodeIPs       map[string][]string // node.ID -> resolved IPv4/IPv6 strings for BypassProxyNodes
 	Tailscale             *ruleset.TailscaleConfig
 	TailscaleStateDir     string
 	SystemTailscale       *SystemTailscaleInfo
@@ -435,6 +438,16 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		},
 	}
 
+	connectTimeoutSec := in.ConnectTimeoutSeconds
+	if connectTimeoutSec < 2 || connectTimeoutSec > 30 {
+		connectTimeoutSec = 5
+	}
+	connectTimeoutStr := fmt.Sprintf("%ds", connectTimeoutSec)
+	probeURL := strings.TrimSpace(in.ProbeURL)
+	if probeURL == "" {
+		probeURL = "https://www.gstatic.com/generate_204"
+	}
+
 	var selectableTags []string
 	for _, n := range in.Nodes {
 		if n == nil || n.ID == "" {
@@ -451,11 +464,12 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 				return nil, fmt.Errorf("missing Xray coprocessor loopback port for node %q", n.ID)
 			}
 			outbounds = append(outbounds, map[string]any{
-				"type":        "socks",
-				"tag":         tag,
-				"server":      "127.0.0.1",
-				"server_port": bridgePort,
-				"version":     "5",
+				"type":            "socks",
+				"tag":             tag,
+				"server":          "127.0.0.1",
+				"server_port":     bridgePort,
+				"version":         "5",
+				"connect_timeout": connectTimeoutStr,
 			})
 			out.IncludedTags[tag] = true
 			selectableTags = append(selectableTags, tag)
@@ -463,7 +477,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 
 		if n.Protocol == config.ProtocolWireGuard {
-			ep, err := compileWireGuardEndpoint(n, tag, in.ProtectPath)
+			ep, err := compileWireGuardEndpoint(n, tag, in.ProtectPath, connectTimeoutStr)
 			if err != nil {
 				return nil, err
 			}
@@ -473,7 +487,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			continue
 		}
 
-		ob, err := compileOutbound(n, tag, in.ProtectPath, in.AndroidMode)
+		ob, err := compileOutbound(n, tag, in.ProtectPath, in.AndroidMode, connectTimeoutStr)
 		if err != nil {
 			return nil, err
 		}
@@ -489,18 +503,23 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			groupMap[g.ID] = g
 		}
 	}
+	defaultAutoInterval := "3m"
+	if in.AndroidMode {
+		defaultAutoInterval = "5m"
+	}
 	buildGroupOutbound := func(g storage.Group, tag string, members []string, defaultMemberTag string) map[string]any {
 		strategy := storage.CanonicalGroupStrategy(g.Strategy)
 		switch strategy {
 		case "urltest":
-			interval, idleTimeout, tol := normalizeGroupTiming(g.Interval, "5m", g.ToleranceMS, 50, in.AndroidMode)
+			interval, idleTimeout, tol := normalizeGroupTiming(g.Interval, defaultAutoInterval, g.ToleranceMS, 50, in.AndroidMode)
 			ob := map[string]any{
-				"type":      "urltest",
-				"tag":       tag,
-				"outbounds": members,
-				"url":       "https://www.gstatic.com/generate_204",
-				"interval":  interval,
-				"tolerance": tol,
+				"type":                        "urltest",
+				"tag":                         tag,
+				"outbounds":                   members,
+				"url":                         probeURL,
+				"interval":                    interval,
+				"tolerance":                   tol,
+				"interrupt_exist_connections": true,
 			}
 			if idleTimeout != "" {
 				ob["idle_timeout"] = idleTimeout
@@ -515,20 +534,22 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			if defaultTol <= 0 {
 				defaultTol = 800
 			}
-			rawTol := g.ToleranceMS
+			// Failover triggers strictly off HighLatencyMS (never overridden by urltest ToleranceMS).
+			rawTol := defaultTol
 			if trigger == "unavailable_only" {
 				// Stick firmly to the primary healthy node; only fail over when unreachable/timeout.
 				rawTol = 65535
 				defaultTol = 65535
 			}
-			interval, idleTimeout, tol := normalizeGroupTiming(g.Interval, "5m", rawTol, defaultTol, in.AndroidMode)
+			interval, idleTimeout, tol := normalizeGroupTiming(g.Interval, defaultAutoInterval, rawTol, defaultTol, in.AndroidMode)
 			ob := map[string]any{
-				"type":      "urltest",
-				"tag":       tag,
-				"outbounds": members,
-				"url":       "https://www.gstatic.com/generate_204",
-				"interval":  interval,
-				"tolerance": tol,
+				"type":                        "urltest",
+				"tag":                         tag,
+				"outbounds":                   members,
+				"url":                         probeURL,
+				"interval":                    interval,
+				"tolerance":                   tol,
+				"interrupt_exist_connections": true,
 			}
 			if idleTimeout != "" {
 				ob["idle_timeout"] = idleTimeout
@@ -537,12 +558,13 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		case "loadbalance":
 			interval, idleTimeout, tol := normalizeGroupTiming(g.Interval, "10m", g.ToleranceMS, 150, in.AndroidMode)
 			ob := map[string]any{
-				"type":      "urltest",
-				"tag":       tag,
-				"outbounds": members,
-				"url":       "https://www.gstatic.com/generate_204",
-				"interval":  interval,
-				"tolerance": tol,
+				"type":                        "urltest",
+				"tag":                         tag,
+				"outbounds":                   members,
+				"url":                         probeURL,
+				"interval":                    interval,
+				"tolerance":                   tol,
+				"interrupt_exist_connections": true,
 			}
 			if idleTimeout != "" {
 				ob["idle_timeout"] = idleTimeout
@@ -759,7 +781,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 
 		if n.Protocol == config.ProtocolWireGuard {
-			ep, err := compileWireGuardEndpoint(n, scopedTag, "")
+			ep, err := compileWireGuardEndpoint(n, scopedTag, "", connectTimeoutStr)
 			if err != nil {
 				delete(scopedCache, cacheKey)
 				return NodeTag(n.ID)
@@ -771,7 +793,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			return scopedTag
 		}
 
-		ob, err := compileOutbound(n, scopedTag, "", in.AndroidMode)
+		ob, err := compileOutbound(n, scopedTag, "", in.AndroidMode, connectTimeoutStr)
 		if err != nil {
 			delete(scopedCache, cacheKey)
 			return NodeTag(n.ID)
@@ -927,8 +949,11 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		}
 		if detourTag != "" {
 			ep["detour"] = detourTag
-			if routing.Mode != "direct" {
+			// Avoid circular DNS deadlock when Tailscale detours through "proxy" while remote-dns also detours through "proxy".
+			if routing.Mode != "direct" && detourTag != "proxy" {
 				ep["domain_resolver"] = "remote-dns"
+			} else {
+				ep["domain_resolver"] = "local-dns"
 			}
 		} else if in.ProtectPath != "" {
 			// Direct Tailscale control/DERP connections must omit "detour": "direct"
@@ -941,18 +966,6 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 
 	// Determine top-level "proxy" selector members and default.
 	var proxyMembers []string
-	for gtag := range groupTagMap {
-		proxyMembers = append(proxyMembers, gtag)
-	}
-	for _, g := range in.Groups {
-		gtag := GroupTag(g.ID)
-		if !groupTagMap[gtag] {
-			continue
-		}
-		// Ensure deterministic ordering matching g order (rebuild cleanly).
-		_ = gtag
-	}
-	proxyMembers = proxyMembers[:0]
 	for _, g := range in.Groups {
 		gtag := GroupTag(g.ID)
 		if groupTagMap[gtag] {
@@ -961,7 +974,8 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 	}
 	proxyMembers = append(proxyMembers, selectableTags...)
 	hasProxyTargets := len(proxyMembers) > 0
-	if routing.KillSwitchEnabled() {
+	outagePol := routing.EffectiveOutagePolicy()
+	if outagePol == "kill_switch" {
 		proxyMembers = append(proxyMembers, BlockOutboundTag)
 	} else if !hasProxyTargets {
 		proxyMembers = []string{"direct", BlockOutboundTag}
@@ -974,7 +988,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		defaultProxy = GroupTag(in.ActiveGroupID)
 	} else if in.ActiveNodeID != "" && out.IncludedTags[NodeTag(in.ActiveNodeID)] {
 		defaultProxy = NodeTag(in.ActiveNodeID)
-	} else if !hasProxyTargets && routing.KillSwitchEnabled() {
+	} else if !hasProxyTargets && outagePol == "kill_switch" {
 		defaultProxy = BlockOutboundTag
 	}
 	out.ActiveTag = defaultProxy
@@ -1013,12 +1027,13 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 		} else if len(valid) > 1 {
 			ltag := "listener-" + l.ID
 			outbounds = append(outbounds, map[string]any{
-				"type":      "urltest",
-				"tag":       ltag,
-				"outbounds": valid,
-				"url":       "https://www.gstatic.com/generate_204",
-				"interval":  "5m",
-				"tolerance": 100,
+				"type":                        "urltest",
+				"tag":                         ltag,
+				"outbounds":                   valid,
+				"url":                         probeURL,
+				"interval":                    defaultAutoInterval,
+				"tolerance":                   100,
+				"interrupt_exist_connections": true,
 			})
 			listenerTargets[l.ID] = ltag
 			out.IncludedTags[ltag] = true
@@ -1319,17 +1334,21 @@ func buildInbounds(in CompileInput) []map[string]any {
 		if rStack != "system" && rStack != "gvisor" && rStack != "mixed" {
 			rStack = "system"
 		}
+		tunAddrs := []string{"172.19.0.1/30"}
+		if in.Routing.IPv6Enabled() {
+			tunAddrs = append(tunAddrs, "fdfe:dcba:9876::1/126")
+		}
 		inbounds = append(inbounds, map[string]any{
 			"type":           "tun",
 			"tag":            "tun-in",
 			"interface_name": "prismray0",
-			"address":        []string{"172.19.0.1/30"},
+			"address":        tunAddrs,
 			"mtu":            1500,
 			"auto_route":     false,
 			"strict_route":   false,
 			"stack":          rStack,
 		})
-	} else if !in.AndroidMode && in.TProxyPort > 0 && in.TProxyPort <= 65535 {
+	} else if !in.AndroidMode && !in.EnableTUN && in.TProxyPort > 0 && in.TProxyPort <= 65535 {
 		tproxyListen := strings.Trim(strings.TrimSpace(in.TProxyListen), "[]")
 		if tproxyListen == "" {
 			tproxyListen = "127.0.0.1"
@@ -1566,7 +1585,9 @@ func parseDNSServer(tag, addr string, directServer bool, protectPath string) (ma
 	return srv, ""
 }
 
-func collectFakeIPBypass(routing ruleset.RoutingProfile, nodes []*config.Node, tailscale *ruleset.TailscaleConfig) (exactDomains, domainSuffixes []string) {
+func collectFakeIPBypass(routing ruleset.RoutingProfile, nodes []*config.Node, tailscale *ruleset.TailscaleConfig) (
+	alwaysExact, alwaysSuffix, customDirectExact, customDirectSuffix, customProxyExact, customProxySuffix []string,
+) {
 	exactSet := map[string]bool{
 		"localhost": true,
 	}
@@ -1601,19 +1622,37 @@ func collectFakeIPBypass(routing ruleset.RoutingProfile, nodes []*config.Node, t
 			exactSet[host] = true
 		}
 	}
+	directExactSet := map[string]bool{}
+	directSuffixSet := map[string]bool{}
+	proxyExactSet := map[string]bool{}
+	proxySuffixSet := map[string]bool{}
 	if routing.CustomRulesEnabledOrDefault() {
 		for _, cr := range routing.CustomRules {
-			if !cr.Enabled || cr.Outbound != "direct" {
+			if !cr.Enabled || cr.Invert {
 				continue
 			}
-			for _, d := range cr.Domains {
-				if clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); clean != "" {
-					exactSet[clean] = true
+			out := strings.ToLower(strings.TrimSpace(cr.Outbound))
+			if out == "direct" {
+				for _, d := range cr.Domains {
+					if clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); clean != "" && !exactSet[clean] {
+						directExactSet[clean] = true
+					}
 				}
-			}
-			for _, s := range cr.DomainSuffix {
-				if clean := strings.ToLower(strings.TrimSpace(s)); clean != "" {
-					suffixSet[clean] = true
+				for _, s := range cr.DomainSuffix {
+					if clean := strings.ToLower(strings.TrimSpace(s)); clean != "" && !suffixSet[clean] {
+						directSuffixSet[clean] = true
+					}
+				}
+			} else if out != "block" && out != "reject" {
+				for _, d := range cr.Domains {
+					if clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); clean != "" {
+						proxyExactSet[clean] = true
+					}
+				}
+				for _, s := range cr.DomainSuffix {
+					if clean := strings.ToLower(strings.TrimSpace(s)); clean != "" {
+						proxySuffixSet[clean] = true
+					}
 				}
 			}
 		}
@@ -1626,15 +1665,20 @@ func collectFakeIPBypass(routing ruleset.RoutingProfile, nodes []*config.Node, t
 			suffixSet[clean] = true
 		}
 	}
-	for d := range exactSet {
-		exactDomains = append(exactDomains, d)
+	sortedKeys := func(m map[string]bool) []string {
+		if len(m) == 0 {
+			return nil
+		}
+		res := make([]string, 0, len(m))
+		for k := range m {
+			res = append(res, k)
+		}
+		sort.Strings(res)
+		return res
 	}
-	for s := range suffixSet {
-		domainSuffixes = append(domainSuffixes, s)
-	}
-	sort.Strings(exactDomains)
-	sort.Strings(domainSuffixes)
-	return exactDomains, domainSuffixes
+	return sortedKeys(exactSet), sortedKeys(suffixSet),
+		sortedKeys(directExactSet), sortedKeys(directSuffixSet),
+		sortedKeys(proxyExactSet), sortedKeys(proxySuffixSet)
 }
 
 func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags map[string]bool, protectPath string, tailscale *ruleset.TailscaleConfig, androidMode, routerDNSActive bool, sysTS SystemTailscaleInfo) map[string]any {
@@ -1767,14 +1811,18 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 
 		// Always resolve proxy server hostnames and LAN/filter suffixes via local-dns (even when FakeIP is OFF)
 		// so node domains never fall through to remote-dns -> proxy (prevents bootstrap loops & overseas CDN drift).
-		exactDomains, domainSuffixes := collectFakeIPBypass(routing, nodes, tailscale)
-		if len(exactDomains) > 0 {
-			rules = append(rules, map[string]any{"domain": exactDomains, "server": "local-dns"})
+		alwaysExact, alwaysSuffix, customDirectExact, customDirectSuffix, customProxyExact, customProxySuffix := collectFakeIPBypass(routing, nodes, tailscale)
+		if len(alwaysExact) > 0 {
+			rules = append(rules, map[string]any{"domain": alwaysExact, "server": "local-dns"})
 		}
-		if len(domainSuffixes) > 0 {
-			rules = append(rules, map[string]any{"domain_suffix": domainSuffixes, "server": "local-dns"})
+		if len(alwaysSuffix) > 0 {
+			rules = append(rules, map[string]any{"domain_suffix": alwaysSuffix, "server": "local-dns"})
 		}
 
+		fakeQueryTypes := []string{"A"}
+		if ipv6Enabled {
+			fakeQueryTypes = []string{"A", "AAAA"}
+		}
 		if routing.FakeIP {
 			fakeSrv := map[string]any{
 				"tag":         "fakeip-dns",
@@ -1785,17 +1833,60 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 				fakeSrv["inet6_range"] = routing.FakeIPv6Range
 			}
 			servers = append(servers, fakeSrv)
-			fakeQueryTypes := []string{"A"}
-			if ipv6Enabled {
-				fakeQueryTypes = []string{"A", "AAAA"}
-			}
+			// Global mode MUST precede custom direct DNS rules so hot-switching to Global never leaks custom direct domains to local-dns.
 			rules = append(rules, map[string]any{
 				"clash_mode":  "Global",
 				"query_type":  fakeQueryTypes,
 				"server":      "fakeip-dns",
 				"rewrite_ttl": 1,
 			})
-			if routing.BypassCN && ruleSetTags[ruleset.TagGeoSiteCN] {
+			rules = append(rules, map[string]any{"clash_mode": "Global", "server": "remote-dns"})
+		} else {
+			rules = append(rules, map[string]any{"clash_mode": "Global", "server": "remote-dns"})
+		}
+
+		// Custom direct rules apply in Rule mode (after clash_mode: Global).
+		if len(customDirectExact) > 0 {
+			rules = append(rules, map[string]any{"domain": customDirectExact, "server": "local-dns"})
+		}
+		if len(customDirectSuffix) > 0 {
+			rules = append(rules, map[string]any{"domain_suffix": customDirectSuffix, "server": "local-dns"})
+		}
+
+		appendProxyDNSRule := func(cond map[string]any) {
+			if routing.FakeIP {
+				fr := cloneRuleMap(cond)
+				fr["query_type"] = fakeQueryTypes
+				fr["server"] = "fakeip-dns"
+				fr["rewrite_ttl"] = 1
+				rules = append(rules, fr)
+			}
+			rr := cloneRuleMap(cond)
+			rr["server"] = "remote-dns"
+			rules = append(rules, rr)
+		}
+
+		ruleStrat := routing.EffectiveRuleStrategy()
+		isDirectDefaultRule := routing.Mode == "rule" && (ruleStrat == "blacklist" || (ruleStrat == "custom" && routing.EffectiveCustomFinalOutbound() == "direct"))
+		if isDirectDefaultRule {
+			// Blacklist or Custom-direct-final mode: resolve unlisted/domestic domains fast via local-dns,
+			// and route only proxy-listed domains to remote-dns / fakeip-dns.
+			finalDNS = "local-dns"
+			if len(customProxyExact) > 0 {
+				appendProxyDNSRule(map[string]any{"domain": customProxyExact})
+			}
+			if len(customProxySuffix) > 0 {
+				appendProxyDNSRule(map[string]any{"domain_suffix": customProxySuffix})
+			}
+			if ruleStrat == "blacklist" {
+				blTag := routing.EffectiveBlacklistRuleSetTag()
+				if ruleSetTags[blTag] {
+					appendProxyDNSRule(map[string]any{"rule_set": blTag})
+				}
+				appendProxyDNSRule(map[string]any{"domain_suffix": ruleset.GooglePlayAllowlistDomains})
+			}
+		} else {
+			if ruleStrat == "whitelist" && ruleSetTags[ruleset.TagGeoSiteCN] {
 				rules = append(rules, map[string]any{
 					"type": "logical",
 					"mode": "and",
@@ -1806,22 +1897,11 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 					"server": "local-dns",
 				})
 			}
-			rules = append(rules, map[string]any{
-				"query_type":  fakeQueryTypes,
-				"server":      "fakeip-dns",
-				"rewrite_ttl": 1,
-			})
-		} else {
-			rules = append(rules, map[string]any{"clash_mode": "Global", "server": "remote-dns"})
-			if routing.BypassCN && ruleSetTags[ruleset.TagGeoSiteCN] {
+			if routing.FakeIP {
 				rules = append(rules, map[string]any{
-					"type": "logical",
-					"mode": "and",
-					"rules": []map[string]any{
-						{"rule_set": ruleset.TagGeoSiteCN},
-						{"domain_suffix": ruleset.GooglePlayAllowlistDomains, "invert": true},
-					},
-					"server": "local-dns",
+					"query_type":  fakeQueryTypes,
+					"server":      "fakeip-dns",
+					"rewrite_ttl": 1,
 				})
 			}
 		}
@@ -1992,6 +2072,251 @@ func appendShardedOrDirectRoute(
 	}
 }
 
+func isSafeProxyBypassIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	if addr.Is4() && netip.MustParsePrefix("0.0.0.0/8").Contains(addr) {
+		return false
+	}
+	if addr == netip.MustParseAddr("169.254.169.254") || addr == netip.MustParseAddr("100.100.100.200") || addr == netip.MustParseAddr("fd00:ec2::254") {
+		return false
+	}
+	return true
+}
+
+func parseNodeHopPorts(hopPorts string) (ports []int, ranges []string) {
+	if strings.TrimSpace(hopPorts) == "" {
+		return nil, nil
+	}
+	seenPort := map[int]bool{}
+	seenRange := map[string]bool{}
+	for _, tok := range strings.Split(hopPorts, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		clean := strings.ReplaceAll(tok, "-", ":")
+		if loStr, hiStr, ok := strings.Cut(clean, ":"); ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err1 == nil && err2 == nil && lo >= 1 && hi <= 65535 && lo <= hi {
+				r := fmt.Sprintf("%d:%d", lo, hi)
+				if !seenRange[r] {
+					seenRange[r] = true
+					ranges = append(ranges, r)
+				}
+			}
+			continue
+		}
+		if p, err := strconv.Atoi(clean); err == nil && p >= 1 && p <= 65535 && !seenPort[p] {
+			seenPort[p] = true
+			ports = append(ports, p)
+		}
+	}
+	sort.Ints(ports)
+	sort.Strings(ranges)
+	return ports, ranges
+}
+
+func buildProxyNodeBypassRules(nodes []*config.Node, resolvedNodeIPs map[string][]string) []map[string]any {
+	ipByPort := map[int]map[string]bool{}
+	domByPort := map[int]map[string]bool{}
+	ipByRange := map[string]map[string]bool{}
+	domByRange := map[string]map[string]bool{}
+
+	addIPPort := func(p int, cidr string) {
+		if ipByPort[p] == nil {
+			ipByPort[p] = map[string]bool{}
+		}
+		ipByPort[p][cidr] = true
+	}
+	addDomPort := func(p int, dom string) {
+		if domByPort[p] == nil {
+			domByPort[p] = map[string]bool{}
+		}
+		domByPort[p][dom] = true
+	}
+	addIPRange := func(r, cidr string) {
+		if ipByRange[r] == nil {
+			ipByRange[r] = map[string]bool{}
+		}
+		ipByRange[r][cidr] = true
+	}
+	addDomRange := func(r, dom string) {
+		if domByRange[r] == nil {
+			domByRange[r] = map[string]bool{}
+		}
+		domByRange[r][dom] = true
+	}
+
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		host := strings.Trim(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(n.Address)), "."), "[]")
+		if host == "" {
+			continue
+		}
+		ports := []int{}
+		if n.Port >= 1 && n.Port <= 65535 {
+			ports = append(ports, n.Port)
+		}
+		hopPorts, hopRanges := parseNodeHopPorts(n.HopPorts)
+		ports = append(ports, hopPorts...)
+		if len(ports) == 0 && len(hopRanges) == 0 {
+			continue
+		}
+
+		var cidrs []string
+		domain := ""
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			if isSafeProxyBypassIP(addr) {
+				bits := 32
+				if addr.Is6() {
+					bits = 128
+				}
+				cidrs = append(cidrs, netip.PrefixFrom(addr, bits).String())
+			}
+		} else {
+			domain = host
+			for _, rawIP := range resolvedNodeIPs[n.ID] {
+				if addr, pErr := netip.ParseAddr(strings.TrimSpace(rawIP)); pErr == nil {
+					addr = addr.Unmap()
+					if isSafeProxyBypassIP(addr) {
+						bits := 32
+						if addr.Is6() {
+							bits = 128
+						}
+						cidrs = append(cidrs, netip.PrefixFrom(addr, bits).String())
+					}
+				}
+			}
+		}
+
+		for _, p := range ports {
+			for _, c := range cidrs {
+				addIPPort(p, c)
+			}
+			if domain != "" {
+				addDomPort(p, domain)
+			}
+		}
+		for _, r := range hopRanges {
+			for _, c := range cidrs {
+				addIPRange(r, c)
+			}
+			if domain != "" {
+				addDomRange(r, domain)
+			}
+		}
+	}
+
+	var rules []map[string]any
+	sortedPorts := make([]int, 0, len(ipByPort))
+	for p := range ipByPort {
+		sortedPorts = append(sortedPorts, p)
+	}
+	sort.Ints(sortedPorts)
+	for _, p := range sortedPorts {
+		cidrs := make([]string, 0, len(ipByPort[p]))
+		for c := range ipByPort[p] {
+			cidrs = append(cidrs, c)
+		}
+		sort.Strings(cidrs)
+		rules = append(rules, map[string]any{
+			"ip_cidr":  cidrs,
+			"port":     []int{p},
+			"outbound": "direct",
+		})
+	}
+
+	sortedDomPorts := make([]int, 0, len(domByPort))
+	for p := range domByPort {
+		sortedDomPorts = append(sortedDomPorts, p)
+	}
+	sort.Ints(sortedDomPorts)
+	for _, p := range sortedDomPorts {
+		doms := make([]string, 0, len(domByPort[p]))
+		for d := range domByPort[p] {
+			doms = append(doms, d)
+		}
+		sort.Strings(doms)
+		rules = append(rules, map[string]any{
+			"domain":   doms,
+			"port":     []int{p},
+			"outbound": "direct",
+		})
+	}
+
+	sortedIPRanges := make([]string, 0, len(ipByRange))
+	for r := range ipByRange {
+		sortedIPRanges = append(sortedIPRanges, r)
+	}
+	sort.Strings(sortedIPRanges)
+	for _, r := range sortedIPRanges {
+		cidrs := make([]string, 0, len(ipByRange[r]))
+		for c := range ipByRange[r] {
+			cidrs = append(cidrs, c)
+		}
+		sort.Strings(cidrs)
+		rules = append(rules, map[string]any{
+			"ip_cidr":    cidrs,
+			"port_range": []string{r},
+			"outbound":   "direct",
+		})
+	}
+
+	sortedDomRanges := make([]string, 0, len(domByRange))
+	for r := range domByRange {
+		sortedDomRanges = append(sortedDomRanges, r)
+	}
+	sort.Strings(sortedDomRanges)
+	for _, r := range sortedDomRanges {
+		doms := make([]string, 0, len(domByRange[r]))
+		for d := range domByRange[r] {
+			doms = append(doms, d)
+		}
+		sort.Strings(doms)
+		rules = append(rules, map[string]any{
+			"domain":     doms,
+			"port_range": []string{r},
+			"outbound":   "direct",
+		})
+	}
+	return rules
+}
+
+func buildFakeIPSafePrivateCIDRs(routing ruleset.RoutingProfile) []string {
+	candidates := []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"100.64.0.0/10",
+		"169.254.0.0/16",
+		"127.0.0.0/8",
+		"::1/128",
+		"fe80::/10",
+		"fd00::/8",
+	}
+	fakeV4, errV4 := netip.ParsePrefix(strings.TrimSpace(routing.FakeIPv4Range))
+	fakeV6, errV6 := netip.ParsePrefix(strings.TrimSpace(routing.FakeIPv6Range))
+	out := make([]string, 0, len(candidates))
+	for _, raw := range candidates {
+		pfx := netip.MustParsePrefix(raw)
+		if errV4 == nil && pfx.Addr().Is4() && fakeV4.Overlaps(pfx) {
+			continue
+		}
+		if errV6 == nil && pfx.Addr().Is6() && fakeV6.Overlaps(pfx) {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
 func buildRoute(
 	routing ruleset.RoutingProfile,
 	in CompileInput,
@@ -2006,11 +2331,9 @@ func buildRoute(
 	sysTS SystemTailscaleInfo,
 	secondaryDirectRules []map[string]any,
 ) map[string]any {
-	// When IPv6 is disabled (prefer_ipv4 / ipv4_only), pre-resolve domain-targeted proxy flows
-	// (e.g. Chrome HTTP CONNECT / SOCKS5h via mixed-in) to IPv4 through remote-dns so remote VPS
-	// outbounds never stall or reset TLS on broken remote IPv6 / domain filters (e.g. ippure.com).
-	// Existing IPv4 destinations from TUN are already IP literals and skip resolution with zero overhead.
-	preResolveIPv4 := !routing.IPv6Enabled() && routing.Mode != "direct"
+	// Opt-in remote IPv4 pre-resolution for proxy-bound domains (default OFF so normal dials do not
+	// pay an extra remote-dns round-trip before connecting).
+	preResolveIPv4 := routing.PreResolveIPv4Enabled() && !routing.IPv6Enabled() && routing.Mode != "direct"
 	rules := []map[string]any{
 		{"action": "sniff"},
 	}
@@ -2099,14 +2422,14 @@ func buildRoute(
 			})
 		}
 	} else if !in.AndroidMode && routing.BypassSystemTailscaleEnabled() {
-		// Bypass external host system Tailscale (tailscale0 / utun) networks in all modes (Rule & Global),
+		// Bypass external host system Tailscale (tailscale0 / utun) networks & table-52 advertised subnets in all modes,
 		// binding directly to the detected Tailscale interface when available.
 		sysTSTarget := "direct"
 		if includedTags["system-tailscale-direct"] {
 			sysTSTarget = "system-tailscale-direct"
 		}
 		rules = append(rules, map[string]any{
-			"ip_cidr":  []string{"100.64.0.0/10", "fd7a:115c:a1e0::/48"},
+			"ip_cidr":  sysTS.EffectiveBypassSubnets(),
 			"outbound": sysTSTarget,
 		})
 		if sysTS.Detected && sysTS.MagicDNSActive {
@@ -2124,15 +2447,25 @@ func buildRoute(
 		rules = append(rules, secondaryDirectRules...)
 	}
 
+	// Anti-nesting proxy-node bypass: when enabled, bypass exact saved node (address + port / hop ranges)
+	// directly in both Rule and Global modes (strictly after cloud_metadata & proxyGuardInbounds).
+	if routing.BypassProxyNodes && routing.Mode != "direct" {
+		if bypassRules := buildProxyNodeBypassRules(in.Nodes, in.ResolvedNodeIPs); len(bypassRules) > 0 {
+			rules = append(rules, bypassRules...)
+		}
+	}
+
 	rules = append(rules, map[string]any{"clash_mode": "Direct", "outbound": "direct"})
 
 	if routing.BypassLAN {
 		if routing.FakeIP {
-			// Avoid sing-box ip_is_private matching FakeIPv6 fc00::/18 inside fc00::/7.
-			rules = append(rules, map[string]any{
-				"ip_cidr":  []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "::1/128", "fe80::/10", "fd00::/8"},
-				"outbound": "direct",
-			})
+			// Avoid sing-box ip_is_private overlapping configured FakeIP IPv4/IPv6 ranges.
+			if privCIDRs := buildFakeIPSafePrivateCIDRs(routing); len(privCIDRs) > 0 {
+				rules = append(rules, map[string]any{
+					"ip_cidr":  privCIDRs,
+					"outbound": "direct",
+				})
+			}
 		} else {
 			rules = append(rules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 		}
@@ -2149,9 +2482,9 @@ func buildRoute(
 
 	if routing.Mode != "direct" {
 		if (routing.WebRTCMode == "block" || routing.WebRTCMode == "proxy") && !in.AndroidMode && (in.Tailscale == nil || !in.Tailscale.Enabled) && routing.BypassSystemTailscaleEnabled() {
-			// Let external system tailscaled perform UDP 3478 STUN hole-punching over direct WAN without degrading to DERP.
+			// Let external system mesh VPN daemons perform UDP 3478 STUN hole-punching over direct WAN without degrading to DERP.
 			rules = append(rules, map[string]any{
-				"process_name": []string{"tailscaled", "tailscaled.exe", "IPNExtension"},
+				"process_name": []string{"tailscaled", "tailscaled.exe", "IPNExtension", "zerotier-one", "zerotier-one_x64.exe"},
 				"network":      []string{"udp"},
 				"port":         []int{3478},
 				"outbound":     "direct",
@@ -2159,13 +2492,32 @@ func buildRoute(
 		}
 		switch routing.WebRTCMode {
 		case "block":
-			rules = append(rules,
-				map[string]any{"protocol": []string{"stun"}, "action": "reject"},
-				map[string]any{"domain_keyword": []string{"stun."}, "action": "reject"},
-				map[string]any{"domain_regex": []string{`(^|\.)turn\.`}, "action": "reject"},
-				map[string]any{"network": []string{"udp"}, "port": []int{3478, 5349, 19302, 19305, 19306, 19307}, "action": "reject"},
-				map[string]any{"network": []string{"tcp"}, "port": []int{3478, 5349}, "action": "reject"},
-			)
+			if routing.WebRTCExemptP2P {
+				// Block browser WebRTC STUN/TURN while exempting UDP 3478/5349 for P2P mesh VPNs and native VoIP.
+				rules = append(rules,
+					map[string]any{
+						"type": "logical",
+						"mode": "and",
+						"rules": []map[string]any{
+							{"protocol": []string{"stun"}},
+							{"network": []string{"udp"}, "port": []int{3478, 5349}, "invert": true},
+						},
+						"action": "reject",
+					},
+					map[string]any{"domain_keyword": []string{"stun."}, "action": "reject"},
+					map[string]any{"domain_regex": []string{`(^|\.)turn\.`}, "action": "reject"},
+					map[string]any{"network": []string{"udp"}, "port": []int{19302, 19305, 19306, 19307}, "action": "reject"},
+					map[string]any{"network": []string{"tcp"}, "port": []int{3478, 5349}, "action": "reject"},
+				)
+			} else {
+				rules = append(rules,
+					map[string]any{"protocol": []string{"stun"}, "action": "reject"},
+					map[string]any{"domain_keyword": []string{"stun."}, "action": "reject"},
+					map[string]any{"domain_regex": []string{`(^|\.)turn\.`}, "action": "reject"},
+					map[string]any{"network": []string{"udp"}, "port": []int{3478, 5349, 19302, 19305, 19306, 19307}, "action": "reject"},
+					map[string]any{"network": []string{"tcp"}, "port": []int{3478, 5349}, "action": "reject"},
+				)
+			}
 		case "proxy":
 			webrtcOutbound := "proxy"
 			if shards := lbShards[activeTag]; len(shards) > 1 {
@@ -2303,40 +2655,71 @@ func buildRoute(
 		}
 	}
 
-	if routing.Mode == "rule" && routing.BypassCN {
-		var cnSets []string
-		if ruleSetTags[ruleset.TagGeoSiteCN] {
-			cnSets = append(cnSets, ruleset.TagGeoSiteCN)
-		}
-		if ruleSetTags[ruleset.TagGeoIPCN] {
-			cnSets = append(cnSets, ruleset.TagGeoIPCN)
-		}
-		if len(cnSets) > 0 {
-			// Exempt Google Play Store & APK download CDN domains (included in geosite-cn)
-			// from China direct bypass so Android Play downloads do not stall on China CDN /
-			// local DNS, while keeping user custom rules above free to override.
-			rules = append(rules, map[string]any{
-				"type": "logical",
-				"mode": "and",
-				"rules": []map[string]any{
-					{"rule_set": cnSets},
-					{"domain_suffix": ruleset.GooglePlayAllowlistDomains, "invert": true},
-				},
-				"outbound": "direct",
-			})
-		}
-	}
-
 	finalOutbound := "proxy"
+	if in.Tailscale != nil && in.Tailscale.Enabled && strings.TrimSpace(in.Tailscale.ExitNode) != "" && in.Tailscale.ExitNodeRouteAll && includedTags[ruleset.TailscaleEndpointTag] {
+		finalOutbound = ruleset.TailscaleEndpointTag
+	}
 	if routing.Mode == "direct" {
 		finalOutbound = "direct"
+	} else if routing.Mode == "rule" {
+		switch routing.EffectiveRuleStrategy() {
+		case "whitelist":
+			var cnSets []string
+			if ruleSetTags[ruleset.TagGeoSiteCN] {
+				cnSets = append(cnSets, ruleset.TagGeoSiteCN)
+			}
+			if ruleSetTags[ruleset.TagGeoIPCN] {
+				cnSets = append(cnSets, ruleset.TagGeoIPCN)
+			}
+			if len(cnSets) > 0 {
+				// Exempt Google Play Store & APK download CDN domains (included in geosite-cn)
+				// from China direct bypass so Android Play downloads do not stall on China CDN /
+				// local DNS, while keeping user custom rules above free to override.
+				rules = append(rules, map[string]any{
+					"type": "logical",
+					"mode": "and",
+					"rules": []map[string]any{
+						{"rule_set": cnSets},
+						{"domain_suffix": ruleset.GooglePlayAllowlistDomains, "invert": true},
+					},
+					"outbound": "direct",
+				})
+			}
+			if preResolveIPv4 && finalOutbound == "proxy" {
+				rules = append(rules, makeIPv4ResolveRule(nil))
+			}
+			if finalOutbound == "proxy" && len(lbShards[activeTag]) > 1 {
+				appendShardedOrDirectRoute(&rules, nil, activeTag, "", lbShards, false)
+			}
+		case "blacklist":
+			blTag := routing.EffectiveBlacklistRuleSetTag()
+			if ruleSetTags[blTag] {
+				appendShardedOrDirectRoute(&rules, map[string]any{
+					"rule_set": []string{blTag},
+				}, activeTag, finalOutbound, lbShards, preResolveIPv4)
+			}
+			appendShardedOrDirectRoute(&rules, map[string]any{
+				"domain_suffix": ruleset.GooglePlayAllowlistDomains,
+			}, activeTag, finalOutbound, lbShards, preResolveIPv4)
+			finalOutbound = "direct"
+		default: // "custom"
+			if routing.EffectiveCustomFinalOutbound() == "direct" {
+				finalOutbound = "direct"
+			} else {
+				if preResolveIPv4 && finalOutbound == "proxy" {
+					rules = append(rules, makeIPv4ResolveRule(nil))
+				}
+				if finalOutbound == "proxy" && len(lbShards[activeTag]) > 1 {
+					appendShardedOrDirectRoute(&rules, nil, activeTag, "", lbShards, false)
+				}
+			}
+		}
 	} else {
-		// Pre-resolve remaining proxy domains to IPv4 via remote-dns so mixed/SOCKS5
-		// CONNECT domains (e.g. ippure.com) do not trigger broken remote VPS AAAA dials.
-		if preResolveIPv4 {
+		// Global mode
+		if preResolveIPv4 && finalOutbound == "proxy" {
 			rules = append(rules, makeIPv4ResolveRule(nil))
 		}
-		if len(lbShards[activeTag]) > 1 {
+		if finalOutbound == "proxy" && len(lbShards[activeTag]) > 1 {
 			appendShardedOrDirectRoute(&rules, nil, activeTag, "", lbShards, false)
 		}
 	}
@@ -2365,7 +2748,8 @@ func buildRoute(
 	}
 	// Do NOT set override_android_vpn on non-root Android VpnService: sing-box would
 	// pick the VPN's own tun0 routing table as its default outbound interface and loop!
-	if in.DefaultMark != 0 && !(in.EnableTUN && !in.AndroidMode && runtime.GOOS == "linux") {
+	pureDesktopLinuxTUN := in.EnableTUN && !in.AndroidMode && runtime.GOOS == "linux" && in.TProxyPort == 0 && strings.TrimSpace(in.RouterTUNStack) == ""
+	if in.DefaultMark != 0 && !pureDesktopLinuxTUN {
 		routeDoc["default_mark"] = fmt.Sprintf("0x%x", in.DefaultMark)
 	}
 	if len(compiledRuleSets) > 0 {
@@ -2374,7 +2758,7 @@ func buildRoute(
 	return routeDoc
 }
 
-func compileWireGuardEndpoint(n *config.Node, tag, protectPath string) (map[string]any, error) {
+func compileWireGuardEndpoint(n *config.Node, tag, protectPath, connectTimeout string) (map[string]any, error) {
 	pk := n.PeerPublicKey
 	if pk == "" {
 		pk = n.PublicKey
@@ -2407,6 +2791,9 @@ func compileWireGuardEndpoint(n *config.Node, tag, protectPath string) (map[stri
 		"mtu":         mtu,
 		"peers":       []map[string]any{peer},
 	}
+	if connectTimeout != "" {
+		ep["connect_timeout"] = connectTimeout
+	}
 	if protectPath != "" {
 		ep["protect_path"] = protectPath
 	}
@@ -2421,10 +2808,12 @@ func buildTLSBlock(n *config.Node, forceTLS bool) map[string]any {
 	tls := map[string]any{
 		"enabled": true,
 	}
-	if n.Sni != "" {
-		tls["server_name"] = n.Sni
-	} else if n.Address != "" {
-		tls["server_name"] = n.Address
+	if strings.TrimSpace(n.Sni) != "" {
+		tls["server_name"] = strings.TrimSpace(n.Sni)
+	} else if strings.TrimSpace(n.Host) != "" {
+		tls["server_name"] = strings.TrimSpace(n.Host)
+	} else if strings.TrimSpace(n.Address) != "" {
+		tls["server_name"] = strings.TrimSpace(n.Address)
 	}
 	if n.AllowInsecure {
 		tls["insecure"] = true
@@ -2432,18 +2821,22 @@ func buildTLSBlock(n *config.Node, forceTLS bool) map[string]any {
 	if len(n.ALPN) > 0 {
 		tls["alpn"] = n.ALPN
 	}
-	fp := n.Fingerprint
+	fp := strings.TrimSpace(n.Fingerprint)
+	disableUTLS := strings.EqualFold(fp, "none") || strings.EqualFold(fp, "off")
 	if fp == "" {
 		fp = "chrome"
 	}
 	if sec == "reality" {
+		if disableUTLS {
+			fp = "chrome"
+		}
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 		tls["reality"] = map[string]any{
 			"enabled":    true,
 			"public_key": n.PublicKey,
 			"short_id":   n.ShortID,
 		}
-	} else if n.Protocol != config.ProtocolHysteria2 && n.Protocol != config.ProtocolTUIC {
+	} else if !disableUTLS && n.Protocol != config.ProtocolHysteria2 && n.Protocol != config.ProtocolTUIC {
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 	}
 	return tls
@@ -2503,12 +2896,15 @@ func buildTransportBlock(n *config.Node) map[string]any {
 	}
 }
 
-func compileOutbound(n *config.Node, tag, protectPath string, androidMode bool) (map[string]any, error) {
+func compileOutbound(n *config.Node, tag, protectPath string, androidMode bool, connectTimeout string) (map[string]any, error) {
 	ob := map[string]any{
 		"type":        string(n.Protocol),
 		"tag":         tag,
 		"server":      n.Address,
 		"server_port": n.Port,
+	}
+	if connectTimeout != "" {
+		ob["connect_timeout"] = connectTimeout
 	}
 	if protectPath != "" {
 		ob["protect_path"] = protectPath
@@ -2577,7 +2973,15 @@ func compileOutbound(n *config.Node, tag, protectPath string, androidMode bool) 
 			}
 		}
 		if n.HopPorts != "" {
-			ob["server_ports"] = strings.Split(n.HopPorts, ",")
+			hopPorts, hopRanges := parseNodeHopPorts(n.HopPorts)
+			var serverPorts []string
+			for _, p := range hopPorts {
+				serverPorts = append(serverPorts, fmt.Sprintf("%d:%d", p, p))
+			}
+			serverPorts = append(serverPorts, hopRanges...)
+			if len(serverPorts) > 0 {
+				ob["server_ports"] = serverPorts
+			}
 		}
 		if n.HopInterval != "" {
 			ob["hop_interval"] = n.HopInterval

@@ -258,7 +258,7 @@ func (s *Server) queryDoT(ctx context.Context, spec, domain string, proxyPort in
 	var rawConn net.Conn
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	if proxyPort > 0 {
-		if err := validateFetchTargetURL(ctx, "https://"+target, s.allowLANSubscriptionFetch()); err != nil {
+		if err := validateFetchTargetURLWithOptions(ctx, "https://"+target, s.allowLANSubscriptionFetch(), true); err != nil {
 			return nil, err
 		}
 		rawConn, err = dialViaLocalHTTPProxy(ctx, dialer, s.mixedProxyHost(), proxyPort, target)

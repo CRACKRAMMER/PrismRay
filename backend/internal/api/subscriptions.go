@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -745,10 +746,16 @@ func (s *Server) RunMaintenance(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// Fail-Open belt-and-suspenders guard: if sing-box is down on a router appliance,
-			// ensure TPROXY iptables & dnsmasq drop-in are never left stale even while vault is locked.
-			if !s.ensureOrchestrator().Status().Running {
-				s.stopRouterTProxyIfActive()
+			// Fail-Open belt-and-suspenders guard: if sing-box is down on a router/desktop transparent host,
+			// ensure TPROXY rules are never left stale — guarded by reconciling counter & opMu.TryLock so we
+			// NEVER race with an in-progress reconcileRuntime restart window (B2).
+			if s.reconciling.Load() == 0 && !s.ensureOrchestrator().Status().Running {
+				if s.opMu.TryLock() {
+					if s.reconciling.Load() == 0 && !s.ensureOrchestrator().Status().Running {
+						s.stopRouterTProxyIfActive()
+					}
+					s.opMu.Unlock()
+				}
 			}
 			if s.isVaultLocked() {
 				continue
@@ -771,10 +778,54 @@ func (s *Server) RunMaintenance(ctx context.Context) {
 				}
 			}
 			s.maintainRuleSets(ctx)
+			s.maintainMultiNICFailover(ctx)
+			s.maintainProxyNodeBypassIPs(ctx)
 			s.ensureTrafficLedger().MaybeFlush()
 			s.maintainKillSwitch(ctx)
 			s.maintainHealth(ctx)
 			s.maintainCoreUpdates(ctx)
 		}
+	}
+}
+
+// maintainMultiNICFailover periodically checks whether the active pinned outbound physical NIC
+// went offline or lost IPv4 connectivity on Linux/macOS desktops, and automatically re-reconciles
+// to fail over to the currently healthy primary default interface (B7).
+func (s *Server) maintainMultiNICFailover(ctx context.Context) {
+	if s.isAndroidPowerMode() || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") {
+		return
+	}
+	if !s.ensureOrchestrator().Status().Running {
+		return
+	}
+	s.stateMu.Lock()
+	if !s.lastMultiNICCheck.IsZero() && time.Since(s.lastMultiNICCheck) < 30*time.Second {
+		s.stateMu.Unlock()
+		return
+	}
+	s.lastMultiNICCheck = time.Now()
+	pinned := s.activePinnedNIC
+	s.stateMu.Unlock()
+
+	ifaces, primaryDefault, physCount, err := inspectNetworkInterfaces()
+	if err != nil {
+		return
+	}
+	configured := ""
+	if cfg := s.configSnapshot(); cfg != nil {
+		configured = strings.TrimSpace(cfg.SingBox.DefaultInterface)
+	}
+	resolved := resolveEffectiveMultiNICRouting(configured, ifaces, primaryDefault, physCount)
+	if resolved.EffectiveDefault == pinned {
+		return
+	}
+	if !s.opMu.TryLock() {
+		return
+	}
+	defer s.opMu.Unlock()
+	if s.ensureOrchestrator().Status().Running {
+		rs := s.runtimeState()
+		s.ensureOrchestrator().AppendLog("system", "warn", fmt.Sprintf("检测到主出站网卡拓扑变化 (%q -> %q)，正在自动热重载切换出口网卡", pinned, resolved.EffectiveDefault))
+		_, _ = s.reconcileRuntime(ctx, rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 	}
 }

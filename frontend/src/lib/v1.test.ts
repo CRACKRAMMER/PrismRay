@@ -234,6 +234,28 @@ describe("v1.0.0 frontend modules", () => {
       }),
       false,
     );
+    // New rule strategy, blacklist, anti-nesting, outage policy, pre-resolve IPv4, and WebRTC P2P fields
+    assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, rule_strategy: "whitelist", outage_policy: "kill_switch" }), true);
+    assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, rule_strategy: "blacklist" }), false);
+    assert.equal(
+      isRoutingProfileEqual(
+        { ...baseProfile, rule_strategy: "blacklist", blacklist_rule_set: "not_cn" },
+        { ...baseProfile, rule_strategy: "blacklist", blacklist_rule_set: "gfw" },
+      ),
+      false,
+    );
+    assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, bypass_proxy_nodes: true }), false);
+    assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, pre_resolve_ipv4: true }), false);
+    assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, outage_policy: "direct_fallback" }), false);
+    assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, webrtc_exempt_p2p: true }), false);
+    // Disabling hijack_dns forces fake_ip=false in equality normalization
+    assert.equal(
+      isRoutingProfileEqual(
+        { ...baseProfile, hijack_dns: false, fake_ip: true },
+        { ...baseProfile, hijack_dns: false, fake_ip: false },
+      ),
+      true,
+    );
   });
 
   it("encodes and decodes RoutingProfile QR share strings (gzip + raw JSON)", async () => {

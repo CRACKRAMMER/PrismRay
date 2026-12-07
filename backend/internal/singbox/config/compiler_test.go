@@ -817,6 +817,19 @@ func TestCompileIPv4PreResolveForProxyOutbounds(t *testing.T) {
 		}
 	}
 
+	// 1. Default (PreResolveIPv4=false): must emit 0 remote ipv4_only resolve rules so normal proxy dials
+	// never pay an extra remote-dns round-trip before connecting (fixes ~17.95s stacked timeout).
+	defaultOut, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile default prefer_ipv4 failed: %v", err)
+	}
+	if strings.Contains(string(defaultOut.Raw), `"action": "resolve"`) {
+		t.Fatalf("expected 0 pre-resolve rules when PreResolveIPv4 is default OFF, got:\n%s", string(defaultOut.Raw))
+	}
+
+	// 2. Explicit opt-in (PreResolveIPv4=true): both prefer_ipv4 and ipv4_only must emit the 4 ipv4_only
+	// resolve rules (listener, global, custom proxy, final).
+	in.Routing.PreResolveIPv4 = ruleset.BoolPtr(true)
 	prefOut, err := Compile(in)
 	if err != nil {
 		t.Fatalf("Compile prefer_ipv4 failed: %v", err)
@@ -2703,6 +2716,364 @@ func TestCompileRouterTUNStacksAndProxyServerLocalDNSWithoutFakeIP(t *testing.T)
 			if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
 				t.Fatalf("sing-box check (multi-nic-secondary-direct) failed: %v\n%s", err, output)
 			}
+		}
+	}
+}
+
+func TestCompileBlacklistModeAndDNSSync(t *testing.T) {
+	dir := t.TempDir()
+	srsPath := filepath.Join(dir, "geosite-gfw.srs")
+	// Minimal empty valid SRS v3 binary or remote spec for compile check (use remote so sing-box check validates schema cleanly).
+	_ = srsPath
+	node := &config.Node{
+		ID:       "n-bl",
+		Name:     "BL-Node",
+		Protocol: config.ProtocolVLESS,
+		Address:  "198.51.100.10",
+		Port:     443,
+		UUID:     "11111111-1111-1111-1111-111111111111",
+		Security: "tls",
+		Sni:      "edge.example.com",
+	}
+	prof := ruleset.DefaultRoutingProfile()
+	prof.Mode = "rule"
+	prof.RuleStrategy = "blacklist"
+	prof.BlacklistRuleSet = "gfw"
+	prof.BlockAds = false
+	prof.FakeIP = false
+
+	ruleSets := []ruleset.RuleSetSpec{
+		{
+			ID:         "builtin-geosite-gfw",
+			Tag:        ruleset.TagGeoSiteGFW,
+			Format:     "binary",
+			SourceType: "remote",
+			URL:        "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs",
+			Enabled:    true,
+			Synced:     true,
+		},
+	}
+
+	out, err := Compile(CompileInput{
+		Nodes:            []*config.Node{node},
+		Routing:          prof,
+		RuleSets:         ruleSets,
+		ForceRemoteRules: true,
+		ActiveNodeID:     node.ID,
+		MixedPort:        10808,
+	})
+	if err != nil {
+		t.Fatalf("Compile(blacklist) failed: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	routeObj := doc["route"].(map[string]any)
+	if routeObj["final"] != "direct" {
+		t.Fatalf("expected blacklist route.final=direct, got %v", routeObj["final"])
+	}
+	dnsObj := doc["dns"].(map[string]any)
+	if dnsObj["final"] != "local-dns" {
+		t.Fatalf("expected blacklist dns.final=local-dns, got %v", dnsObj["final"])
+	}
+	raw := string(out.Raw)
+	if !strings.Contains(raw, `"geosite-gfw"`) || !strings.Contains(raw, `"server": "remote-dns"`) {
+		t.Fatalf("expected geosite-gfw rule set and remote-dns sync rule, got:\n%s", raw)
+	}
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		cfgPath := filepath.Join(t.TempDir(), "blacklist-gfw.json")
+		if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check (blacklist-gfw) failed: %v\n%s", err, output)
+		}
+	}
+}
+
+func TestCompileBypassProxyNodesAntiNesting(t *testing.T) {
+	nodes := []*config.Node{
+		{
+			ID:       "n-vless",
+			Name:     "VLESS-Domain",
+			Protocol: config.ProtocolVLESS,
+			Address:  "vps.example.net",
+			Port:     443,
+			UUID:     "11111111-1111-1111-1111-111111111111",
+			Security: "tls",
+			Sni:      "www.bing.com",
+		},
+		{
+			ID:       "n-hy2",
+			Name:     "HY2-Hop",
+			Protocol: config.ProtocolHysteria2,
+			Address:  "203.0.113.55",
+			Port:     8443,
+			Password: "secret",
+			HopPorts: "20000-20099",
+		},
+		{
+			// Malicious IMDS node address must NEVER be emitted into direct bypass rules.
+			ID:       "n-imds",
+			Name:     "IMDS-Guard",
+			Protocol: config.ProtocolShadowsocks,
+			Address:  "169.254.169.254",
+			Port:     80,
+			Password: "pw",
+			Method:   "aes-128-gcm",
+		},
+	}
+
+	for _, mode := range []string{"rule", "global"} {
+		prof := ruleset.DefaultRoutingProfile()
+		prof.Mode = mode
+		prof.BypassProxyNodes = true
+		prof.BlockAds = false
+		out, err := Compile(CompileInput{
+			Nodes:        nodes,
+			Routing:      prof,
+			ActiveNodeID: "n-vless",
+			MixedPort:    10808,
+			ResolvedNodeIPs: map[string][]string{
+				"n-vless": {"198.51.100.77", "169.254.169.254"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Compile(bypass_proxy_nodes mode=%s) failed: %v", mode, err)
+		}
+		raw := string(out.Raw)
+		for _, want := range []string{
+			`"198.51.100.77/32"`,
+			`"vps.example.net"`,
+			`"203.0.113.55/32"`,
+			`"20000:20099"`,
+		} {
+			if !strings.Contains(raw, want) {
+				t.Fatalf("mode=%s: expected bypass_proxy_nodes rule containing %s, got:\n%s", mode, want, raw)
+			}
+		}
+		// Ensure IMDS 169.254.169.254/32 is NEVER paired with outbound:"direct" (only cloud_metadata reject rule).
+		var doc struct {
+			Route struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(out.Raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, rule := range doc.Route.Rules {
+			if rule["outbound"] == "direct" {
+				b, _ := json.Marshal(rule)
+				if strings.Contains(string(b), "169.254.169.254") {
+					t.Fatalf("mode=%s: IMDS IP must never appear in direct bypass rule: %s", mode, string(b))
+				}
+			}
+		}
+		if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+			cfgPath := filepath.Join(t.TempDir(), "bypass-proxy-nodes-"+mode+".json")
+			if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+				t.Fatalf("sing-box check (bypass-proxy-nodes-%s) failed: %v\n%s", mode, err, output)
+			}
+		}
+	}
+}
+
+func TestCompileGlobalModeCustomDirectDNSNoLeak(t *testing.T) {
+	node := &config.Node{
+		ID:       "n1",
+		Name:     "Node1",
+		Protocol: config.ProtocolVLESS,
+		Address:  "198.51.100.1",
+		Port:     443,
+		UUID:     "11111111-1111-1111-1111-111111111111",
+		Security: "tls",
+		Sni:      "example.com",
+	}
+	prof := ruleset.DefaultRoutingProfile()
+	prof.Mode = "global"
+	prof.FakeIP = true
+	prof.BlockAds = false
+	prof.CustomRules = []ruleset.RoutingRule{
+		{ID: "r1", Name: "Direct Corp", Enabled: true, DomainSuffix: []string{"corp.example.cn"}, Outbound: "direct"},
+	}
+
+	out, err := Compile(CompileInput{
+		Nodes:        []*config.Node{node},
+		Routing:      prof,
+		ActiveNodeID: node.ID,
+		MixedPort:    10808,
+		EnableTUN:    true,
+		TUNStack:     "mixed",
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	var doc struct {
+		DNS struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	globalIdx, customIdx := -1, -1
+	for i, r := range doc.DNS.Rules {
+		if r["clash_mode"] == "Global" && r["server"] == "fakeip-dns" {
+			globalIdx = i
+		}
+		if b, _ := json.Marshal(r); strings.Contains(string(b), "corp.example.cn") && r["server"] == "local-dns" {
+			customIdx = i
+		}
+	}
+	if globalIdx == -1 {
+		t.Fatalf("expected clash_mode=Global -> fakeip-dns DNS rule, got %+v", doc.DNS.Rules)
+	}
+	if customIdx != -1 && customIdx < globalIdx {
+		t.Fatalf("B11 regression: custom direct DNS rule (idx=%d) appeared before clash_mode=Global rule (idx=%d)", customIdx, globalIdx)
+	}
+}
+
+func TestCompileConnectTimeoutFailoverTLSWebRTCAndTailscale(t *testing.T) {
+	n1 := &config.Node{
+		ID:          "n1",
+		Name:        "NoUTLS",
+		Protocol:    config.ProtocolVLESS,
+		Address:     "198.51.100.1",
+		Port:        443,
+		UUID:        "11111111-1111-1111-1111-111111111111",
+		Security:    "tls",
+		Host:        "ws.example.com",
+		Fingerprint: "none",
+	}
+	n2 := &config.Node{
+		ID:       "n2",
+		Name:     "Backup",
+		Protocol: config.ProtocolVLESS,
+		Address:  "198.51.100.2",
+		Port:     443,
+		UUID:     "22222222-2222-2222-2222-222222222222",
+		Security: "tls",
+		Sni:      "b.example.com",
+	}
+	grp := storage.Group{
+		ID:            "g-fail",
+		Name:          "FailoverGroup",
+		Strategy:      "failover",
+		NodeIDs:       []string{"n1", "n2"},
+		ToleranceMS:   50,
+		HighLatencyMS: 900,
+	}
+	prof := ruleset.DefaultRoutingProfile()
+	prof.BlockAds = false
+	prof.WebRTCMode = "block"
+	prof.WebRTCExemptP2P = true
+
+	tsCfg := ruleset.DefaultTailscaleConfig()
+	tsCfg.Enabled = true
+	tsCfg.ExitNode = "100.64.0.1"
+	tsCfg.ExitNodeRouteAll = true
+	tsCfg.DetourID = "n2"
+
+	out, err := Compile(CompileInput{
+		Nodes:                 []*config.Node{n1, n2},
+		Groups:                []storage.Group{grp},
+		Routing:               prof,
+		Tailscale:             &tsCfg,
+		ActiveGroupID:         grp.ID,
+		MixedPort:             10808,
+		ProbeURL:              "https://cp.cloudflare.com/generate_204",
+		ConnectTimeoutSeconds: 7,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	raw := string(out.Raw)
+	for _, want := range []string{
+		`"connect_timeout": "7s"`,
+		`"interrupt_exist_connections": true`,
+		`"url": "https://cp.cloudflare.com/generate_204"`,
+		`"tolerance": 900`,
+		`"server_name": "ws.example.com"`,
+		`"invert": true`,
+		`"final": "tailscale-ep"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("expected compiled config to contain %s, got:\n%s", want, raw)
+		}
+	}
+	// Verify Fingerprint:"none" suppressed utls block on n1, and tailscale-ep with detour uses remote-dns (not local-dns) to prevent DNS deadlock.
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+		Endpoints []map[string]any `json:"endpoints"`
+	}
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, ob := range doc.Outbounds {
+		if ob["tag"] == "node-n1" {
+			tlsObj, _ := ob["tls"].(map[string]any)
+			if _, hasUTLS := tlsObj["utls"]; hasUTLS {
+				t.Fatalf("expected Fingerprint=none to disable uTLS block on node-n1, got %+v", tlsObj)
+			}
+		}
+	}
+	for _, ep := range doc.Endpoints {
+		if ep["tag"] == "tailscale-ep" {
+			if ep["domain_resolver"] == "local-dns" {
+				t.Fatalf("expected tailscale-ep with detour not to use local-dns, got %+v", ep)
+			}
+		}
+	}
+	// Verify default strict WebRTC block (WebRTCExemptP2P=false) preserves zerotier-one UDP 3478 process bypass.
+	strictProf := ruleset.DefaultRoutingProfile()
+	strictProf.BlockAds = false
+	strictProf.WebRTCMode = "block"
+	strictProf.WebRTCExemptP2P = false
+	strictOut, err := Compile(CompileInput{
+		Nodes:        []*config.Node{n1},
+		Routing:      strictProf,
+		ActiveNodeID: n1.ID,
+		MixedPort:    10808,
+	})
+	if err != nil {
+		t.Fatalf("Compile(strict WebRTC) failed: %v", err)
+	}
+	if !strings.Contains(string(strictOut.Raw), `"zerotier-one"`) {
+		t.Fatalf("expected strict WebRTC block to exempt zerotier-one UDP 3478, got:\n%s", string(strictOut.Raw))
+	}
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		cfgPath := filepath.Join(t.TempDir(), "connect-timeout-failover-ts.json")
+		if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check (connect-timeout-failover-ts) failed: %v\n%s", err, output)
+		}
+	}
+}
+
+func TestParseLinuxTailscaleTable52Routes(t *testing.T) {
+	sample := strings.Join([]string{
+		"100.64.0.0/10 dev tailscale0 scope link",
+		"10.20.0.0/16 dev tailscale0 scope link",
+		"172.16.5.0/24 dev tailscale0",
+		"192.168.50.10 dev tailscale0",
+		"default dev tailscale0",
+		"127.0.0.1 dev lo",
+		"throw 10.0.0.0/8",
+	}, "\n")
+	got := parseTailscaleTable52Subnets(sample, "tailscale0")
+	want := []string{"10.20.0.0/16", "172.16.5.0/24", "192.168.50.10/32"}
+	if len(got) != len(want) {
+		t.Fatalf("expected %v, got %v", want, got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("index %d: expected %q, got %q (full=%v)", i, want[i], got[i], got)
 		}
 	}
 }

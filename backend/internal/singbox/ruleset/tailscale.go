@@ -31,6 +31,7 @@ type TailscaleConfig struct {
 	AcceptRoutes      bool     `json:"accept_routes"`
 	ExitNode          string   `json:"exit_node,omitempty"`
 	ExitNodeAllowLAN  bool     `json:"exit_node_allow_lan,omitempty"`
+	ExitNodeRouteAll  bool     `json:"exit_node_route_all,omitempty"`
 	AdvertiseRoutes   []string `json:"advertise_routes,omitempty"`
 	AdvertiseExitNode bool     `json:"advertise_exit_node,omitempty"`
 	MagicDNS          bool     `json:"magic_dns"`

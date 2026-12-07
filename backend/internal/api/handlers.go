@@ -41,7 +41,12 @@ func (s *Server) buildStatusPayload() map[string]any {
 	if err == nil && profile.Mode != "" {
 		mode = profile.Mode
 	}
-	ksTripped, ksReason, _ := s.killSwitchSnapshot()
+	ksTripped, outageActive, allTimedOut, ksReason, _, recoveryAttempt, nextRecoveryAt := s.outageSnapshot()
+	nextRecoveryStr := ""
+	if !nextRecoveryAt.IsZero() && (outageActive || ksTripped) {
+		nextRecoveryStr = nextRecoveryAt.UTC().Format(time.RFC3339)
+	}
+	outagePolicy := profile.EffectiveOutagePolicy()
 	statusStr := "stopped"
 	if st.Running {
 		statusStr = "running"
@@ -104,16 +109,23 @@ func (s *Server) buildStatusPayload() map[string]any {
 		}
 	}
 	tproxyActive := st.Running && (tproxyPort > 0 || routerTUNStack != "") && s.routerTProxyCapability().Supported
+	lanRelayActive := tproxyActive
+	fakeIPDisabled := tproxyActive
 	if s.isLinuxDesktopTProxyMode() {
 		dcfg := s.loadDesktopTProxyConfig()
 		tproxyMode = dcfg.Mode
-		if dcfg.Mode == "tproxy" {
+		if dcfg.Mode == "tproxy" || dcfg.LanRelayEnabled {
 			tproxyActive = st.Running && s.desktopTProxyMounted.Load()
-			if tproxyPort == 0 {
+			lanRelayActive = tproxyActive && dcfg.LanRelayEnabled
+			fakeIPDisabled = tproxyActive
+			if dcfg.Mode == "tproxy" && tproxyPort == 0 {
 				tproxyPort = dcfg.TProxyPort
 			}
 		} else {
-			tproxyActive = st.Running && st.TUNEnabled
+			// Standard Linux Desktop TUN (auto_route, no LAN relay) is NOT router TPROXY and supports FakeIP (B3).
+			tproxyActive = false
+			lanRelayActive = false
+			fakeIPDisabled = false
 		}
 	}
 	ifaces, primaryDefaultIface, physIPv4Count, _ := inspectNetworkInterfaces()
@@ -136,6 +148,8 @@ func (s *Server) buildStatusPayload() map[string]any {
 		"active_tag":                    st.ActiveTag,
 		"tun_enabled":                   st.TUNEnabled,
 		"tproxy_enabled":                tproxyActive,
+		"lan_relay_active":              lanRelayActive,
+		"fakeip_disabled":               fakeIPDisabled,
 		"tproxy_mode":                   tproxyMode,
 		"tproxy_port":                   tproxyPort,
 		"default_interface":             defaultInterface,
@@ -162,6 +176,11 @@ func (s *Server) buildStatusPayload() map[string]any {
 		"kill_switch_enabled":           profile.KillSwitchEnabled(),
 		"kill_switch_tripped":           ksTripped,
 		"kill_switch_reason":            ksReason,
+		"outage_policy":                 outagePolicy,
+		"outage_active":                 outageActive,
+		"all_nodes_timed_out":           allTimedOut,
+		"recovery_attempt":              recoveryAttempt,
+		"next_recovery_probe_at":        nextRecoveryStr,
 	}
 }
 
@@ -814,13 +833,16 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	rs := s.runtimeState()
 	if rs.activeNodeID == id {
 		s.persistRuntimeSelection("", rs.activeGroupID, rs.tunEnabled)
-		if s.ensureOrchestrator().Status().Running {
-			if len(s.store.List()) == 0 {
-				_ = s.ensureOrchestrator().Stop()
-				s.persistWantRunning(false)
-			} else {
-				_, _ = s.reconcileRuntime(r.Context(), "", rs.activeGroupID, rs.tunEnabled)
-			}
+		rs.activeNodeID = ""
+	}
+	// Reconcile running core whenever any node is deleted (even if inside a group/listener) so stale outbounds never linger (B9).
+	if s.ensureOrchestrator().Status().Running {
+		if len(s.store.List()) == 0 {
+			s.stopRouterTProxyIfActive()
+			_ = s.ensureOrchestrator().Stop()
+			s.persistWantRunning(false)
+		} else {
+			_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1082,6 +1104,8 @@ func (s *Server) handleUpdateListener(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteListener(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	err := s.store.DeleteListener(id)
 	if errors.Is(err, os.ErrNotExist) {
 		http.Error(w, "listener not found", http.StatusNotFound)
@@ -1090,6 +1114,10 @@ func (s *Server) handleDeleteListener(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if s.ensureOrchestrator().Status().Running {
+		rs := s.runtimeState()
+		_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

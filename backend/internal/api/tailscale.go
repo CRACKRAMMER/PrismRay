@@ -491,7 +491,7 @@ func (s *Server) handleTailscaleResetState(w http.ResponseWriter, r *http.Reques
 			buf := make([]byte, len(sudoPass)+1)
 			copy(buf, sudoPass)
 			buf[len(sudoPass)] = '\n'
-			cmd := exec.Command("sudo", "-S", "-p", "", "rm", "-rf", "--", dir)
+			cmd := exec.Command("sudo", "-S", "-k", "-p", "", "rm", "-rf", "--", dir)
 			cmd.Stdin = bytes.NewReader(buf)
 			_ = cmd.Run()
 			for i := range buf {

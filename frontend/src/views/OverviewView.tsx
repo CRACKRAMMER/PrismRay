@@ -561,7 +561,11 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     }
   };
 
-  const killSwitchEnabled = routing ? routing.kill_switch !== false : status?.kill_switch_enabled !== false;
+  const killSwitchEnabled = routing
+    ? (routing.outage_policy ? routing.outage_policy === "kill_switch" : routing.kill_switch !== false)
+    : status?.outage_policy
+      ? status.outage_policy === "kill_switch"
+      : status?.kill_switch_enabled !== false;
 
   const updateRoutingPatch = async (patch: Partial<RoutingProfile>, successMessage: string) => {
     try {
@@ -576,7 +580,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
 
   const handleToggleKillSwitch = async (enabled: boolean) => {
     await updateRoutingPatch(
-      { kill_switch: enabled },
+      { kill_switch: enabled, outage_policy: enabled ? "kill_switch" : "keep_retrying" },
       enabled
         ? locale === "zh-CN"
           ? "已开启节点异常自动断网保护"
@@ -758,19 +762,54 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
         ) : null}
       </Card>
 
-      {/* Kill Switch Tripped Banner */}
-      {status?.kill_switch_tripped ? (
-        <div
-          role="alert"
-          className="flex items-start gap-3 rounded-[10px] border border-destructive/40 bg-destructive/10 p-3.5 text-sm text-destructive"
-        >
-          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <div className="space-y-0.5">
-            <div className="font-semibold">{tr("overview.killSwitchTripped")}</div>
-            {status.kill_switch_reason ? <div className="text-xs opacity-90">{status.kill_switch_reason}</div> : null}
+      {/* Kill Switch / All-Node Outage Auto-Recovery Banner */}
+      {status?.kill_switch_tripped || status?.outage_active ? (() => {
+        const outagePolicyKey =
+          status.outage_policy === "direct_fallback"
+            ? "routing.outagePolicyDirectFallback"
+            : status.outage_policy === "keep_retrying"
+              ? "routing.outagePolicyKeepRetrying"
+              : "routing.outagePolicyKillSwitch";
+        const nextProbeLabel = (() => {
+          if (!status.next_recovery_probe_at) return "--";
+          const ts = Date.parse(status.next_recovery_probe_at);
+          if (!Number.isFinite(ts)) return "--";
+          const sec = Math.max(0, Math.ceil((ts - Date.now()) / 1000));
+          return sec <= 0 ? (locale === "zh-CN" ? "即将探测" : "now") : `${sec}s`;
+        })();
+        const isTripped = Boolean(status.kill_switch_tripped);
+        return (
+          <div
+            role="alert"
+            className={`flex items-start gap-3 rounded-[10px] border p-3.5 text-sm ${
+              isTripped
+                ? "border-destructive/40 bg-destructive/10 text-destructive"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+            }`}
+          >
+            {isTripped ? (
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
+            )}
+            <div className="space-y-0.5">
+              <div className="font-semibold">
+                {isTripped ? tr("overview.killSwitchTripped") : tr("overview.outageRecoveringTitle")}
+              </div>
+              {status.kill_switch_reason ? <div className="text-xs opacity-90">{status.kill_switch_reason}</div> : null}
+              {status.outage_active ? (
+                <div className="text-xs opacity-90">
+                  {tr("overview.outageRecoveringDetail", {
+                    policy: tr(outagePolicyKey),
+                    attempt: status.recovery_attempt ?? 1,
+                    next: nextProbeLabel,
+                  })}
+                </div>
+              ) : null}
+            </div>
           </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       {/* Skipped NaiveProxy warning */}
       {status?.skipped_naive && status.skipped_naive.length > 0 ? (
@@ -955,9 +994,15 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       return `${pfx}${routerTProxyCfg?.tproxy_port || status?.tproxy_port || 12345}`;
                     })()}
                   </span>
-                  {routerTProxyStatus.backend_type !== "linux-desktop" && routerTProxyCfg?.dns_enabled !== false ? (
+                  {(routerTProxyStatus.backend_type !== "linux-desktop" || routerTProxyCfg?.lan_relay_enabled) &&
+                  routerTProxyCfg?.dns_enabled !== false ? (
                     <span className="badge-radius border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-muted-foreground">
                       DNS :{routerTProxyCfg?.dns_port || 1053}
+                    </span>
+                  ) : null}
+                  {routerTProxyStatus.lan_relay_active || status?.lan_relay_active ? (
+                    <span className="badge-radius border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                      {tr("settings.tproxyStatusLanRelay")}
                     </span>
                   ) : null}
                   {status?.default_interface_fallback ? (

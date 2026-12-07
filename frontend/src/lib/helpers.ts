@@ -409,22 +409,29 @@ export interface RoutingRuleLike {
 
 export interface RoutingProfileLike {
   mode: string;
+  rule_strategy?: string;
+  blacklist_rule_set?: string;
+  custom_final_outbound?: string;
   block_ads: boolean;
   bypass_lan: boolean;
   allow_lan_broadcast?: boolean;
   bypass_cn: boolean;
+  bypass_proxy_nodes?: boolean;
   bypass_system_tailscale?: boolean;
   disable_ipv6?: boolean;
   local_dns: string;
   remote_dns: string;
   domain_strategy?: string;
+  pre_resolve_ipv4?: boolean;
   hijack_dns?: boolean;
   fake_ip?: boolean;
   fake_ip_v4_range?: string;
   fake_ip_v6_range?: string;
   fake_ip_filter?: string[];
   kill_switch?: boolean;
+  outage_policy?: string;
   webrtc_mode?: string;
+  webrtc_exempt_p2p?: boolean;
   log_level?: string;
   per_app_mode?: string;
   per_app_packages?: string[];
@@ -468,30 +475,46 @@ function normRule(rule: RoutingRuleLike) {
 }
 
 export function isRoutingProfileEqual(a: RoutingProfileLike, b: RoutingProfileLike): boolean {
-  const norm = (p: RoutingProfileLike) => ({
-    mode: (p.mode || "rule").trim().toLowerCase(),
-    block_ads: Boolean(p.block_ads),
-    bypass_lan: Boolean(p.bypass_lan),
-    allow_lan_broadcast: Boolean(p.bypass_lan && p.allow_lan_broadcast),
-    bypass_cn: Boolean(p.bypass_cn),
-    bypass_system_tailscale: p.bypass_system_tailscale ?? true,
-    disable_ipv6: p.disable_ipv6 ?? !(p.domain_strategy === "prefer_ipv6" || p.domain_strategy === "ipv6_only" || p.domain_strategy === "as_is"),
-    local_dns: (p.local_dns || "").trim(),
-    remote_dns: (p.remote_dns || "").trim(),
-    domain_strategy: (p.domain_strategy || "prefer_ipv4").trim(),
-    hijack_dns: p.hijack_dns ?? true,
-    fake_ip: Boolean(p.fake_ip),
-    fake_ip_v4_range: (p.fake_ip_v4_range || "198.18.0.0/15").trim(),
-    fake_ip_v6_range: (p.fake_ip_v6_range || "fc00::/18").trim(),
-    fake_ip_filter: normStrList(p.fake_ip_filter),
-    kill_switch: p.kill_switch ?? true,
-    webrtc_mode: (p.webrtc_mode || "block").trim(),
-    log_level: (p.log_level || "info").trim().toLowerCase(),
-    per_app_mode: (p.per_app_mode || "all").trim(),
-    per_app_packages: normStrList(p.per_app_packages),
-    custom_rules_enabled: p.custom_rules_enabled ?? true,
-    custom_rules: (p.custom_rules || []).map(normRule),
-  });
+  const norm = (p: RoutingProfileLike) => {
+    const strategy = (p.rule_strategy || (p.bypass_cn ? "whitelist" : "custom")).trim().toLowerCase();
+    const outagePolicy = (p.outage_policy || (p.kill_switch === false ? "keep_retrying" : "kill_switch"))
+      .trim()
+      .toLowerCase();
+    const hijackDns = p.hijack_dns ?? true;
+    return {
+      mode: (p.mode || "rule").trim().toLowerCase(),
+      rule_strategy: strategy,
+      blacklist_rule_set: (p.blacklist_rule_set || "not_cn").trim().toLowerCase(),
+      custom_final_outbound: (p.custom_final_outbound || (p.bypass_cn ? "direct" : "proxy")).trim().toLowerCase(),
+      block_ads: Boolean(p.block_ads),
+      bypass_lan: Boolean(p.bypass_lan),
+      allow_lan_broadcast: Boolean(p.bypass_lan && p.allow_lan_broadcast),
+      bypass_cn: strategy === "whitelist",
+      bypass_proxy_nodes: Boolean(p.bypass_proxy_nodes),
+      bypass_system_tailscale: p.bypass_system_tailscale ?? true,
+      disable_ipv6:
+        p.disable_ipv6 ??
+        !(p.domain_strategy === "prefer_ipv6" || p.domain_strategy === "ipv6_only" || p.domain_strategy === "as_is"),
+      local_dns: (p.local_dns || "").trim(),
+      remote_dns: (p.remote_dns || "").trim(),
+      domain_strategy: (p.domain_strategy || "prefer_ipv4").trim(),
+      pre_resolve_ipv4: Boolean(p.pre_resolve_ipv4),
+      hijack_dns: hijackDns,
+      fake_ip: hijackDns ? Boolean(p.fake_ip) : false,
+      fake_ip_v4_range: (p.fake_ip_v4_range || "198.18.0.0/15").trim(),
+      fake_ip_v6_range: (p.fake_ip_v6_range || "fc00::/18").trim(),
+      fake_ip_filter: normStrList(p.fake_ip_filter),
+      kill_switch: outagePolicy === "kill_switch",
+      outage_policy: outagePolicy,
+      webrtc_mode: (p.webrtc_mode || "block").trim(),
+      webrtc_exempt_p2p: Boolean(p.webrtc_exempt_p2p),
+      log_level: (p.log_level || "info").trim().toLowerCase(),
+      per_app_mode: (p.per_app_mode || "all").trim(),
+      per_app_packages: normStrList(p.per_app_packages),
+      custom_rules_enabled: p.custom_rules_enabled ?? true,
+      custom_rules: (p.custom_rules || []).map(normRule),
+    };
+  };
   return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
 }
 

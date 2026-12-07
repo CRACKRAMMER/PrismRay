@@ -166,6 +166,38 @@ func (c *Client) ProbeDelay(ctx context.Context, tag, testURL string, timeoutMS 
 	return resp.Delay, nil
 }
 
+// ProbeGroupDelay triggers a concurrent live URL delay test for every member of a sing-box
+// group outbound (e.g. group-<id>-auto) via Clash API GET /group/{name}/delay.
+// For urltest groups, sing-box immediately updates its internal delay table and switches to the fastest healthy member.
+func (c *Client) ProbeGroupDelay(ctx context.Context, groupTag, testURL string, timeoutMS int) (map[string]int, error) {
+	if testURL == "" {
+		testURL = "https://www.gstatic.com/generate_204"
+	}
+	if timeoutMS <= 0 {
+		timeoutMS = 5000
+	}
+	q := url.Values{}
+	q.Set("timeout", fmt.Sprintf("%d", timeoutMS))
+	q.Set("url", testURL)
+	path := "/group/" + url.PathEscape(groupTag) + "/delay?" + q.Encode()
+
+	probeCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		probeCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutMS+2500)*time.Millisecond)
+		defer cancel()
+	}
+
+	var delays map[string]int
+	if err := c.doJSON(probeCtx, http.MethodGet, path, nil, &delays); err != nil {
+		return nil, err
+	}
+	if delays == nil {
+		delays = map[string]int{}
+	}
+	return delays, nil
+}
+
 // GetConnections fetches the current active connections snapshot.
 func (c *Client) GetConnections(ctx context.Context) (*ConnectionsSnapshot, error) {
 	var out ConnectionsSnapshot

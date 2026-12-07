@@ -24,6 +24,7 @@ const (
 	TagGeoSiteCN    = "geosite-cn"
 	TagGeoIPCN      = "geoip-cn"
 	TagGeoSiteNotCN = "geosite-geolocation-!cn"
+	TagGeoSiteGFW   = "geosite-gfw"
 	TagGeoSiteAds   = "geosite-category-ads-all"
 )
 
@@ -118,13 +119,18 @@ func IsGooglePlayAllowlistDomain(domain string) bool {
 
 // RoutingProfile holds v1.0 routing, DNS preset, FakeIP, WebRTC, and Android per-app settings.
 type RoutingProfile struct {
-	Mode                  string        `json:"mode"` // "rule" | "global" | "direct"
+	Mode                  string        `json:"mode"`                            // "rule" | "global" | "direct"
+	RuleStrategy          string        `json:"rule_strategy,omitempty"`         // "whitelist" | "blacklist" | "custom"
+	BlacklistRuleSet      string        `json:"blacklist_rule_set,omitempty"`    // "not_cn" | "gfw"
+	CustomFinalOutbound   string        `json:"custom_final_outbound,omitempty"` // "direct" | "proxy"
 	BlockAds              bool          `json:"block_ads"`
 	BypassLAN             bool          `json:"bypass_lan"`
 	AllowLANBroadcast     bool          `json:"allow_lan_broadcast,omitempty"`
 	BypassCN              bool          `json:"bypass_cn"`
+	BypassProxyNodes      bool          `json:"bypass_proxy_nodes,omitempty"`
 	BypassSystemTailscale *bool         `json:"bypass_system_tailscale,omitempty"`
 	DisableIPv6           *bool         `json:"disable_ipv6,omitempty"`
+	PreResolveIPv4        *bool         `json:"pre_resolve_ipv4,omitempty"`
 	LocalDNS              string        `json:"local_dns"`
 	RemoteDNS             string        `json:"remote_dns"`
 	DomainStrategy        string        `json:"domain_strategy,omitempty"` // prefer_ipv4 | prefer_ipv6 | ipv4_only | as_is
@@ -134,12 +140,62 @@ type RoutingProfile struct {
 	FakeIPv6Range         string        `json:"fake_ip_v6_range,omitempty"`
 	FakeIPFilter          []string      `json:"fake_ip_filter,omitempty"`
 	KillSwitch            *bool         `json:"kill_switch,omitempty"`
-	WebRTCMode            string        `json:"webrtc_mode,omitempty"` // block | proxy | direct
+	OutagePolicy          string        `json:"outage_policy,omitempty"` // "kill_switch" | "keep_retrying" | "direct_fallback"
+	WebRTCMode            string        `json:"webrtc_mode,omitempty"`   // block | proxy | direct
+	WebRTCExemptP2P       bool          `json:"webrtc_exempt_p2p,omitempty"`
 	LogLevel              string        `json:"log_level,omitempty"`
 	PerAppMode            string        `json:"per_app_mode,omitempty"` // all | whitelist | blacklist
 	PerAppPackages        []string      `json:"per_app_packages,omitempty"`
 	CustomRulesEnabled    *bool         `json:"custom_rules_enabled,omitempty"`
 	CustomRules           []RoutingRule `json:"custom_rules"`
+}
+
+// EffectiveRuleStrategy returns the canonical Rule-mode strategy ("whitelist", "blacklist", or "custom").
+func (p RoutingProfile) EffectiveRuleStrategy() string {
+	switch strings.ToLower(strings.TrimSpace(p.RuleStrategy)) {
+	case "whitelist", "blacklist", "custom":
+		return strings.ToLower(strings.TrimSpace(p.RuleStrategy))
+	default:
+		if p.BypassCN {
+			return "whitelist"
+		}
+		return "custom"
+	}
+}
+
+// EffectiveBlacklistRuleSetTag returns the sing-box rule_set tag used in blacklist mode.
+func (p RoutingProfile) EffectiveBlacklistRuleSetTag() string {
+	if strings.EqualFold(strings.TrimSpace(p.BlacklistRuleSet), "gfw") {
+		return TagGeoSiteGFW
+	}
+	return TagGeoSiteNotCN
+}
+
+// EffectiveCustomFinalOutbound returns the fallback outbound ("direct" or "proxy") for custom-only strategy.
+func (p RoutingProfile) EffectiveCustomFinalOutbound() string {
+	if strings.EqualFold(strings.TrimSpace(p.CustomFinalOutbound), "direct") {
+		return "direct"
+	}
+	return "proxy"
+}
+
+// PreResolveIPv4Enabled reports whether proxy-bound domains should be pre-resolved via remote-dns to IPv4.
+// Defaults to false so normal connections do not incur an extra remote DNS round-trip before dialing.
+func (p RoutingProfile) PreResolveIPv4Enabled() bool {
+	return p.PreResolveIPv4 != nil && *p.PreResolveIPv4
+}
+
+// EffectiveOutagePolicy returns the canonical policy when 100% of nodes in the active target time out.
+func (p RoutingProfile) EffectiveOutagePolicy() string {
+	switch strings.ToLower(strings.TrimSpace(p.OutagePolicy)) {
+	case "kill_switch", "keep_retrying", "direct_fallback":
+		return strings.ToLower(strings.TrimSpace(p.OutagePolicy))
+	default:
+		if p.KillSwitch == nil || *p.KillSwitch {
+			return "kill_switch"
+		}
+		return "keep_retrying"
+	}
 }
 
 // HijackDNSEnabled reports whether DNS traffic interception is enabled (defaults to true).
@@ -149,7 +205,7 @@ func (p RoutingProfile) HijackDNSEnabled() bool {
 
 // KillSwitchEnabled reports whether proxy fail-closed protection is active (defaults to true).
 func (p RoutingProfile) KillSwitchEnabled() bool {
-	return p.KillSwitch == nil || *p.KillSwitch
+	return p.EffectiveOutagePolicy() == "kill_switch"
 }
 
 // CustomRulesEnabledOrDefault reports whether custom routing rules are evaluated (defaults to true).
@@ -181,12 +237,17 @@ func (p RoutingProfile) IPv6Enabled() bool {
 func DefaultRoutingProfile() RoutingProfile {
 	return RoutingProfile{
 		Mode:                  "rule",
+		RuleStrategy:          "whitelist",
+		BlacklistRuleSet:      "not_cn",
+		CustomFinalOutbound:   "direct",
 		BlockAds:              true,
 		BypassLAN:             true,
 		AllowLANBroadcast:     false,
 		BypassCN:              true,
+		BypassProxyNodes:      false,
 		BypassSystemTailscale: BoolPtr(true),
 		DisableIPv6:           BoolPtr(true),
+		PreResolveIPv4:        BoolPtr(false),
 		LocalDNS:              "223.5.5.5",
 		RemoteDNS:             "https://1.1.1.1/dns-query",
 		DomainStrategy:        "prefer_ipv4",
@@ -196,7 +257,9 @@ func DefaultRoutingProfile() RoutingProfile {
 		FakeIPv6Range:         defaultFakeIPv6Range,
 		FakeIPFilter:          []string{},
 		KillSwitch:            BoolPtr(true),
+		OutagePolicy:          "kill_switch",
 		WebRTCMode:            "block",
+		WebRTCExemptP2P:       false,
 		LogLevel:              "info",
 		PerAppMode:            "all",
 		PerAppPackages:        []string{},
@@ -205,12 +268,61 @@ func DefaultRoutingProfile() RoutingProfile {
 	}
 }
 
+func overlapsUnsafeFakeIPv4(pfx netip.Prefix) bool {
+	for _, reserved := range []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"100.64.0.0/10",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+	} {
+		if netip.MustParsePrefix(reserved).Overlaps(pfx) {
+			return true
+		}
+	}
+	return false
+}
+
 // Normalize cleans defaults without mutating valid caller choices.
 func (p *RoutingProfile) Normalize() {
 	switch p.Mode {
 	case "rule", "global", "direct":
 	default:
 		p.Mode = "rule"
+	}
+	rawStrat := strings.ToLower(strings.TrimSpace(p.RuleStrategy))
+	switch rawStrat {
+	case "whitelist", "blacklist", "custom":
+		p.RuleStrategy = rawStrat
+	case "":
+		if p.BypassCN {
+			p.RuleStrategy = "whitelist"
+		} else {
+			p.RuleStrategy = "custom"
+			if strings.TrimSpace(p.CustomFinalOutbound) == "" {
+				// Preserve legacy Rule + BypassCN=false behavior (final -> proxy).
+				p.CustomFinalOutbound = "proxy"
+			}
+		}
+	default:
+		p.RuleStrategy = "whitelist"
+	}
+	p.BypassCN = p.RuleStrategy == "whitelist"
+
+	switch strings.ToLower(strings.TrimSpace(p.BlacklistRuleSet)) {
+	case "gfw":
+		p.BlacklistRuleSet = "gfw"
+	default:
+		p.BlacklistRuleSet = "not_cn"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.CustomFinalOutbound)) {
+	case "direct":
+		p.CustomFinalOutbound = "direct"
+	case "proxy":
+		p.CustomFinalOutbound = "proxy"
+	default:
+		p.CustomFinalOutbound = "direct"
 	}
 	if strings.TrimSpace(p.LocalDNS) == "" {
 		p.LocalDNS = "223.5.5.5"
@@ -240,14 +352,31 @@ func (p *RoutingProfile) Normalize() {
 	} else if p.DomainStrategy == "ipv4_only" {
 		p.DomainStrategy = "prefer_ipv4"
 	}
+	if p.PreResolveIPv4 == nil {
+		p.PreResolveIPv4 = BoolPtr(false)
+	}
 	if p.BypassSystemTailscale == nil {
 		p.BypassSystemTailscale = BoolPtr(true)
 	}
 	if p.HijackDNS == nil {
 		p.HijackDNS = BoolPtr(true)
 	}
-	if p.KillSwitch == nil {
+	rawOutage := strings.ToLower(strings.TrimSpace(p.OutagePolicy))
+	switch rawOutage {
+	case "kill_switch":
+		p.OutagePolicy = "kill_switch"
 		p.KillSwitch = BoolPtr(true)
+	case "keep_retrying", "direct_fallback":
+		p.OutagePolicy = rawOutage
+		p.KillSwitch = BoolPtr(false)
+	default:
+		if p.KillSwitch == nil || *p.KillSwitch {
+			p.OutagePolicy = "kill_switch"
+			p.KillSwitch = BoolPtr(true)
+		} else {
+			p.OutagePolicy = "keep_retrying"
+			p.KillSwitch = BoolPtr(false)
+		}
 	}
 	if p.CustomRulesEnabled == nil {
 		p.CustomRulesEnabled = BoolPtr(true)
@@ -281,7 +410,7 @@ func (p *RoutingProfile) Normalize() {
 		}
 	}
 	v4 := strings.TrimSpace(p.FakeIPv4Range)
-	if pfx, err := netip.ParsePrefix(v4); err != nil || !pfx.Addr().Is4() {
+	if pfx, err := netip.ParsePrefix(v4); err != nil || !pfx.Addr().Is4() || overlapsUnsafeFakeIPv4(pfx.Masked()) {
 		p.FakeIPv4Range = defaultFakeIPv4Range
 	} else {
 		p.FakeIPv4Range = pfx.Masked().String()
@@ -317,6 +446,10 @@ func (p *RoutingProfile) Normalize() {
 	default:
 		p.PerAppMode = "all"
 	}
+	// FakeIP requires DNS interception to be active.
+	if !p.HijackDNSEnabled() {
+		p.FakeIP = false
+	}
 	// LAN broadcast / multicast bypass requires BypassLAN to be enabled.
 	if !p.BypassLAN {
 		p.AllowLANBroadcast = false
@@ -350,6 +483,15 @@ func BuiltinRuleSets(dir string) []RuleSetSpec {
 			Format:         "binary",
 			SourceType:     "remote",
 			URL:            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
+			UpdateInterval: "24h",
+			Enabled:        true,
+		},
+		{
+			ID:             "builtin-geosite-gfw",
+			Tag:            TagGeoSiteGFW,
+			Format:         "binary",
+			SourceType:     "remote",
+			URL:            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs",
 			UpdateInterval: "24h",
 			Enabled:        true,
 		},
@@ -487,31 +629,115 @@ func isFakeIPAddr(profile RoutingProfile, ip netip.Addr) bool {
 	return false
 }
 
-func isSTUNPort(port int) bool {
+// ProxyNodeBypassTarget represents a saved proxy server endpoint (literal IP or domain + port / port ranges)
+// matched by BypassProxyNodes to prevent nested double-proxying between a router and LAN clients.
+type ProxyNodeBypassTarget struct {
+	Domain     string
+	IPs        []string
+	Port       int
+	PortRanges []string
+}
+
+func portMatchesTarget(port int, target ProxyNodeBypassTarget) bool {
+	if port <= 0 {
+		return false
+	}
+	if target.Port > 0 && port == target.Port {
+		return true
+	}
+	for _, raw := range target.PortRanges {
+		clean := strings.ReplaceAll(strings.TrimSpace(raw), "-", ":")
+		loStr, hiStr, ok := strings.Cut(clean, ":")
+		if ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err1 == nil && err2 == nil && port >= lo && port <= hi {
+				return true
+			}
+		} else if p, err := strconv.Atoi(clean); err == nil && p > 0 && port == p {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesProxyNodeBypass(domain string, ip netip.Addr, hasIP bool, port int, targets []ProxyNodeBypassTarget) bool {
+	if port <= 0 || len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		if !portMatchesTarget(port, t) {
+			continue
+		}
+		if domain != "" && t.Domain != "" && strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(t.Domain), "."), domain) {
+			return true
+		}
+		if hasIP {
+			for _, rawIP := range t.IPs {
+				if tip, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil && tip.Unmap() == ip.Unmap() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isSTUNPort(port int, exemptP2P bool) bool {
 	switch port {
-	case 3478, 5349, 19302, 19305, 19306, 19307:
+	case 3478, 5349:
+		return !exemptP2P
+	case 19302, 19305, 19306, 19307:
 		return true
 	default:
 		return false
 	}
 }
 
-func isWebRTCTraffic(domain string, in SimulationInput) bool {
+func isWebRTCTraffic(domain string, in SimulationInput, exemptP2P bool) bool {
 	if strings.EqualFold(strings.TrimSpace(in.Protocol), "stun") {
+		if exemptP2P && strings.EqualFold(strings.TrimSpace(in.Network), "udp") && (in.Port == 3478 || in.Port == 5349) {
+			return false
+		}
 		return true
 	}
 	if strings.Contains(domain, "stun.") || strings.HasPrefix(domain, "turn.") || strings.Contains(domain, ".turn.") {
 		return true
 	}
 	netLower := strings.TrimSpace(in.Network)
-	if strings.EqualFold(netLower, "udp") && isSTUNPort(in.Port) {
+	if strings.EqualFold(netLower, "udp") && isSTUNPort(in.Port, exemptP2P) {
 		return true
 	}
 	return strings.EqualFold(netLower, "tcp") && (in.Port == 3478 || in.Port == 5349)
 }
 
+func isKnownBlacklistDomain(domain string) bool {
+	if domain == "" {
+		return false
+	}
+	if IsGooglePlayAllowlistDomain(domain) {
+		return true
+	}
+	for _, suffix := range []string{
+		"google.com", "youtube.com", "googlevideo.com", "gstatic.com", "googleapis.com",
+		"github.com", "githubusercontent.com", "openai.com", "chatgpt.com", "anthropic.com",
+		"claude.ai", "x.com", "twitter.com", "t.me", "telegram.org", "facebook.com",
+		"instagram.com", "wikipedia.org", "reddit.com", "discord.com", "netflix.com",
+	} {
+		if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // Simulate evaluates a sample connection against the profile in compilation order.
 func Simulate(profile RoutingProfile, in SimulationInput) SimulationResult {
+	return SimulateWithBypassTargets(profile, in, nil)
+}
+
+// SimulateWithBypassTargets evaluates a sample connection including optional proxy-node bypass targets.
+func SimulateWithBypassTargets(profile RoutingProfile, in SimulationInput, bypassTargets []ProxyNodeBypassTarget) SimulationResult {
 	profile.Normalize()
 	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(in.Domain), "."))
 	ipStr := strings.TrimSpace(in.IP)
@@ -547,6 +773,10 @@ func Simulate(profile RoutingProfile, in SimulationInput) SimulationResult {
 		return SimulationResult{Outbound: "block", MatchedRule: "builtin:cloud_metadata", Action: "reject"}
 	}
 
+	if profile.BypassProxyNodes && profile.Mode != "direct" && matchesProxyNodeBypass(domain, parsedIP, hasIP, in.Port, bypassTargets) {
+		return SimulationResult{Outbound: "direct", MatchedRule: "builtin:bypass_proxy_nodes", Action: "route"}
+	}
+
 	if hasIP && profile.BypassLAN && !isFakeIPAddr(profile, parsedIP) && (parsedIP.IsPrivate() || parsedIP.IsLoopback() || parsedIP.IsLinkLocalUnicast()) {
 		return SimulationResult{Outbound: "direct", MatchedRule: "builtin:ip_is_private", Action: "route"}
 	}
@@ -555,7 +785,8 @@ func Simulate(profile RoutingProfile, in SimulationInput) SimulationResult {
 		return SimulationResult{Outbound: "block", MatchedRule: "builtin:disable_ipv6", Action: "reject"}
 	}
 
-	if profile.Mode != "direct" && isWebRTCTraffic(domain, in) {
+	exemptP2P := profile.WebRTCMode == "block" && profile.WebRTCExemptP2P
+	if profile.Mode != "direct" && isWebRTCTraffic(domain, in, exemptP2P) {
 		switch profile.WebRTCMode {
 		case "block":
 			return SimulationResult{Outbound: "block", MatchedRule: "webrtc:block", Action: "reject"}
@@ -599,16 +830,24 @@ func Simulate(profile RoutingProfile, in SimulationInput) SimulationResult {
 		}
 	}
 
-	if profile.BypassCN {
+	switch profile.EffectiveRuleStrategy() {
+	case "whitelist":
 		if domain != "" && !IsGooglePlayAllowlistDomain(domain) && (strings.HasSuffix(domain, ".cn") || domain == "baidu.com" || strings.HasSuffix(domain, ".baidu.com") || strings.HasSuffix(domain, ".qq.com") || strings.HasSuffix(domain, ".taobao.com") || strings.HasSuffix(domain, ".jd.com") || strings.HasSuffix(domain, ".bilibili.com")) {
 			return SimulationResult{Outbound: "direct", MatchedRule: "builtin:geosite-cn", Action: "route"}
 		}
 		if hasIP && isCNProbeHintIP(parsedIP) {
 			return SimulationResult{Outbound: "direct", MatchedRule: "builtin:geoip-cn", Action: "route"}
 		}
+		return SimulationResult{Outbound: "proxy", MatchedRule: "route.final", Action: "route"}
+	case "blacklist":
+		tag := profile.EffectiveBlacklistRuleSetTag()
+		if isKnownBlacklistDomain(domain) {
+			return SimulationResult{Outbound: "proxy", MatchedRule: "builtin:" + tag, Action: "route"}
+		}
+		return SimulationResult{Outbound: "direct", MatchedRule: "route.final", Action: "route"}
+	default:
+		return SimulationResult{Outbound: profile.EffectiveCustomFinalOutbound(), MatchedRule: "route.final", Action: "route"}
 	}
-
-	return SimulationResult{Outbound: "proxy", MatchedRule: "route.final", Action: "route"}
 }
 
 func matchesRule(rule RoutingRule, domain string, ip netip.Addr, hasIP bool, sourceIP netip.Addr, hasSourceIP bool, in SimulationInput) bool {

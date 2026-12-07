@@ -798,34 +798,54 @@ func (s *Server) handleCompiledConfig(w http.ResponseWriter, r *http.Request) {
 		tsCfgPtr = &tsCfg
 		tsStateDir = s.tailscaleStateDir()
 	}
+	multiNIC := false
+	effectiveDefaultInterface := defaultInterface
+	var secondaryNICSubnets []sbcfg.InterfaceDirectSubnet
+	if !androidMode && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if ifaces, primaryDefault, physCount, nErr := inspectNetworkInterfaces(); nErr == nil {
+			resolved := resolveEffectiveMultiNICRouting(defaultInterface, ifaces, primaryDefault, physCount)
+			multiNIC = resolved.MultiNIC || resolved.EffectiveDefault != ""
+			effectiveDefaultInterface = resolved.EffectiveDefault
+			secondaryNICSubnets = resolved.SecondarySubnets
+		}
+	}
+	var resolvedNodeIPs map[string][]string
+	if routing.BypassProxyNodes && routing.Mode != "direct" {
+		resolvedNodeIPs = s.resolveProxyNodeDomainIPs(r.Context(), nodes, routing.LocalDNS, false)
+	}
 	compiled, err := sbcfg.Compile(sbcfg.CompileInput{
-		Nodes:             nodes,
-		Groups:            groups,
-		Listeners:         listeners,
-		Routing:           routing,
-		RuleSets:          ruleSets,
-		ActiveNodeID:      rs.activeNodeID,
-		ActiveGroupID:     rs.activeGroupID,
-		MixedListen:       mixedListen,
-		MixedPort:         mixedPort,
-		DefaultInterface:  defaultInterface,
-		TProxyListen:      tproxyListen,
-		TProxyPort:        tproxyPort,
-		RouterTUNStack:    routerTUNStack,
-		DNSListen:         dnsListen,
-		DNSPort:           dnsPort,
-		DefaultMark:       defaultMark,
-		ClashAPIPort:      clashPort,
-		ClashAPISecret:    "***REDACTED***",
-		EnableTUN:         rs.tunEnabled,
-		TUNStack:          rs.tunStack,
-		AndroidMode:       androidMode,
-		ProtectPath:       protectPath,
-		XrayBridgePorts:   xrayBridgePorts,
-		IncludeNaive:      sbcfg.CronetAvailable(s.SingBoxBinary()),
-		HighLatencyMS:     hs.HighLatencyMS,
-		Tailscale:         tsCfgPtr,
-		TailscaleStateDir: tsStateDir,
+		Nodes:                 nodes,
+		Groups:                groups,
+		Listeners:             listeners,
+		Routing:               routing,
+		RuleSets:              ruleSets,
+		ActiveNodeID:          rs.activeNodeID,
+		ActiveGroupID:         rs.activeGroupID,
+		MixedListen:           mixedListen,
+		MixedPort:             mixedPort,
+		DefaultInterface:      effectiveDefaultInterface,
+		SecondaryNICSubnets:   secondaryNICSubnets,
+		TProxyListen:          tproxyListen,
+		TProxyPort:            tproxyPort,
+		RouterTUNStack:        routerTUNStack,
+		DNSListen:             dnsListen,
+		DNSPort:               dnsPort,
+		DefaultMark:           defaultMark,
+		ClashAPIPort:          clashPort,
+		ClashAPISecret:        "***REDACTED***",
+		EnableTUN:             rs.tunEnabled,
+		TUNStack:              rs.tunStack,
+		MultiNIC:              multiNIC,
+		AndroidMode:           androidMode,
+		ProtectPath:           protectPath,
+		XrayBridgePorts:       xrayBridgePorts,
+		IncludeNaive:          sbcfg.CronetAvailable(s.SingBoxBinary()),
+		HighLatencyMS:         hs.HighLatencyMS,
+		ProbeURL:              hs.URL,
+		ConnectTimeoutSeconds: hs.ConnectTimeoutSeconds,
+		ResolvedNodeIPs:       resolvedNodeIPs,
+		Tailscale:             tsCfgPtr,
+		TailscaleStateDir:     tsStateDir,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

@@ -50,7 +50,7 @@ class TailscaleTileService : TileService() {
             return
         }
 
-        val getRes = RuntimeIpc.request(this, "GET", "/api/tailscale")
+        val getRes = RuntimeIpc.request(this, "GET", "/api/vpn/android/tailscale/status")
         if (getRes == null || getRes.statusCode == 401 || getRes.statusCode == 423) {
             // Vault is locked or backend requires interactive unlock.
             openMainApp(autoStartVpn = false)
@@ -71,13 +71,11 @@ class TailscaleTileService : TileService() {
             return
         }
 
-        val cfg = root.optJSONObject("config") ?: JSONObject()
-        val statusObj = root.optJSONObject("status")
-        val liveState = statusObj?.optString("state", "")?.trim()?.lowercase().orEmpty()
-        val tsEnabled = cfg.optBoolean("enabled", false)
-        val hasAuthKey = cfg.optBoolean("has_auth_key", false)
-        val stateInit = root.optBoolean("state_initialized", false)
-        val vpnActive = queryVpnActive()
+        val liveState = root.optString("state", "").trim().lowercase()
+        val tsEnabled = root.optBoolean("enabled", false)
+        val configured = root.optBoolean("configured", false)
+        val allowLanBroadcast = root.optBoolean("allow_lan_broadcast", false)
+        val vpnActive = root.optBoolean("vpn_active", false) || queryVpnActive()
 
         if (liveState == "needs_auth") {
             // Do not disable Tailscale when waiting for interactive login; open app to complete auth.
@@ -88,10 +86,10 @@ class TailscaleTileService : TileService() {
 
         if (tsEnabled && vpnActive) {
             // Turn Tailscale OFF while keeping the main proxy VPN running.
-            val payload = sanitizeTailscalePayload(cfg, enabled = false)
-            val putRes = RuntimeIpc.request(this, "PUT", "/api/tailscale", payload.toString())
+            val payload = JSONObject().put("enabled", false)
+            val putRes = RuntimeIpc.request(this, "POST", "/api/vpn/android/tailscale/toggle", payload.toString())
             if (putRes != null && putRes.statusCode in 200..299) {
-                if (queryAllowLanBroadcast()) {
+                if (allowLanBroadcast) {
                     // Refresh Android TUN routes so 100.64.0.0/10 is excluded again when LAN broadcast bypass is on.
                     val refreshIntent = Intent(this, ProxyVpnService::class.java).apply {
                         action = ProxyVpnService.ACTION_START
@@ -107,7 +105,7 @@ class TailscaleTileService : TileService() {
         }
 
         // Turning Tailscale ON (or starting VPN when Tailscale is already enabled in Standby).
-        if (!hasAuthKey && !stateInit) {
+        if (!configured) {
             // User needs to enter a Tailscale Auth Key first inside the app.
             openMainApp(autoStartVpn = false)
             updateTile(state = Tile.STATE_INACTIVE, subtitle = "Setup required")
@@ -115,8 +113,8 @@ class TailscaleTileService : TileService() {
         }
 
         if (!tsEnabled) {
-            val payload = sanitizeTailscalePayload(cfg, enabled = true)
-            val putRes = RuntimeIpc.request(this, "PUT", "/api/tailscale", payload.toString())
+            val payload = JSONObject().put("enabled", true)
+            val putRes = RuntimeIpc.request(this, "POST", "/api/vpn/android/tailscale/toggle", payload.toString())
             if (putRes == null || putRes.statusCode !in 200..299) {
                 Log.w(TAG, "Enable Tailscale failed: HTTP ${putRes?.statusCode ?: 0} ${putRes?.body.orEmpty()}")
                 updateTile(state = Tile.STATE_INACTIVE, subtitle = "Start failed")
@@ -125,8 +123,8 @@ class TailscaleTileService : TileService() {
         }
 
         if (vpnActive) {
-            // Backend PUT /api/tailscale already hot-reloaded sing-box; refresh TUN routes if LAN broadcast bypass is active.
-            if (queryAllowLanBroadcast()) {
+            // Backend toggle already hot-reloaded sing-box; refresh TUN routes if LAN broadcast bypass is active.
+            if (allowLanBroadcast) {
                 val refreshIntent = Intent(this, ProxyVpnService::class.java).apply {
                     action = ProxyVpnService.ACTION_START
                 }
@@ -167,16 +165,6 @@ class TailscaleTileService : TileService() {
         }
     }
 
-    private fun sanitizeTailscalePayload(cfg: JSONObject, enabled: Boolean): JSONObject {
-        val out = JSONObject(cfg.toString())
-        out.put("enabled", enabled)
-        // Preserve encrypted stored auth key unless explicitly replaced/cleared in UI.
-        out.remove("auth_key")
-        out.remove("has_auth_key")
-        out.remove("clear_auth_key")
-        return out
-    }
-
     private fun refreshTileState() {
         Thread({
             refreshTileStateSync()
@@ -184,7 +172,7 @@ class TailscaleTileService : TileService() {
     }
 
     private fun refreshTileStateSync() {
-        val getRes = RuntimeIpc.request(this, "GET", "/api/tailscale")
+        val getRes = RuntimeIpc.request(this, "GET", "/api/vpn/android/tailscale/status")
         if (getRes == null) {
             updateTile(state = Tile.STATE_INACTIVE, subtitle = "Off")
             return
@@ -200,42 +188,37 @@ class TailscaleTileService : TileService() {
 
         try {
             val root = JSONObject(getRes.body)
-            val cfg = root.optJSONObject("config") ?: JSONObject()
-            val status = root.optJSONObject("status")
-            val tsEnabled = cfg.optBoolean("enabled", false)
-            val hostname = cfg.optString("hostname", "").trim()
-            val vpnActive = queryVpnActive()
+            val tsEnabled = root.optBoolean("enabled", false)
+            val st = root.optString("state", "").trim().lowercase()
+            val ipv4 = root.optString("ipv4", "").trim()
+            val hostname = root.optString("hostname", "").trim()
+            val vpnActive = root.optBoolean("vpn_active", false) || queryVpnActive()
 
-            if (status != null) {
-                val st = status.optString("state", "").trim().lowercase()
-                val ipv4 = status.optString("ipv4", "").trim()
-                val liveHost = status.optString("hostname", "").trim().ifEmpty { hostname }
-                when (st) {
-                    "connected" -> {
-                        val sub = ipv4.ifEmpty { liveHost.ifEmpty { "Connected" } }
-                        updateTile(state = Tile.STATE_ACTIVE, subtitle = sub)
-                        return
-                    }
-                    "connecting" -> {
-                        updateTile(state = Tile.STATE_ACTIVE, subtitle = "Connecting...")
-                        return
-                    }
-                    "needs_auth" -> {
-                        updateTile(state = Tile.STATE_INACTIVE, subtitle = "Needs Auth")
-                        return
-                    }
-                    "error" -> {
-                        updateTile(state = Tile.STATE_INACTIVE, subtitle = "Error")
-                        return
-                    }
-                    "stopped" -> {
-                        updateTile(state = Tile.STATE_INACTIVE, subtitle = "Standby")
-                        return
-                    }
-                    "disabled" -> {
-                        updateTile(state = Tile.STATE_INACTIVE, subtitle = "Off")
-                        return
-                    }
+            when (st) {
+                "connected" -> {
+                    val sub = ipv4.ifEmpty { hostname.ifEmpty { "Connected" } }
+                    updateTile(state = Tile.STATE_ACTIVE, subtitle = sub)
+                    return
+                }
+                "connecting" -> {
+                    updateTile(state = Tile.STATE_ACTIVE, subtitle = "Connecting...")
+                    return
+                }
+                "needs_auth" -> {
+                    updateTile(state = Tile.STATE_INACTIVE, subtitle = "Needs Auth")
+                    return
+                }
+                "error" -> {
+                    updateTile(state = Tile.STATE_INACTIVE, subtitle = "Error")
+                    return
+                }
+                "stopped" -> {
+                    updateTile(state = Tile.STATE_INACTIVE, subtitle = "Standby")
+                    return
+                }
+                "disabled" -> {
+                    updateTile(state = Tile.STATE_INACTIVE, subtitle = "Off")
+                    return
                 }
             }
 
@@ -264,16 +247,6 @@ class TailscaleTileService : TileService() {
         return try {
             val json = JSONObject(res.body)
             json.optBoolean("active", false) && json.optBoolean("running", false)
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private fun queryAllowLanBroadcast(): Boolean {
-        val res = RuntimeIpc.request(this, "GET", "/api/routing") ?: return false
-        if (res.statusCode !in 200..299) return false
-        return try {
-            JSONObject(res.body).optBoolean("allow_lan_broadcast", false)
         } catch (_: Throwable) {
             false
         }

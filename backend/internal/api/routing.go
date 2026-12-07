@@ -7,13 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
 	sbcfg "github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/ruleset"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/storage"
@@ -87,6 +92,22 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "routing mode must be rule, global, or direct", http.StatusBadRequest)
 		return
 	}
+	if strat := strings.ToLower(strings.TrimSpace(profile.RuleStrategy)); strat != "" && strat != "whitelist" && strat != "blacklist" && strat != "custom" {
+		http.Error(w, "rule_strategy must be whitelist, blacklist, or custom", http.StatusBadRequest)
+		return
+	}
+	if bl := strings.ToLower(strings.TrimSpace(profile.BlacklistRuleSet)); bl != "" && bl != "not_cn" && bl != "gfw" {
+		http.Error(w, "blacklist_rule_set must be not_cn or gfw", http.StatusBadRequest)
+		return
+	}
+	if cf := strings.ToLower(strings.TrimSpace(profile.CustomFinalOutbound)); cf != "" && cf != "direct" && cf != "proxy" {
+		http.Error(w, "custom_final_outbound must be direct or proxy", http.StatusBadRequest)
+		return
+	}
+	if op := strings.ToLower(strings.TrimSpace(profile.OutagePolicy)); op != "" && op != "kill_switch" && op != "keep_retrying" && op != "direct_fallback" {
+		http.Error(w, "outage_policy must be kill_switch, keep_retrying, or direct_fallback", http.StatusBadRequest)
+		return
+	}
 	if profile.PerAppMode != "" && profile.PerAppMode != "all" && profile.PerAppMode != "whitelist" && profile.PerAppMode != "blacklist" {
 		http.Error(w, "per_app_mode must be all, whitelist, or blacklist", http.StatusBadRequest)
 		return
@@ -115,7 +136,11 @@ func (s *Server) handleRouting(w http.ResponseWriter, r *http.Request) {
 		respondError(w, applyErr, http.StatusBadGateway)
 		return
 	}
-	if !profile.KillSwitchEnabled() || profile.Mode == "direct" {
+	if profile.Mode == "rule" && profile.EffectiveRuleStrategy() == "blacklist" {
+		// Trigger background sync if the selected blacklist .srs binary is not yet cached on disk.
+		s.syncMissingRuleSetByTagAsync(profile.EffectiveBlacklistRuleSetTag())
+	}
+	if profile.EffectiveOutagePolicy() != "kill_switch" || profile.Mode == "direct" {
 		if tripped, _, intended := s.killSwitchSnapshot(); tripped {
 			if intended != "" {
 				_ = s.ensureOrchestrator().HotSwitch(r.Context(), "proxy", intended)
@@ -141,7 +166,13 @@ func (s *Server) handleRoutingSimulate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	res := ruleset.Simulate(profile, in)
+	var bypassTargets []ruleset.ProxyNodeBypassTarget
+	if profile.BypassProxyNodes && s.store != nil {
+		nodes := s.store.List()
+		resolved := s.resolveProxyNodeDomainIPs(r.Context(), nodes, profile.LocalDNS, false)
+		bypassTargets = buildProxyNodeBypassTargets(nodes, resolved)
+	}
+	res := ruleset.SimulateWithBypassTargets(profile, in, bypassTargets)
 	if strings.TrimSpace(in.Domain) != "" && res.Action == "route" && res.Outbound != "direct" {
 		if groups, gErr := s.store.ListGroups(); gErr == nil {
 			targetGroupID := res.Outbound
@@ -299,7 +330,8 @@ func (s *Server) syncRuleSetsInternal(ctx context.Context, wantIDs map[string]bo
 
 	syncWithFallback := func(spec ruleset.RuleSetSpec) (ruleset.RuleSetSpec, error) {
 		canonicalURL := spec.URL
-		if err := validateFetchTargetURL(ctx, canonicalURL, allowLAN); err != nil {
+		// Skip local OS DNS lookup when routing through local proxy to prevent DNS leaks and GFW-poisoned false rejects (S2).
+		if err := validateFetchTargetURLWithOptions(ctx, canonicalURL, allowLAN, proxyClient != nil); err != nil {
 			return spec, err
 		}
 		type attempt struct {
@@ -310,12 +342,16 @@ func (s *Server) syncRuleSetsInternal(ctx context.Context, wantIDs map[string]bo
 		if proxyClient != nil {
 			attempts = append(attempts, attempt{client: proxyClient, url: canonicalURL})
 		}
-		attempts = append(attempts, attempt{client: directClient, url: canonicalURL})
+		if validateFetchTargetURLWithOptions(ctx, canonicalURL, allowLAN, false) == nil {
+			attempts = append(attempts, attempt{client: directClient, url: canonicalURL})
+		}
 		for _, mirror := range ruleset.MirrorURLs(canonicalURL) {
-			if validateFetchTargetURL(ctx, mirror, allowLAN) != nil {
+			if validateFetchTargetURLWithOptions(ctx, mirror, allowLAN, proxyClient != nil) != nil {
 				continue
 			}
-			attempts = append(attempts, attempt{client: directClient, url: mirror})
+			if validateFetchTargetURLWithOptions(ctx, mirror, allowLAN, false) == nil {
+				attempts = append(attempts, attempt{client: directClient, url: mirror})
+			}
 			if proxyClient != nil {
 				attempts = append(attempts, attempt{client: proxyClient, url: mirror})
 			}
@@ -631,5 +667,261 @@ func (s *Server) maintainRuleSets(ctx context.Context) {
 	_, _, syncedCount, reloaded, syncErr := s.syncRuleSetsInternal(syncCtx, dueIDs)
 	if syncErr == nil && syncedCount > 0 {
 		s.ensureOrchestrator().AppendLog("system", "info", fmt.Sprintf("后台定时更新了 %d 个 .srs 规则集 (热重载=%v)", syncedCount, reloaded))
+	}
+}
+
+func (s *Server) syncMissingRuleSetByTagAsync(tag string) {
+	if s.store == nil || strings.TrimSpace(tag) == "" {
+		return
+	}
+	specs, err := s.effectiveRuleSets()
+	if err != nil {
+		return
+	}
+	missing := map[string]bool{}
+	for _, spec := range specs {
+		if spec.Tag == tag && spec.Enabled && spec.SourceType == "remote" && !spec.Synced {
+			missing[spec.ID] = true
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _, syncedCount, reloaded, syncErr := s.syncRuleSetsInternal(bgCtx, missing)
+		if syncErr == nil && syncedCount > 0 {
+			s.ensureOrchestrator().AppendLog("system", "info", fmt.Sprintf("黑名单模式已自动同步规则集 %s (热重载=%v)", tag, reloaded))
+		}
+	}()
+}
+
+type resolvedNodeIPEntry struct {
+	ips       []string
+	updatedAt time.Time
+}
+
+func localResolverForNodeBypass(localDNS string) *net.Resolver {
+	raw := strings.TrimSpace(localDNS)
+	raw = strings.TrimPrefix(raw, "udp://")
+	if raw == "" || strings.Contains(raw, "://") || strings.EqualFold(raw, "local") {
+		return net.DefaultResolver
+	}
+	host, port := raw, "53"
+	if h, p, err := net.SplitHostPort(raw); err == nil && h != "" && p != "" {
+		host, port = h, p
+	}
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil || ip.IsLoopback() || ip.IsUnspecified() {
+		return net.DefaultResolver
+	}
+	addr := net.JoinHostPort(ip.Unmap().String(), port)
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 1500 * time.Millisecond}
+			return d.DialContext(ctx, "udp", addr)
+		},
+	}
+}
+
+// resolveProxyNodeDomainIPs resolves domain-based saved nodes to IPv4/IPv6 addresses with a 3-minute cache
+// so BypassProxyNodes catches REALITY/Shadowsocks/WireGuard/Hysteria2 traffic even without SNI.
+func (s *Server) resolveProxyNodeDomainIPs(ctx context.Context, nodes []*config.Node, localDNS string, forceRefresh bool) map[string][]string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	const ttl = 3 * time.Minute
+	now := time.Now()
+	domainToNodeIDs := map[string][]string{}
+	for _, n := range nodes {
+		if n == nil || n.ID == "" {
+			continue
+		}
+		host := strings.Trim(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(n.Address)), "."), "[]")
+		if host == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		domainToNodeIDs[host] = append(domainToNodeIDs[host], n.ID)
+	}
+	if len(domainToNodeIDs) == 0 {
+		return nil
+	}
+
+	resolvedByDomain := map[string][]string{}
+	var needLookup []string
+	s.nodeIPCacheMu.RLock()
+	for dom := range domainToNodeIDs {
+		if !forceRefresh {
+			if entry, ok := s.nodeIPCache[dom]; ok && now.Sub(entry.updatedAt) < ttl {
+				if len(entry.ips) > 0 {
+					resolvedByDomain[dom] = append([]string(nil), entry.ips...)
+				}
+				continue
+			}
+		}
+		needLookup = append(needLookup, dom)
+	}
+	s.nodeIPCacheMu.RUnlock()
+
+	if len(needLookup) > 0 {
+		resolver := localResolverForNodeBypass(localDNS)
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, dom := range needLookup {
+			wg.Add(1)
+			go func(host string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				lctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+				defer cancel()
+				addrs, err := resolver.LookupNetIP(lctx, "ip", host)
+				if err != nil && resolver != net.DefaultResolver {
+					addrs, err = net.DefaultResolver.LookupNetIP(lctx, "ip", host)
+				}
+				if err != nil || len(addrs) == 0 {
+					return
+				}
+				seen := map[string]bool{}
+				var ips []string
+				for _, a := range addrs {
+					u := a.Unmap()
+					if !u.IsValid() || u.IsLoopback() || u.IsLinkLocalUnicast() || u.IsUnspecified() || u.IsMulticast() {
+						continue
+					}
+					if s.isFakeIPAddrRuntime(u) {
+						continue
+					}
+					ipStr := u.String()
+					if !seen[ipStr] {
+						seen[ipStr] = true
+						ips = append(ips, ipStr)
+					}
+				}
+				sort.Strings(ips)
+				mu.Lock()
+				resolvedByDomain[host] = ips
+				mu.Unlock()
+			}(dom)
+		}
+		wg.Wait()
+
+		s.nodeIPCacheMu.Lock()
+		if s.nodeIPCache == nil {
+			s.nodeIPCache = map[string]resolvedNodeIPEntry{}
+		}
+		for _, dom := range needLookup {
+			ips := resolvedByDomain[dom]
+			if len(ips) > 0 {
+				s.nodeIPCache[dom] = resolvedNodeIPEntry{ips: append([]string(nil), ips...), updatedAt: now}
+			} else if prev, ok := s.nodeIPCache[dom]; ok && len(prev.ips) > 0 {
+				// Keep stale IPs on transient DNS failure rather than dropping anti-nesting rules.
+				resolvedByDomain[dom] = append([]string(nil), prev.ips...)
+			}
+		}
+		s.nodeIPCacheMu.Unlock()
+	}
+
+	out := make(map[string][]string, len(nodes))
+	for dom, ids := range domainToNodeIDs {
+		ips := resolvedByDomain[dom]
+		if len(ips) == 0 {
+			continue
+		}
+		for _, id := range ids {
+			out[id] = append([]string(nil), ips...)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *Server) isFakeIPAddrRuntime(addr netip.Addr) bool {
+	if p, err := s.routingProfile(); err == nil {
+		if v4, e4 := netip.ParsePrefix(strings.TrimSpace(p.FakeIPv4Range)); e4 == nil && v4.Contains(addr) {
+			return true
+		}
+		if v6, e6 := netip.ParsePrefix(strings.TrimSpace(p.FakeIPv6Range)); e6 == nil && v6.Contains(addr) {
+			return true
+		}
+		return false
+	}
+	return fakeIPv4Prefix.Contains(addr) || fakeIPv6Prefix.Contains(addr)
+}
+
+func buildProxyNodeBypassTargets(nodes []*config.Node, resolved map[string][]string) []ruleset.ProxyNodeBypassTarget {
+	out := make([]ruleset.ProxyNodeBypassTarget, 0, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		host := strings.Trim(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(n.Address)), "."), "[]")
+		if host == "" {
+			continue
+		}
+		t := ruleset.ProxyNodeBypassTarget{
+			Port: n.Port,
+		}
+		if strings.TrimSpace(n.HopPorts) != "" {
+			for _, tok := range strings.Split(n.HopPorts, ",") {
+				if clean := strings.TrimSpace(tok); clean != "" {
+					t.PortRanges = append(t.PortRanges, clean)
+				}
+			}
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			t.IPs = []string{ip.Unmap().String()}
+		} else {
+			t.Domain = host
+			t.IPs = append([]string(nil), resolved[n.ID]...)
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// maintainProxyNodeBypassIPs periodically refreshes resolved IPs for domain-based nodes (DDNS support)
+// when BypassProxyNodes is enabled and hot-reloads sing-box only when the IP set actually changes.
+func (s *Server) maintainProxyNodeBypassIPs(ctx context.Context) {
+	if s.store == nil || !s.ensureOrchestrator().Status().Running {
+		return
+	}
+	profile, err := s.routingProfile()
+	if err != nil || !profile.BypassProxyNodes || profile.Mode == "direct" {
+		return
+	}
+	s.nodeIPCacheMu.RLock()
+	lastRefresh := s.lastNodeIPRefresh
+	s.nodeIPCacheMu.RUnlock()
+	if !lastRefresh.IsZero() && time.Since(lastRefresh) < 3*time.Minute {
+		return
+	}
+	s.nodeIPCacheMu.Lock()
+	s.lastNodeIPRefresh = time.Now()
+	s.nodeIPCacheMu.Unlock()
+
+	nodes := s.store.List()
+	before := s.resolveProxyNodeDomainIPs(ctx, nodes, profile.LocalDNS, false)
+	after := s.resolveProxyNodeDomainIPs(ctx, nodes, profile.LocalDNS, true)
+	bJSON, _ := json.Marshal(before)
+	aJSON, _ := json.Marshal(after)
+	if string(bJSON) == string(aJSON) {
+		return
+	}
+	if !s.opMu.TryLock() {
+		return
+	}
+	defer s.opMu.Unlock()
+	if s.ensureOrchestrator().Status().Running {
+		rs := s.runtimeState()
+		_, _ = s.reconcileRuntime(ctx, rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 	}
 }

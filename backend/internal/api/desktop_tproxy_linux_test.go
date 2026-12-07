@@ -103,3 +103,94 @@ func TestDesktopLinuxTProxyNftRulesAndLifecycle(t *testing.T) {
 		t.Fatalf("expected nft delete teardown script, got %v", ranScripts)
 	}
 }
+
+func TestDesktopLinuxUnifiedLanRelay4ModesAndIPv6Guard(t *testing.T) {
+	prevOpenWrt := isOpenWrtHostFn
+	prevTools := desktopTProxyToolsCheckFn
+	isOpenWrtHostFn = func() bool { return false }
+	desktopTProxyToolsCheckFn = func() bool { return true }
+	defer func() {
+		isOpenWrtHostFn = prevOpenWrt
+		desktopTProxyToolsCheckFn = prevTools
+	}()
+
+	s := newDesktopTestServer(t)
+	s.mode = authservice.ModeDesktop
+
+	for _, mode := range []string{"tproxy", "tun-mixed", "tun-system", "tun-gvisor"} {
+		cfg := defaultDesktopTProxyConfig("mixed")
+		cfg.Enabled = true
+		cfg.Mode = mode
+		cfg.LanRelayEnabled = true
+		cfg.LanIface = "eth0"
+		cfg.LanSubnet = "192.168.8.0/24"
+		cfg.BypassStartIP = "192.168.8.1"
+		cfg.BypassEndIP = "192.168.8.99"
+		cfg.ExtraBypassSrc = []string{"192.168.8.150/32"}
+		cfg.ExtraBypassDst = []string{"203.0.113.0/24"}
+		cfg.DNSEnabled = true
+		cfg.DNSPort = 1053
+		if err := s.validateDesktopTProxyConfig(&cfg); err != nil {
+			t.Fatalf("mode=%s validateDesktopTProxyConfig failed: %v", mode, err)
+		}
+
+		// Verify nftables ruleset with built-in Tailscale & IPv6 leak blocking enabled.
+		nft := buildDesktopTProxyNftRulesetWithOptions(cfg, true, true)
+		for _, want := range []string{
+			"meta nfproto ipv6 ip6 daddr 2000::/3 reject with icmpv6 admin-prohibited",
+			"meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 meta mark set 0x2178 return",
+			`iifname "eth0" jump lan_prerouting`,
+			"chain lan_prerouting {",
+			"192.168.8.150/32",
+			"192.168.8.0/26",
+			`iifname != { "lo", "eth0" } meta l4proto { tcp, udp } th dport 1053 drop`,
+			`iifname "eth0" fib daddr type local meta l4proto { tcp, udp } th dport 53 redirect to :1053`,
+			`iifname "eth0" meta nfproto ipv6 ip6 daddr 2000::/3 reject with icmpv6 admin-prohibited`,
+			"tcp flags syn tcp option maxseg size set rt mtu",
+			`oifname != "lo" ip saddr 192.168.8.0/24 ip daddr != 192.168.8.0/24 masquerade`,
+		} {
+			if !strings.Contains(nft, want) {
+				t.Fatalf("mode=%s expected nftables ruleset to contain %q, got:\n%s", mode, want, nft)
+			}
+		}
+		// Built-in Tailscale must NOT bypass 100.64.0.0/10 or 100.100.100.100.
+		if strings.Contains(nft, "100.64.0.0/10") || strings.Contains(nft, "100.100.100.100") {
+			t.Fatalf("mode=%s built-in Tailscale should not bypass Tailnet CIDRs in nft:\n%s", mode, nft)
+		}
+
+		up := buildDesktopTProxyUpScriptWithOptions(cfg, true, true)
+		if !strings.Contains(up, "sysctl -w net.ipv4.ip_forward=1") || !strings.Contains(up, desktopIPForwardBackupState) {
+			t.Fatalf("mode=%s expected ip_forward backup & enable in up script:\n%s", mode, up)
+		}
+		if mode == "tproxy" {
+			if !strings.Contains(up, "ip route replace local 0.0.0.0/0 dev lo table") {
+				t.Fatalf("tproxy up script missing loopback route:\n%s", up)
+			}
+		} else {
+			if !strings.Contains(up, "ip route replace default dev prismray0 table") {
+				t.Fatalf("mode=%s up script missing prismray0 policy route:\n%s", mode, up)
+			}
+		}
+		down := buildDesktopTProxyDownScript(cfg.FWMark, cfg.RouteTable)
+		if !strings.Contains(down, desktopIPForwardBackupState) || !strings.Contains(down, "sysctl -w net.ipv4.ip_forward=0") {
+			t.Fatalf("mode=%s expected ip_forward restore in down script:\n%s", mode, down)
+		}
+	}
+
+	// Verify B4 startup hydration restores persisted LAN-relay policy-TUN into SingBox config.
+	persisted := defaultDesktopTProxyConfig("gvisor")
+	persisted.Enabled = true
+	persisted.Mode = "tun-gvisor"
+	persisted.LanRelayEnabled = true
+	persisted.LanIface = "eth0"
+	persisted.LanSubnet = "192.168.8.0/24"
+	persisted.DNSEnabled = true
+	persisted.DNSPort = 1053
+	if err := s.store.PutSetting(desktopTProxySettingKey, persisted); err != nil {
+		t.Fatal(err)
+	}
+	s.hydrateDesktopTransparentConfig()
+	if s.cfg.SingBox.RouterTUNStack != "gvisor" || s.cfg.SingBox.DNSPort != 1053 || s.cfg.SingBox.DNSListen != "0.0.0.0" {
+		t.Fatalf("expected hydrateDesktopTransparentConfig to restore gvisor+dns-in, got %+v", s.cfg.SingBox)
+	}
+}

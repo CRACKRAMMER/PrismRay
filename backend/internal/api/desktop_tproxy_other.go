@@ -21,6 +21,8 @@ func (s *Server) stopDesktopTProxyIfActive(_ context.Context) {}
 
 func (s *Server) syncDesktopTProxyAfterStart(_ context.Context) {}
 
+func (s *Server) hydrateDesktopTransparentConfig() {}
+
 func (s *Server) applyDesktopTransparentConfig(_ context.Context, next RouterTProxyConfig) (RouterTProxyConfig, RouterTProxyStatus, error) {
 	return next, RouterTProxyStatus{Supported: false}, &httpError{
 		Code: http.StatusBadRequest,

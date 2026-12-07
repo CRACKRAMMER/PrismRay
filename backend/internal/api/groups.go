@@ -11,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
@@ -147,8 +148,22 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearDetourReferences(id)
-		if s.runtimeState().activeGroupID == id {
+		wasActive := s.runtimeState().activeGroupID == id
+		if wasActive {
 			s.setActiveGroupID("")
+		}
+		// Reconcile running core when a group is deleted so stale tags/active selection never linger (B9).
+		if s.ensureOrchestrator().Status().Running {
+			s.opMu.Lock()
+			rs := s.runtimeState()
+			if len(s.store.List()) == 0 {
+				s.stopRouterTProxyIfActive()
+				_ = s.ensureOrchestrator().Stop()
+				s.persistWantRunning(false)
+			} else {
+				_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
+			}
+			s.opMu.Unlock()
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -530,7 +545,58 @@ func (s *Server) probeAndReorderGroup(
 		prevLBShards = computeLBShards(target.NodeIDs)
 	}
 
-	ordered, rawResults := s.probeNodesAndPersist(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, 10*time.Second)
+	var ordered []orchestrator.ProbeResult
+	var rawResults map[string]orchestrator.ProbeResult
+	orch := s.ensureOrchestrator()
+	if strings.TrimSpace(target.DetourID) != "" && normMode == "urltest" && orch.Status().Running {
+		// When a policy group defines a DetourID relay, probe the live scoped outbound tags
+		// (node-<id>--via-<groupID>) via Clash API so latency reflects the real chained path (D7).
+		rawResults = make(map[string]orchestrator.ProbeResult, len(memberNodes))
+		ordered = make([]orchestrator.ProbeResult, len(memberNodes))
+		allScopedLoaded := true
+		for _, n := range memberNodes {
+			if !orch.HasLoadedTag(sbcfg.GroupScopedNodeTag(n.ID, target.ID)) {
+				allScopedLoaded = false
+				break
+			}
+		}
+		if allScopedLoaded {
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			sem := make(chan struct{}, 6)
+			for idx, n := range memberNodes {
+				wg.Add(1)
+				go func(i int, node *config.Node) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					scopedTag := sbcfg.GroupScopedNodeTag(node.ID, target.ID)
+					d, pErr := orch.ProbeProxyDelay(ctx, scopedTag, testURL, 6000)
+					res := orchestrator.ProbeResult{NodeID: node.ID, Mode: "urltest"}
+					if pErr == nil && d > 0 {
+						res.LatencyMS = int64(d)
+						_ = s.store.UpdateLatency(node.ID, d)
+					} else {
+						if pErr != nil {
+							res.Error = pErr.Error()
+						} else {
+							res.Error = "timeout"
+						}
+						_ = s.store.UpdateLatency(node.ID, -1)
+					}
+					mu.Lock()
+					ordered[i] = res
+					rawResults[node.ID] = res
+					mu.Unlock()
+				}(idx, n)
+			}
+			wg.Wait()
+		} else {
+			ordered, rawResults = s.probeNodesAndPersist(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, 10*time.Second)
+		}
+	} else {
+		ordered, rawResults = s.probeNodesAndPersist(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, 10*time.Second)
+	}
 
 	rankedIDs := append([]string(nil), target.NodeIDs...)
 	sort.SliceStable(rankedIDs, func(i, j int) bool {

@@ -53,6 +53,7 @@ OUTBOUND_MARK="0xff"
 ROUTE_TABLE="100"
 ROUTE_PREF="100"
 DISABLE_HWNAT="1"
+BLOCK_IPV6="0"
 
 strip_quotes() {
 	val="$1"
@@ -94,6 +95,7 @@ load_conf() {
 			ROUTE_TABLE) [ -n "$val" ] && ROUTE_TABLE="$val" ;;
 			ROUTE_PREF) [ -n "$val" ] && ROUTE_PREF="$val" ;;
 			DISABLE_HWNAT) DISABLE_HWNAT="$val" ;;
+			BLOCK_IPV6) BLOCK_IPV6="$val" ;;
 		esac
 	done < "$CONF_FILE"
 
@@ -393,6 +395,16 @@ stop_tproxy() {
 
 	delete_prerouting_jumps
 	delete_forward_jumps
+	if command -v ip6tables >/dev/null 2>&1; then
+		while true; do
+			rule="$(ip6tables -t filter -S FORWARD 2>/dev/null | grep -E ' -j PRISMRAY_V6_BLOCK$' | head -n 1 || true)"
+			[ -n "$rule" ] || break
+			# shellcheck disable=SC2086
+			ip6tables -t filter -D ${rule#-A } 2>/dev/null || break
+		done
+		ip6tables -t filter -F PRISMRAY_V6_BLOCK 2>/dev/null || true
+		ip6tables -t filter -X PRISMRAY_V6_BLOCK 2>/dev/null || true
+	fi
 	iptables -t mangle -F PRISMRAY_TPROXY 2>/dev/null || true
 	iptables -t mangle -X PRISMRAY_TPROXY 2>/dev/null || true
 	iptables -t mangle -F PRISMRAY_DIVERT 2>/dev/null || true
@@ -535,6 +547,24 @@ start_tproxy() {
 	# 4. Attach strictly on LAN interface (NEVER WAN)
 	iptables -t mangle -A PREROUTING -i "$LAN_IFACE" -j PRISMRAY_TPROXY
 
+	# 4b. Optional global IPv6 leak guard on LAN forward path when IPv6 is disabled
+	if command -v ip6tables >/dev/null 2>&1; then
+		while true; do
+			rule="$(ip6tables -t filter -S FORWARD 2>/dev/null | grep -E ' -j PRISMRAY_V6_BLOCK$' | head -n 1 || true)"
+			[ -n "$rule" ] || break
+			# shellcheck disable=SC2086
+			ip6tables -t filter -D ${rule#-A } 2>/dev/null || break
+		done
+		ip6tables -t filter -F PRISMRAY_V6_BLOCK 2>/dev/null || true
+		ip6tables -t filter -X PRISMRAY_V6_BLOCK 2>/dev/null || true
+		if [ "$BLOCK_IPV6" = "1" ]; then
+			ip6tables -t filter -N PRISMRAY_V6_BLOCK 2>/dev/null || true
+			ip6tables -t filter -F PRISMRAY_V6_BLOCK
+			ip6tables -t filter -A PRISMRAY_V6_BLOCK -i "$LAN_IFACE" -d 2000::/3 -j REJECT --reject-with icmp6-adm-prohibited
+			ip6tables -t filter -I FORWARD 1 -j PRISMRAY_V6_BLOCK
+		fi
+	fi
+
 	# 5. Record active state in root-0700 data dir for safe teardown if config changes later
 	mkdir -p "$(dirname "$STATE_FILE")"
 	cat > "$STATE_FILE" <<EOF
@@ -600,8 +630,13 @@ print_status() {
 		active="true"
 	fi
 
-	printf '{"mode":"%s","active":%s,"iptables_rules":%s,"ip_rule_present":%s,"dnsmasq_active":%s,"hwnat_enabled":%s,"hwnat_present":%s,"backup_present":%s,"singbox_listening":%s,"tun_ready":%s,"dns_listening":%s}\n' \
-		"$MODE" "$active" "$rules_cnt" "$ip_rule_ok" "$dnsmasq_ok" "$hwnat_enabled" "$hwnat_present" "$backup_ok" "$sb_ok" "$tun_ok" "$dns_ok"
+	block_v6_ok="false"
+	if command -v ip6tables >/dev/null 2>&1 && ip6tables -t filter -S FORWARD 2>/dev/null | grep -q 'PRISMRAY_V6_BLOCK'; then
+		block_v6_ok="true"
+	fi
+
+	printf '{"mode":"%s","active":%s,"block_ipv6_active":%s,"iptables_rules":%s,"ip_rule_present":%s,"dnsmasq_active":%s,"hwnat_enabled":%s,"hwnat_present":%s,"backup_present":%s,"singbox_listening":%s,"tun_ready":%s,"dns_listening":%s}\n' \
+		"$MODE" "$active" "$block_v6_ok" "$rules_cnt" "$ip_rule_ok" "$dnsmasq_ok" "$hwnat_enabled" "$hwnat_present" "$backup_ok" "$sb_ok" "$tun_ok" "$dns_ok"
 }
 
 load_conf

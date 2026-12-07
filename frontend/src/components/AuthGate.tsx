@@ -96,6 +96,28 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   );
   const initializing = Boolean(authStatus && !authStatus.initialized);
 
+  // Refresh real lock-screen proxy/Tailscale status while locked (e.g. when toggled from Android Quick Settings tiles).
+  useEffect(() => {
+    if (isUnlocked || initializing) return;
+    const poll = () => {
+      void api
+        .getAuthStatus()
+        .then((next) => setAuthStatus(next))
+        .catch(() => {});
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") poll();
+    };
+    window.addEventListener("focus", poll);
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = window.setInterval(poll, 5000);
+    return () => {
+      window.removeEventListener("focus", poll);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+    };
+  }, [isUnlocked, initializing, setAuthStatus]);
+
   // Auto-prompt system biometric once per lock session when supported & enabled.
   useEffect(() => {
     if (isUnlocked) {
@@ -336,12 +358,22 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         </CardHeader>
 
         <CardContent className="space-y-4">
-          {!initializing && (authStatus?.proxy_running || authStatus?.auto_start_proxy_when_locked || authStatus?.ui_locked) ? (
-            <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                {authStatus?.proxy_running ? tr("auth.proxyRunningBadge") : tr("auth.proxyKeptRunningBadge")}
-              </span>
+          {!initializing && authStatus?.proxy_running ? (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+              <div className="flex min-w-0 items-center gap-2">
+                <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{tr("auth.proxyRunningBadge")}</span>
+              </div>
+              {authStatus.tailscale_running ? (
+                <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold">
+                  Tailscale
+                </span>
+              ) : null}
+            </div>
+          ) : !initializing && authStatus?.ui_locked ? (
+            <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+              <Lock className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{tr("auth.proxyNotRunningLockedBadge")}</span>
             </div>
           ) : null}
 

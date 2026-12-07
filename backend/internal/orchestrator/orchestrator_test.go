@@ -473,3 +473,54 @@ func TestTopologyFingerprintDetectsFailoverAndActiveLBChanges(t *testing.T) {
 		t.Fatalf("expected switching ActiveGroupID to loadbalance group to alter topologyFingerprint")
 	}
 }
+
+func TestOutboundFailureRegexAndTopologyMultiNIC(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+	}{
+		{"connection: open connection to [74.125.137.188] using outbound/vless[node-us-gcp-vless]: context deadline exceeded", "node-us-gcp-vless"},
+		{"outbound/urltest[group-grp-0d4108a6f73379e8-auto]: context deadline exceeded", "group-grp-0d4108a6f73379e8-auto"},
+		{"endpoint/wireguard[node-wg-home]: i/o timeout", "node-wg-home"},
+		{"outbound/trojan[node-hk1--via-grp1]: connection reset by peer", "node-hk1--via-grp1"},
+	}
+	for _, tc := range cases {
+		m := outboundNodeLogRE.FindStringSubmatch(tc.line)
+		if len(m) != 2 || m[1] != tc.want {
+			t.Fatalf("outboundNodeLogRE(%q) = %v, want [%q]", tc.line, m, tc.want)
+		}
+	}
+
+	// Verify B6: MultiNIC, ConnectTimeoutSeconds, ProbeURL, and ResolvedNodeIPs affect topologyFingerprint.
+	base := ApplyInput{
+		Nodes:                 []*config.Node{{ID: "n1", Name: "N1", Protocol: config.ProtocolSocks, Address: "node.example.com", Port: 1080}},
+		Routing:               ruleset.DefaultRoutingProfile(),
+		ActiveNodeID:          "n1",
+		MixedPort:             10808,
+		ClashAPIPort:          9090,
+		ConnectTimeoutSeconds: 5,
+		ProbeURL:              "https://www.gstatic.com/generate_204",
+	}
+	fp0, err := topologyFingerprint(base, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inMulti := base
+	inMulti.MultiNIC = true
+	fpMulti, _ := topologyFingerprint(inMulti, false)
+	if fp0 == fpMulti {
+		t.Fatal("expected MultiNIC toggle to change topologyFingerprint (B6)")
+	}
+	inTimeout := base
+	inTimeout.ConnectTimeoutSeconds = 9
+	fpTimeout, _ := topologyFingerprint(inTimeout, false)
+	if fp0 == fpTimeout {
+		t.Fatal("expected ConnectTimeoutSeconds change to alter topologyFingerprint")
+	}
+	inIPs := base
+	inIPs.ResolvedNodeIPs = map[string][]string{"node.example.com": {"198.51.100.9"}}
+	fpIPs, _ := topologyFingerprint(inIPs, false)
+	if fp0 == fpIPs {
+		t.Fatal("expected ResolvedNodeIPs DDNS change to alter topologyFingerprint")
+	}
+}

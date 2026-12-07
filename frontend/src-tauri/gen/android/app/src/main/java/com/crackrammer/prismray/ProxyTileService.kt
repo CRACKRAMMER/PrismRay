@@ -101,6 +101,14 @@ class ProxyTileService : TileService() {
     private fun querySubtitle(): String {
         val cached = ProxyVpnService.activeTargetLabel.trim()
         if (cached.isNotEmpty()) return cached
+        val telRes = RuntimeIpc.request(this, "GET", "/api/vpn/android/telemetry?include_traffic=0")
+        if (telRes != null && telRes.statusCode in 200..299) {
+            try {
+                val lbl = JSONObject(telRes.body).optString("active_label", "").trim()
+                if (lbl.isNotEmpty()) return lbl
+            } catch (_: Throwable) {
+            }
+        }
         val res = RuntimeIpc.request(this, "GET", "/api/process/status") ?: return ""
         if (res.statusCode !in 200..299) return ""
         return try {

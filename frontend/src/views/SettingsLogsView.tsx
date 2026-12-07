@@ -161,6 +161,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     interval_seconds: 60,
     tolerance_ms: 80,
     high_latency_ms: 800,
+    connect_timeout_seconds: 5,
     priority_rule: "latency_first",
     failover: true,
     recover: true,
@@ -1252,6 +1253,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     "builtin-geosite-cn",
     "builtin-geoip-cn",
     "builtin-geosite-not-cn",
+    "builtin-geosite-gfw",
     "builtin-geosite-ads",
   ].some((id) => !ruleSets.some((rs) => rs.id === id));
 
@@ -2213,6 +2215,22 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       </span>
                     </>
                   ) : null}
+                  {isDesktopLinuxTProxy && (tproxyStatus.lan_relay_active || tproxyDraft.lan_relay_enabled) ? (
+                    <span
+                      className={`badge-radius border px-2 py-0.5 font-medium ${
+                        tproxyStatus.lan_relay_active
+                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-border bg-background text-muted-foreground"
+                      }`}
+                    >
+                      {tr("settings.tproxyStatusLanRelay")}: {tproxyStatus.lan_relay_active ? "ON" : "--"}
+                    </span>
+                  ) : null}
+                  {tproxyStatus.block_ipv6_active ? (
+                    <span className="badge-radius border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                      {tr("settings.tproxyStatusBlockV6")}: ON
+                    </span>
+                  ) : null}
                   {tproxyStatus.last_error ? (
                     <span className="text-destructive">{tproxyStatus.last_error}</span>
                   ) : null}
@@ -2471,7 +2489,49 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       </div>
                     ) : null}
 
-                    {!isDesktopLinuxTProxy ? (
+                    {/* Linux Desktop Opt-In LAN Transparent Relay (Side-Router Mode) */}
+                    {isDesktopLinuxTProxy ? (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-border bg-muted/20 p-3">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="font-semibold text-foreground">{tr("settings.desktopLanRelayTitle")}</div>
+                          <p className="text-[11px] leading-snug text-muted-foreground">
+                            {tr("settings.desktopLanRelayDesc")}
+                          </p>
+                        </div>
+                        <Switch
+                          className="shrink-0"
+                          aria-label={tr("settings.desktopLanRelayTitle")}
+                          checked={Boolean(tproxyDraft.lan_relay_enabled)}
+                          onCheckedChange={(checked) =>
+                            setTproxyDraft((prev) => {
+                              if (!prev) return prev;
+                              if (!checked) {
+                                return { ...prev, lan_relay_enabled: false };
+                              }
+                              const nonLo = networkInterfaces.filter((n) => !n.loopback && n.up);
+                              const chosenNic =
+                                nonLo.find((n) => n.name === prev.lan_iface) ||
+                                nonLo.find((n) => (n.ipv4_subnets?.length ?? 0) > 0) ||
+                                nonLo[0];
+                              const nextIface = prev.lan_iface?.trim() || chosenNic?.name || "eth0";
+                              const nextSubnet =
+                                prev.lan_subnet?.trim() && prev.lan_iface?.trim()
+                                  ? prev.lan_subnet
+                                  : chosenNic?.ipv4_subnets?.[0] || prev.lan_subnet || "192.168.1.0/24";
+                              return {
+                                ...prev,
+                                lan_relay_enabled: true,
+                                lan_iface: nextIface,
+                                lan_subnet: nextSubnet,
+                                dns_port: prev.dns_port > 0 ? prev.dns_port : 1053,
+                              };
+                            })
+                          }
+                        />
+                      </div>
+                    ) : null}
+
+                    {!isDesktopLinuxTProxy || Boolean(tproxyDraft.lan_relay_enabled) ? (
                       <>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                       <div className="space-y-1">
@@ -2482,7 +2542,20 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           id={`${idPrefix}-tproxy-iface`}
                           size="sm"
                           value={tproxyDraft.lan_iface}
-                          onChange={(e) => setTproxyDraft((prev) => (prev ? { ...prev, lan_iface: e.target.value } : prev))}
+                          onChange={(e) => {
+                            const nextIface = e.target.value;
+                            const matchedNic = networkInterfaces.find((n) => n.name === nextIface);
+                            const detectedSubnet = matchedNic?.ipv4_subnets?.[0];
+                            setTproxyDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    lan_iface: nextIface,
+                                    lan_subnet: detectedSubnet || prev.lan_subnet,
+                                  }
+                                : prev,
+                            );
+                          }}
                         >
                           {!networkInterfaces.some((n) => n.name === tproxyDraft.lan_iface) ? (
                             <option value={tproxyDraft.lan_iface}>{tproxyDraft.lan_iface}</option>
@@ -2615,7 +2688,13 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       </div>
                     )}
 
-                    <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${isDesktopLinuxTProxy ? "lg:grid-cols-4" : "lg:grid-cols-5"}`}>
+                    <div
+                      className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${
+                        !isDesktopLinuxTProxy || Boolean(tproxyDraft.lan_relay_enabled)
+                          ? "lg:grid-cols-5"
+                          : "lg:grid-cols-4"
+                      }`}
+                    >
                       <div className="space-y-1">
                         <label htmlFor={`${idPrefix}-tproxy-port`} className="block text-muted-foreground">
                           {tr("settings.tproxyPort")}
@@ -2634,7 +2713,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           }
                         />
                       </div>
-                      {!isDesktopLinuxTProxy ? (
+                      {!isDesktopLinuxTProxy || Boolean(tproxyDraft.lan_relay_enabled) ? (
                         <div className="space-y-1">
                           <label htmlFor={`${idPrefix}-tproxy-dns-port`} className="block text-muted-foreground">
                             {tr("settings.tproxyDnsPort")}
@@ -2707,6 +2786,29 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         checked={Boolean(tproxyDraft.dns_enabled)}
                         onCheckedChange={(checked) =>
                           setTproxyDraft((prev) => (prev ? { ...prev, dns_enabled: checked } : prev))
+                        }
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-border/70 bg-muted/20 px-3 py-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <label htmlFor={`${idPrefix}-tproxy-block-v6`} className="font-medium text-foreground">
+                          {tr("settings.tproxyBlockIpv6")}
+                        </label>
+                        <HelpTip
+                          ariaLabel={tr("settings.tproxyBlockIpv6")}
+                          text={tr("settings.tproxyBlockIpv6Hint")}
+                        />
+                      </div>
+                      <Switch
+                        id={`${idPrefix}-tproxy-block-v6`}
+                        checked={
+                          tproxyDraft.block_ipv6 !== undefined
+                            ? Boolean(tproxyDraft.block_ipv6)
+                            : routing?.disable_ipv6 !== false
+                        }
+                        onCheckedChange={(checked) =>
+                          setTproxyDraft((prev) => (prev ? { ...prev, block_ipv6: checked } : prev))
                         }
                       />
                     </div>
@@ -2915,7 +3017,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
                 <div className="space-y-1">
                   <label className="block font-medium text-muted-foreground">{tr("settings.probeIntervalClean")}</label>
                   <DurationInput
@@ -2930,7 +3032,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       setHealthIntervalUnit(u);
                       setHealthDraft((h) => ({
                         ...h,
-                        interval_seconds: Math.max(10, joinToSeconds(v, u) || 60),
+                        interval_seconds: Math.max(15, joinToSeconds(v, u) || 60),
                       }));
                     }}
                   />
@@ -2950,6 +3052,37 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       setHealthDraft((h) => ({
                         ...h,
                         tolerance_ms: Math.max(0, joinToMilliseconds(v, u)),
+                      }));
+                    }}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1">
+                    <label
+                      htmlFor={`${idPrefix}-connect-timeout-sec`}
+                      className="block font-medium text-muted-foreground"
+                    >
+                      {tr("settings.connectTimeoutSec")}
+                    </label>
+                    <HelpTip
+                      ariaLabel={tr("settings.connectTimeoutSec")}
+                      text={tr("settings.connectTimeoutHint")}
+                    />
+                  </div>
+                  <Input
+                    id={`${idPrefix}-connect-timeout-sec`}
+                    type="number"
+                    min={2}
+                    max={15}
+                    step={1}
+                    className="font-mono text-xs tabular-nums"
+                    value={healthDraft.connect_timeout_seconds ?? 5}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      const clamped = Number.isFinite(raw) ? Math.min(15, Math.max(2, Math.round(raw))) : 5;
+                      setHealthDraft((h) => ({
+                        ...h,
+                        connect_timeout_seconds: clamped,
                       }));
                     }}
                   />
@@ -3001,6 +3134,10 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   </Select>
                 </div>
               </div>
+
+              <p className="rounded-[8px] border border-border/70 bg-muted/25 px-3 py-2 text-[11px] leading-snug text-muted-foreground">
+                {tr("settings.healthAllTimeoutHint")}
+              </p>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
                 <div className="flex items-center gap-2.5">

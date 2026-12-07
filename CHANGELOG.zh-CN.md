@@ -4,15 +4,17 @@ PrismRay 的所有重要变更均记录于此文件。
 
 > For the English changelog, see [CHANGELOG.md](CHANGELOG.md).
 
-## [1.2.0] - 2026-12-06
+## [1.2.0] - 2026-12-07
 
 ### 版本亮点
-- **Linux 桌面原生 `nftables` TPROXY 与统一四模式透明代理**：为 Linux 桌面端新增独立隔离的 `inet prismray_tproxy` 透明代理支持，与 OpenWrt 统一提供 `TPROXY`、`TUN · system`、`TUN · gVisor`、`TUN · mixed` 四模式热切换（策略路由 `fwmark 0x2178` / 表 `2179` / 优先级 `5255`），支持 `sudo` 缓存与 `pkexec` 提权、进程退出或异常自动 Fail-Open 清理规则，并在概览页与设置页提供一致的视觉切换面板。
-- **全平台多网卡主路由识别、防串线与副网卡局域网保护**：同时解析 Linux `/proc/net/route` 与 macOS `netstat -rn -f inet`（自动过滤苹果 `awdl`/`anpi`/`llw`/`bridge` 等虚拟接口），在多物理网卡环境下自动锁定主路由出站，同时为副物理网卡及 ZeroTier 等独立局域网子网自动生成专属 `bind_interface` 直连出站（杜绝 TUN 下锁定主网卡导致副网卡 NAS/内网断连）；当手动锁定的网卡拔线/离线时自动降级到当前在线主路由；在 Linux/macOS 多网卡 TUN 下自动放宽 `strict_route`，全平台提供一键出站网卡选择器，并按 RFC 6761 本地 0ms 响应 `.invalid` 域名避免无效 DNS 报错。
-- **OpenWrt 路由器透明代理与低内存深度优化**：完整支持路由器无桌面模式下 `tproxy` / `tun-system` / `tun-gvisor` / `tun-mixed`（`prismray0`）实时切换、`.1–.99` 精准 CIDR 局域网源地址绕过、Fail-Open `dnsmasq -> :1053` 真实 IP 分流（路由器端强制关闭 FakeIP）、`mtkhnat` 硬件加速管理、`sing-box` 崩溃/OOM 自动回退看门狗，以及面向 512 MiB 闪存机型的内存优化（SQLite `cache_size=-1024` / `mmap_size=0`、精简日志缓冲、默认构建剔除 `with_gvisor` 并收紧 `GOMEMLIMIT`/`GOGC`），配套可复用脚本 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 与 [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)。
-- **虚拟组网共存与安全纵深加固**：新增 IPv4/IPv6 双栈 `PRISMRAY_VPN_GUARD` 防火墙隔离规则，防止内网免密 Mixed 代理端口暴露给 `tailscale0` / `zt+` 虚拟网卡；放行 UDP `41641` / `9993` P2P 打洞流量；统一桌面端、Android 与 Web 端锁屏/退出登录语义——锁定或退出后立即拦截 `/api/nodes` 等敏感接口（`401/423`）并断开 WebSocket 推送，同时**保持代理内核与透明代理持续在线不断流**（锁屏页展示 `proxy_running` 在线徽章）；新增可选无人值守开机自解（`.appliance.key`）、严格纯代理订阅拉取与 SSRF/IPv4 映射 IPv6 回环防护。
-- **界面重构与可视化分流预设**：全新响应式顶部 Hero 工具栏与右对齐连接按钮、侧边栏/顶栏一键锁屏入口、概览行内四模式引擎切换器与设置四卡片引擎面板、6 套精选可视化分流预设（AI 服务、开发者平台、Telegram、Google、国内直连、私有/局域网直连）、修复跨标签页锚点跳转，并根据宿主运行环境动态隐藏不支持的系统代理或桌面 TUN 选项。
-- **跨平台桌面端与 Android VPN 体验打磨**：为 macOS 内核 `utun` 透明代理补齐管理员 `sudo` 实时验密弹窗与安全设置加密凭证管理（禁用不安全的 `setuid root` 且避免密码透传子进程）；修复 Linux 桌面端 `.desktop` 快捷方式被历史 `NoDisplay=true` 残留覆盖隐藏的问题并为 `.deb`/`.rpm` 绑定标准桌面模板；Android 端新增常驻通知栏开关与主流 OEM 后台保活指引、运行时 IPC 安全加固与无桌面环境启动恢复优化。
+- **三选一规则策略（白名单 / 黑名单 / 自定义）与防双层套娃节点直连**：规则模式升级为「绕过大陆白名单」「仅代理黑名单（可选 `geosite-geolocation-!cn` 或新增内置 `geosite-gfw.srs`，自动联动 DNS 设为 `local-dns` 兜底）」「仅自定义规则（支持默认直连/代理）」；新增默认关闭的**已保存代理节点地址+端口直连（防双层套娃）**开关（支持 Hysteria2 跳跃端口段与 3 分钟 DDNS IP 后台刷新，规则与全局模式均生效），避免路由器与 PC 嵌套代理死循环。
+- **彻底解决 `17.95s` 建连超时、策略组死锁与全组超时持续自动恢复**：为所有出站与 WireGuard/Xray 桥接注入可配置 `connect_timeout`（默认 `5s`，支持 `2–15s`），将 `pre_resolve_ipv4` 拆分为独立可选项（默认关闭），为策略组开启 `interrupt_exist_connections: true` 并透传用户 `ProbeURL`；修复日志失败监听以响应 `urltest`/`wireguard`/前置代理失败并立即触发 Clash API `/group/<autoTag>/delay` 全组并发快测；Kill Switch 熔断前先全组探测防死锁，提供 3 选 1 **全组超时兜底策略**（`kill_switch` 断网保护 / `keep_retrying` 保持重试 / `direct_fallback` 临时直连），并内置指数退避后台持续复测（桌面 `30s→60s→120s`，Android `180s`）直至自动恢复。
+- **Linux 桌面 4 模式统一局域网透明中转（旁路由模式）与 IPv6 防泄漏**：为 Linux 桌面端 `TPROXY`、`TUN · system`、`TUN · gVisor`、`TUN · mixed` 统一新增可选**局域网透明中转（旁路由模式）**，支持网口与网段自动识别、`.1–.99` 源地址 CIDR 绕过、局域网 `:53→:1053` DNS 转发（严格限制仅 `lo`/`lan_iface` 可访问）、`ip_forward` 备份与 Fail-Open 自动还原、MSS 钳制与单/双网口 NAT Masquerade；Linux 桌面与 OpenWrt（`PRISMRAY_V6_BLOCK`）同步补齐禁用 IPv6 时的内核级 `2000::/3` 防泄漏拦截。
+- **Android 锁屏后 Tailscale 快捷磁贴与真实代理状态修复**：锁屏时保持 `/api/tailscale`、`/api/nodes`、`/api/routing` 严格 `401` 隔离，同时开放最小无敏本地 IPC 接口 `/api/vpn/android/tailscale/{status,toggle}`，使锁屏后下拉控制栏 Tailscale 磁贴保持亮起与可用（遥测名称自动脱敏为 `PrismRay VPN`）；修正 Android `/api/auth/status` 中 `proxy_running` 需同时校验核心与 `VpnService` 存活，彻底消除锁屏页“未连接却显示正在连接”的误报。
+- **全平台多网卡主路由识别、防串线与副网卡局域网保护**：同时解析 Linux `/proc/net/route` 与 macOS `netstat -rn -f inet`（过滤苹果虚拟网卡），多网卡下自动锁定主路由出站，同时为副物理网卡及 ZeroTier 子网自动生成专属 `bind_interface` 直连出站；手动锁定网卡离线时自动回退在线主路由；多网卡 TUN 下放宽 `strict_route`，并按 RFC 6761 本地 0ms 响应 `.invalid` 域名。
+- **6 组显式互斥配置、深度 Bug 修复与纵深安全加固**：梳理路由模式、FakeIP 与 DNS 劫持、WebRTC（新增 `webrtc_exempt_p2p` P2P 豁免与 `zerotier-one` 放行）、Tailscale（新增 `exit_node_route_all`、Linux table-52 子网自动发现与 detour DNS 死锁修复）及健康设置互斥逻辑；修复 Linux 桌面标准 TUN 下 FakeIP 误锁、TUN/TPROXY 硬互斥、Hysteria2 跳跃端口短横线转冒号、Xray sidecar `fwmark`/网卡绑定、核心重启失败自动回滚、全局模式自定义直连 DNS 顺序、代理内 Cloudflare DoH SSRF 防重绑定校验、规则集/DoT 代理模式零本地 DNS 泄漏、`sudo -k` 口令缓冲清零及 FakeIP 禁止与私网/CGNAT/回环重叠。
+- **OpenWrt 路由器透明代理与低内存优化**：支持路由器无桌面模式下 4 模式热切换、`.1–.99` 绕过、Fail-Open `dnsmasq -> :1053` 分流、`mtkhnat` 硬件加速管理、崩溃看门狗及低内存 SQLite/GC 调优（[deploy-openwrt.sh](scripts/deploy-openwrt.sh) / [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)）。
+- **界面重构与桌面/移动端打磨**：全新响应式 Hero 工具栏、一键锁屏、6 套可视化分流预设、节点表单 uTLS `none` 显式关闭选项、macOS 加密 `sudo` 验密弹窗、Linux `.desktop` 模板修复与 Android 通知栏保活指引。
 
 ## [1.1.0] - 2026-11-28
 

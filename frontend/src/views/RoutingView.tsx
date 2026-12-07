@@ -45,18 +45,25 @@ import { Switch } from "../components/ui/switch.tsx";
 
 const DEFAULT_PROFILE: RoutingProfile = {
   mode: "rule",
+  rule_strategy: "whitelist",
+  blacklist_rule_set: "not_cn",
+  custom_final_outbound: "proxy",
   block_ads: true,
   bypass_lan: true,
   allow_lan_broadcast: false,
   bypass_cn: true,
+  bypass_proxy_nodes: false,
   webrtc_mode: "block",
+  webrtc_exempt_p2p: false,
   local_dns: "223.5.5.5",
   remote_dns: "https://1.1.1.1/dns-query",
   domain_strategy: "prefer_ipv4",
+  pre_resolve_ipv4: false,
   hijack_dns: true,
   fake_ip: false,
   fake_ip_filter: [],
   kill_switch: true,
+  outage_policy: "kill_switch",
   per_app_mode: "all",
   per_app_packages: [],
   custom_rules_enabled: true,
@@ -106,6 +113,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     ruleSets,
     status,
     isTunActive,
+    tailscaleEnabled,
     nodes,
     groups,
     listeners,
@@ -155,9 +163,33 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     () => isRuleSetReady(ruleSets, "geosite-cn") && isRuleSetReady(ruleSets, "geoip-cn"),
     [ruleSets],
   );
+  const notCnRuleReady = useMemo(() => isRuleSetReady(ruleSets, "geosite-geolocation-!cn"), [ruleSets]);
+  const gfwRuleReady = useMemo(() => isRuleSetReady(ruleSets, "geosite-gfw"), [ruleSets]);
+  const effectiveRuleStrategy: "whitelist" | "blacklist" | "custom" =
+    draft.rule_strategy === "blacklist" || draft.rule_strategy === "custom"
+      ? draft.rule_strategy
+      : draft.rule_strategy === "whitelist"
+        ? "whitelist"
+        : draft.bypass_cn === false
+          ? "custom"
+          : "whitelist";
+  const selectedBlacklistKey: "not_cn" | "gfw" = draft.blacklist_rule_set === "gfw" ? "gfw" : "not_cn";
+  const selectedBlacklistTag = selectedBlacklistKey === "gfw" ? "geosite-gfw" : "geosite-geolocation-!cn";
+  const blacklistRuleReady = selectedBlacklistKey === "gfw" ? gfwRuleReady : notCnRuleReady;
+  const effectiveOutagePolicy: "kill_switch" | "keep_retrying" | "direct_fallback" =
+    draft.outage_policy === "keep_retrying" || draft.outage_policy === "direct_fallback"
+      ? draft.outage_policy
+      : draft.outage_policy === "kill_switch"
+        ? "kill_switch"
+        : draft.kill_switch === false
+          ? "keep_retrying"
+          : "kill_switch";
 
   const needsRuleSetRefreshRef = useRef(false);
-  needsRuleSetRefreshRef.current = !adsRuleReady || !cnRuleReady;
+  needsRuleSetRefreshRef.current =
+    !adsRuleReady ||
+    !cnRuleReady ||
+    (draft.mode === "rule" && effectiveRuleStrategy === "blacklist" && !blacklistRuleReady);
 
   // When visiting Routing tab while built-in .srs files are still marked unsynced (e.g. background
   // auto-sync just finished after connecting), refresh once so switches unlock immediately.
@@ -222,14 +254,42 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
 
   const baselineProfile = useMemo<RoutingProfile>(() => {
     if (!routing) return DEFAULT_PROFILE;
+    const strategy: "whitelist" | "blacklist" | "custom" =
+      routing.rule_strategy === "blacklist" || routing.rule_strategy === "custom" || routing.rule_strategy === "whitelist"
+        ? routing.rule_strategy
+        : routing.bypass_cn === false
+          ? "custom"
+          : "whitelist";
+    const outagePolicy: "kill_switch" | "keep_retrying" | "direct_fallback" =
+      routing.outage_policy === "kill_switch" ||
+      routing.outage_policy === "keep_retrying" ||
+      routing.outage_policy === "direct_fallback"
+        ? routing.outage_policy
+        : routing.kill_switch === false
+          ? "keep_retrying"
+          : "kill_switch";
+    const hijackDns = routing.hijack_dns !== false;
     return {
       ...DEFAULT_PROFILE,
       ...routing,
+      rule_strategy: strategy,
+      blacklist_rule_set: routing.blacklist_rule_set === "gfw" ? "gfw" : "not_cn",
+      custom_final_outbound:
+        routing.custom_final_outbound === "direct" || routing.custom_final_outbound === "proxy"
+          ? routing.custom_final_outbound
+          : routing.bypass_cn === false
+            ? "proxy"
+            : "direct",
+      bypass_cn: strategy === "whitelist",
+      bypass_proxy_nodes: Boolean(routing.bypass_proxy_nodes),
       webrtc_mode: routing.webrtc_mode || "block",
-      hijack_dns: routing.hijack_dns !== false,
-      fake_ip: Boolean(routing.fake_ip),
+      webrtc_exempt_p2p: Boolean(routing.webrtc_exempt_p2p),
+      pre_resolve_ipv4: Boolean(routing.pre_resolve_ipv4),
+      hijack_dns: hijackDns,
+      fake_ip: hijackDns ? Boolean(routing.fake_ip) : false,
       fake_ip_filter: routing.fake_ip_filter || [],
-      kill_switch: routing.kill_switch !== false,
+      outage_policy: outagePolicy,
+      kill_switch: outagePolicy === "kill_switch",
       per_app_packages: routing.per_app_packages || [],
       custom_rules_enabled: routing.custom_rules_enabled !== false,
       custom_rules: routing.custom_rules || [],
@@ -389,6 +449,17 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     try {
       const payload: RoutingProfile = {
         ...draft,
+        rule_strategy: effectiveRuleStrategy,
+        blacklist_rule_set: selectedBlacklistKey,
+        custom_final_outbound: draft.custom_final_outbound === "direct" ? "direct" : "proxy",
+        bypass_cn: effectiveRuleStrategy === "whitelist",
+        bypass_proxy_nodes: Boolean(draft.bypass_proxy_nodes),
+        pre_resolve_ipv4: Boolean(draft.pre_resolve_ipv4),
+        hijack_dns: draft.hijack_dns !== false,
+        fake_ip: draft.hijack_dns === false ? false : Boolean(draft.fake_ip),
+        outage_policy: effectiveOutagePolicy,
+        kill_switch: effectiveOutagePolicy === "kill_switch",
+        webrtc_exempt_p2p: Boolean(draft.webrtc_exempt_p2p),
         allow_lan_broadcast: Boolean(draft.bypass_lan && draft.allow_lan_broadcast),
         custom_rules_enabled: draft.custom_rules_enabled !== false,
       };
@@ -920,7 +991,9 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
               </div>
 
               <div className="space-y-3 border-t pt-3">
-                {!adsRuleReady || !cnRuleReady ? (
+                {!adsRuleReady ||
+                !cnRuleReady ||
+                (draft.mode === "rule" && effectiveRuleStrategy === "blacklist" && !blacklistRuleReady) ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs">
                     <span className="min-w-0 flex-1 leading-snug text-amber-700 dark:text-amber-300">
                       {tr("routing.srsSyncNeededDesc")}
@@ -1005,38 +1078,205 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                     }
                   />
                 </div>
-                <div className="flex items-center justify-between gap-2 text-sm">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className={!cnRuleReady ? "text-muted-foreground" : ""}>{tr("routing.bypassCn")}</span>
-                    {!cnRuleReady ? (
-                      <span className="shrink-0 whitespace-nowrap badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                        {tr("routing.srsRequiredBadge")}
-                      </span>
+                {/* 3-Way Rule Strategy (Whitelist / Blacklist / Custom) */}
+                {draft.mode === "rule" ? (
+                  <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-foreground">{tr("routing.ruleStrategyLabel")}</span>
+                      {effectiveRuleStrategy === "whitelist" && !cnRuleReady ? (
+                        <span className="shrink-0 whitespace-nowrap badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          {tr("routing.srsRequiredBadge")}
+                        </span>
+                      ) : effectiveRuleStrategy === "blacklist" && !blacklistRuleReady ? (
+                        <span className="shrink-0 whitespace-nowrap badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          {tr("routing.srsRequiredBadge")}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3" role="radiogroup" aria-label={tr("routing.ruleStrategyLabel")}>
+                      {(
+                        [
+                          { id: "whitelist" as const, label: tr("routing.ruleStrategyWhitelist") },
+                          { id: "blacklist" as const, label: tr("routing.ruleStrategyBlacklist") },
+                          { id: "custom" as const, label: tr("routing.ruleStrategyCustom") },
+                        ] as const
+                      ).map((opt) => {
+                        const selected = effectiveRuleStrategy === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                rule_strategy: opt.id,
+                                bypass_cn: opt.id === "whitelist",
+                              }))
+                            }
+                            className={[
+                              "rounded-[8px] border px-2.5 py-1.5 text-left text-xs font-medium transition-colors",
+                              selected
+                                ? "border-primary bg-primary/15 text-primary"
+                                : "border-border bg-background text-muted-foreground hover:text-foreground",
+                            ].join(" ")}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] leading-snug text-muted-foreground">
+                      {effectiveRuleStrategy === "whitelist"
+                        ? tr("routing.ruleStrategyWhitelistDesc")
+                        : effectiveRuleStrategy === "blacklist"
+                          ? tr("routing.ruleStrategyBlacklistDesc")
+                          : tr("routing.ruleStrategyCustomDesc")}
+                    </p>
+
+                    {effectiveRuleStrategy === "blacklist" ? (
+                      <div className="space-y-1 pt-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor={`${idPrefix}-blacklist-ruleset`} className="text-[11px] font-medium text-muted-foreground">
+                            {tr("routing.blacklistRuleSetLabel")}
+                          </label>
+                          {!blacklistRuleReady ? (
+                            <span className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                              {selectedBlacklistTag} · {tr("routing.srsRequiredBadge")}
+                            </span>
+                          ) : null}
+                        </div>
+                        <Select
+                          id={`${idPrefix}-blacklist-ruleset`}
+                          size="sm"
+                          value={selectedBlacklistKey}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              blacklist_rule_set: e.target.value === "gfw" ? "gfw" : "not_cn",
+                            }))
+                          }
+                        >
+                          <option value="not_cn">{tr("routing.blacklistNotCn")}</option>
+                          <option value="gfw">{tr("routing.blacklistGfw")}</option>
+                        </Select>
+                      </div>
+                    ) : null}
+
+                    {effectiveRuleStrategy === "custom" ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] font-medium text-muted-foreground">{tr("routing.customFinalLabel")}</span>
+                        <div className="inline-flex rounded-[7px] border border-border bg-background p-0.5 text-[11px]">
+                          {(
+                            [
+                              { id: "direct" as const, label: tr("routing.customFinalDirect") },
+                              { id: "proxy" as const, label: tr("routing.customFinalProxy") },
+                            ] as const
+                          ).map((item) => {
+                            const active = (draft.custom_final_outbound || "proxy") === item.id;
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    custom_final_outbound: item.id,
+                                  }))
+                                }
+                                className={`rounded-[5px] px-2.5 py-1 font-medium transition-colors ${
+                                  active
+                                    ? "bg-primary text-primary-foreground"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                {item.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     ) : null}
                   </div>
-                  <Switch
-                    aria-label={tr("routing.bypassCn")}
-                    disabled={!cnRuleReady}
-                    checked={cnRuleReady && draft.bypass_cn}
-                    onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, bypass_cn: checked }))}
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-3 border-t pt-3 text-sm">
+                ) : null}
+
+                {/* Anti-Nesting: Bypass Saved Proxy Nodes (Address + Port) */}
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-sm">
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="font-medium text-foreground">{tr("routing.killSwitch")}</span>
-                    <HelpTip ariaLabel={tr("routing.killSwitch")} text={tr("routing.killSwitchHint")} />
+                    <span className="font-medium text-foreground">{tr("routing.bypassProxyNodes")}</span>
+                    <HelpTip
+                      ariaLabel={tr("routing.bypassProxyNodes")}
+                      text={tr("routing.bypassProxyNodesHint")}
+                    />
                   </div>
                   <Switch
                     className="shrink-0"
-                    aria-label={tr("routing.killSwitch")}
-                    checked={draft.kill_switch !== false}
-                    onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, kill_switch: checked }))}
+                    aria-label={tr("routing.bypassProxyNodes")}
+                    checked={Boolean(draft.bypass_proxy_nodes)}
+                    onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, bypass_proxy_nodes: checked }))}
                   />
+                </div>
+
+                {/* 3-Way All-Node Outage Policy */}
+                <div className="space-y-2 border-t pt-3 text-sm">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="font-medium text-foreground">{tr("routing.outagePolicyLabel")}</span>
+                    <HelpTip ariaLabel={tr("routing.outagePolicyLabel")} text={tr("routing.outagePolicyHint")} />
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3" role="radiogroup" aria-label={tr("routing.outagePolicyLabel")}>
+                    {(
+                      [
+                        { id: "kill_switch" as const, label: tr("routing.outagePolicyKillSwitch") },
+                        { id: "keep_retrying" as const, label: tr("routing.outagePolicyKeepRetrying") },
+                        { id: "direct_fallback" as const, label: tr("routing.outagePolicyDirectFallback") },
+                      ] as const
+                    ).map((opt) => {
+                      const selected = effectiveOutagePolicy === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              outage_policy: opt.id,
+                              kill_switch: opt.id === "kill_switch",
+                            }))
+                          }
+                          className={[
+                            "rounded-[8px] border px-2.5 py-1.5 text-left text-xs font-medium transition-colors",
+                            selected
+                              ? opt.id === "direct_fallback"
+                                ? "border-destructive/60 bg-destructive/15 text-destructive"
+                                : "border-primary bg-primary/15 text-primary"
+                              : "border-border bg-background text-muted-foreground hover:text-foreground",
+                          ].join(" ")}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {effectiveOutagePolicy === "direct_fallback" ? (
+                    <p className="rounded-[8px] border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-[11px] leading-snug text-destructive">
+                      {tr("routing.outageDirectWarning")}
+                    </p>
+                  ) : null}
                 </div>
                 {!isAndroid ? (
                   <div className="flex items-center justify-between gap-3 border-t pt-3 text-sm">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="font-medium text-foreground">{tr("routing.bypassSystemTailscale")}</span>
+                      <span className={`font-medium ${tailscaleEnabled ? "text-muted-foreground" : "text-foreground"}`}>
+                        {tr("routing.bypassSystemTailscale")}
+                      </span>
+                      {tailscaleEnabled ? (
+                        <span className="badge-radius border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                          {tr("tailscale.modeBuiltin")}
+                        </span>
+                      ) : null}
                       <HelpTip
                         ariaLabel={tr("routing.bypassSystemTailscale")}
                         text={tr("routing.bypassSystemTailscaleHint")}
@@ -1045,7 +1285,8 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                     <Switch
                       className="shrink-0"
                       aria-label={tr("routing.bypassSystemTailscale")}
-                      checked={draft.bypass_system_tailscale !== false}
+                      disabled={Boolean(tailscaleEnabled)}
+                      checked={!tailscaleEnabled && draft.bypass_system_tailscale !== false}
                       onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, bypass_system_tailscale: checked }))}
                     />
                   </div>
@@ -1144,8 +1385,36 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                   <option value="prefer_ipv6">prefer_ipv6</option>
                   <option value="ipv4_only">ipv4_only</option>
                   <option value="ipv6_only">ipv6_only</option>
+                  <option value="as_is">as_is</option>
                 </Select>
               </div>
+              {(() => {
+                const effectiveDisableV6 =
+                  draft.disable_ipv6 !== undefined
+                    ? draft.disable_ipv6
+                    : !(
+                        draft.domain_strategy === "prefer_ipv6" ||
+                        draft.domain_strategy === "ipv6_only" ||
+                        draft.domain_strategy === "as_is"
+                      );
+                return (
+                  <div className="flex items-center justify-between gap-3 rounded-[8px] border border-border/60 bg-muted/20 px-3 py-2 text-sm">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className={`font-medium ${effectiveDisableV6 ? "text-foreground" : "text-muted-foreground"}`}>
+                        {tr("routing.preResolveIpv4")}
+                      </span>
+                      <HelpTip ariaLabel={tr("routing.preResolveIpv4")} text={tr("routing.preResolveIpv4Hint")} />
+                    </div>
+                    <Switch
+                      className="shrink-0"
+                      aria-label={tr("routing.preResolveIpv4")}
+                      disabled={!effectiveDisableV6}
+                      checked={effectiveDisableV6 && Boolean(draft.pre_resolve_ipv4)}
+                      onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, pre_resolve_ipv4: checked }))}
+                    />
+                  </div>
+                );
+              })()}
 
             <div className="space-y-3 border-t pt-3">
               <div className="flex items-center justify-between gap-2 text-sm">
@@ -1153,84 +1422,99 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                 <Switch
                   aria-label={tr("routing.hijackDns")}
                   checked={draft.hijack_dns !== false}
-                  onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, hijack_dns: checked }))}
+                  onCheckedChange={(checked) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      hijack_dns: checked,
+                      fake_ip: checked ? prev.fake_ip : false,
+                    }))
+                  }
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-3 text-sm">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className={status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled ? "text-muted-foreground" : ""}>
-                      {tr("routing.fakeIp")}
-                    </span>
-                    <HelpTip ariaLabel={tr("routing.fakeIp")} text={tr("routing.fakeIpHint")} />
-                  </div>
-                  <Switch
-                    className="shrink-0"
-                    aria-label={tr("routing.fakeIp")}
-                    disabled={Boolean(status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled)}
-                    checked={
-                      status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled
-                        ? false
-                        : Boolean(draft.fake_ip)
-                    }
-                    onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, fake_ip: checked }))}
-                  />
-                </div>
-                {status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled ? (
-                  <p className="rounded-[8px] border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-amber-700 dark:text-amber-300">
-                    {tr("routing.fakeIpDisabledByTproxy")}
-                  </p>
-                ) : null}
-              </div>
-
-              {draft.fake_ip && !(status?.capabilities?.router_tproxy?.supported || status?.tproxy_enabled) ? (
-                <div className="space-y-2.5">
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div className="space-y-1">
-                      <label htmlFor={`${idPrefix}-fakeip-v4`} className="block text-xs font-medium text-muted-foreground">
-                        {tr("routing.fakeIpV4Range")}
-                      </label>
-                      <Input
-                        id={`${idPrefix}-fakeip-v4`}
-                        className="font-mono text-xs"
-                        placeholder="198.18.0.0/15"
-                        value={draft.fake_ip_v4_range || "198.18.0.0/15"}
-                        onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_v4_range: e.target.value }))}
-                      />
+              {(() => {
+                const fakeIpLockedByTransparent = Boolean(status?.fakeip_disabled || status?.tproxy_enabled);
+                const fakeIpLockedByNoHijack = draft.hijack_dns === false;
+                const fakeIpDisabled = fakeIpLockedByTransparent || fakeIpLockedByNoHijack;
+                return (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-3 text-sm">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className={fakeIpDisabled ? "text-muted-foreground" : ""}>
+                            {tr("routing.fakeIp")}
+                          </span>
+                          <HelpTip ariaLabel={tr("routing.fakeIp")} text={tr("routing.fakeIpHint")} />
+                        </div>
+                        <Switch
+                          className="shrink-0"
+                          aria-label={tr("routing.fakeIp")}
+                          disabled={fakeIpDisabled}
+                          checked={fakeIpDisabled ? false : Boolean(draft.fake_ip)}
+                          onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, fake_ip: checked }))}
+                        />
+                      </div>
+                      {fakeIpLockedByTransparent ? (
+                        <p className="rounded-[8px] border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                          {tr("routing.fakeIpDisabledByTproxy")}
+                        </p>
+                      ) : fakeIpLockedByNoHijack ? (
+                        <p className="rounded-[8px] border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                          {tr("routing.fakeIpNeedsHijackDns")}
+                        </p>
+                      ) : null}
                     </div>
-                    <div className="space-y-1">
-                      <label htmlFor={`${idPrefix}-fakeip-v6`} className="block text-xs font-medium text-muted-foreground">
-                        {tr("routing.fakeIpV6Range")}
-                      </label>
-                      <Input
-                        id={`${idPrefix}-fakeip-v6`}
-                        className="font-mono text-xs"
-                        placeholder="fc00::/18"
-                        value={draft.fake_ip_v6_range || "fc00::/18"}
-                        onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_v6_range: e.target.value }))}
-                      />
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor={`${idPrefix}-fakeip-filter`} className="block text-xs font-medium text-muted-foreground">
-                      {tr("routing.fakeIpFilter")}
-                    </label>
-                    <Input
-                      id={`${idPrefix}-fakeip-filter`}
-                      className="font-mono text-xs"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      placeholder=".lan, .ts.net, pool.ntp.org"
-                      value={(draft.fake_ip_filter || []).join(", ")}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_filter: splitCSV(e.target.value) }))}
-                    />
-                  </div>
-                </div>
-              ) : null}
 
-              <div className="space-y-1.5 border-t pt-3">
+                    {draft.fake_ip && !fakeIpDisabled ? (
+                      <div className="space-y-2.5">
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <label htmlFor={`${idPrefix}-fakeip-v4`} className="block text-xs font-medium text-muted-foreground">
+                              {tr("routing.fakeIpV4Range")}
+                            </label>
+                            <Input
+                              id={`${idPrefix}-fakeip-v4`}
+                              className="font-mono text-xs"
+                              placeholder="198.18.0.0/15"
+                              value={draft.fake_ip_v4_range || "198.18.0.0/15"}
+                              onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_v4_range: e.target.value }))}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label htmlFor={`${idPrefix}-fakeip-v6`} className="block text-xs font-medium text-muted-foreground">
+                              {tr("routing.fakeIpV6Range")}
+                            </label>
+                            <Input
+                              id={`${idPrefix}-fakeip-v6`}
+                              className="font-mono text-xs"
+                              placeholder="fc00::/18"
+                              value={draft.fake_ip_v6_range || "fc00::/18"}
+                              onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_v6_range: e.target.value }))}
+                            />
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor={`${idPrefix}-fakeip-filter`} className="block text-xs font-medium text-muted-foreground">
+                            {tr("routing.fakeIpFilter")}
+                          </label>
+                          <Input
+                            id={`${idPrefix}-fakeip-filter`}
+                            className="font-mono text-xs"
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            placeholder=".lan, .ts.net, pool.ntp.org"
+                            value={(draft.fake_ip_filter || []).join(", ")}
+                            onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_filter: splitCSV(e.target.value) }))}
+                          />
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                );
+              })()}
+
+              <div className="space-y-2 border-t pt-3">
                 <div className="flex items-center gap-1.5">
                   <label htmlFor={`${idPrefix}-webrtc-mode`} className="block text-xs font-medium text-foreground">
                     {tr("routing.webrtcTitle")}
@@ -1248,7 +1532,26 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                   <option value="proxy">{tr("overview.webrtcProxy")}</option>
                   <option value="direct">{tr("overview.webrtcDirect")}</option>
                 </Select>
-                {!isAndroidClient() && !isTunActive ? (
+                {(draft.webrtc_mode || "block") === "block" ? (
+                  <div className="flex items-center justify-between gap-3 rounded-[8px] border border-border/60 bg-muted/20 px-3 py-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="font-medium text-foreground">{tr("routing.webrtcExemptP2p")}</span>
+                      <HelpTip ariaLabel={tr("routing.webrtcExemptP2p")} text={tr("routing.webrtcExemptP2pHint")} />
+                    </div>
+                    <Switch
+                      className="shrink-0"
+                      aria-label={tr("routing.webrtcExemptP2p")}
+                      checked={Boolean(draft.webrtc_exempt_p2p)}
+                      onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, webrtc_exempt_p2p: checked }))}
+                    />
+                  </div>
+                ) : null}
+                {draft.webrtc_mode === "proxy" ? (
+                  <p className="rounded-[8px] border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
+                    {tr("routing.webrtcProxyTcpHint")}
+                  </p>
+                ) : null}
+                {!isAndroidClient() && !isTunActive && !status?.tproxy_enabled ? (
                   <div className="flex items-start gap-2 rounded-[8px] border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5 text-[11px] leading-snug text-amber-700 dark:text-amber-300">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>{tr("overview.webrtcNonTunCaveat")}</span>

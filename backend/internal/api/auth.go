@@ -100,6 +100,29 @@ func closeWebSocketUnauthorized(c *websocket.Conn) {
 	)
 }
 
+func (s *Server) effectiveProxyRunning() bool {
+	if !s.ensureOrchestrator().Status().Running {
+		return false
+	}
+	if s.isAndroidPowerMode() {
+		// On Android, traffic is only proxied when the OS VpnService tunnel is actually active.
+		return s.ensureAndroidVPN().Status().Active
+	}
+	return true
+}
+
+func (s *Server) effectiveTailscaleRunning() bool {
+	if !s.effectiveProxyRunning() {
+		return false
+	}
+	cfg, err := s.tailscaleConfig(false)
+	if err != nil || !cfg.Enabled {
+		return false
+	}
+	st := s.tailscaleRuntimeStatus(cfg, s.tailscaleStateExists())
+	return st.State == "connected" || st.State == "connecting"
+}
+
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	mode := s.mode
 	if mode == "" {
@@ -123,7 +146,8 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 			"authenticated":                true,
 			"password_lock_enabled":        false,
 			"biometric_enabled":            false,
-			"proxy_running":                s.ensureOrchestrator().Status().Running,
+			"proxy_running":                s.effectiveProxyRunning(),
+			"tailscale_running":            s.effectiveTailscaleRunning(),
 			"idle_lock_minutes":            pol.IdleLockMinutes,
 			"auto_start_proxy_when_locked": pol.AutoStartProxyWhenLocked,
 			"biometric_auto_prompt":        pol.BiometricAutoPrompt,
@@ -149,7 +173,8 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"password_lock_enabled":        passwordLocked,
 		"bootstrap_token_required":     !s.desktop && !initialized,
 		"auto_start_proxy_when_locked": pol.AutoStartProxyWhenLocked,
-		"proxy_running":                s.ensureOrchestrator().Status().Running,
+		"proxy_running":                s.effectiveProxyRunning(),
+		"tailscale_running":            s.effectiveTailscaleRunning(),
 	}
 	if isLocalIPC || authenticated {
 		payload["biometric_enabled"] = biometricEnabled

@@ -282,6 +282,33 @@ func (s *Server) handleTUN(w http.ResponseWriter, r *http.Request) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
+	// Enforce hard mutual exclusion between standard Desktop TUN and Linux Desktop TPROXY / LAN-relay policy-TUN (B1).
+	if s.isLinuxDesktopTProxyMode() {
+		s.stopDesktopTProxyIfActive(r.Context())
+		if s.cfg != nil {
+			s.cfgMu.Lock()
+			s.cfg.SingBox.TProxyListen = ""
+			s.cfg.SingBox.TProxyPort = 0
+			s.cfg.SingBox.RouterTUNStack = ""
+			s.cfg.SingBox.DNSListen = ""
+			s.cfg.SingBox.DNSPort = 0
+			s.cfg.SingBox.DefaultMark = 0
+			s.cfgMu.Unlock()
+		}
+		if s.store != nil {
+			dtCfg := s.loadDesktopTProxyConfig()
+			dtCfg.Enabled = true
+			dtCfg.Mode = "tun-" + func() string {
+				if stk := strings.TrimSpace(s.runtimeState().tunStack); stk == "system" || stk == "gvisor" || stk == "mixed" {
+					return stk
+				}
+				return "mixed"
+			}()
+			dtCfg.LanRelayEnabled = false
+			_ = s.store.PutSetting("desktop.tproxy.config", dtCfg)
+		}
+	}
+
 	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows") && s.mode != authservice.ModeAndroid {
 		sbBin, _ := s.resolvePersistentSingBoxBinary()
 		priv := tun.CheckPrivilege(sbBin)

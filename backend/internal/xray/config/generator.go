@@ -414,8 +414,14 @@ type BridgeSpec struct {
 
 // GenerateSidecarConfig generates a headless Xray coprocessor config exposing one
 // loopback SOCKS5 inbound per bridged node. When mark > 0, streamSettings.sockopt.mark
-// exempts coprocessor outbound traffic from Linux TUN routing table 2178.
+// exempts coprocessor outbound traffic from Linux TUN/TPROXY routing tables.
 func GenerateSidecarConfig(specs []BridgeSpec, logLevel string, mark uint32) (*XrayConfig, error) {
+	return GenerateSidecarConfigWithInterface(specs, logLevel, mark, "")
+}
+
+// GenerateSidecarConfigWithInterface is identical to GenerateSidecarConfig and optionally pins
+// Xray outbound sockets to defaultInterface on multi-NIC Linux/macOS hosts.
+func GenerateSidecarConfigWithInterface(specs []BridgeSpec, logLevel string, mark uint32, defaultInterface string) (*XrayConfig, error) {
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("at least one Xray bridge node is required")
 	}
@@ -457,11 +463,14 @@ func GenerateSidecarConfig(specs []BridgeSpec, logLevel string, mark uint32) (*X
 		if err != nil {
 			return nil, err
 		}
-		if mark > 0 {
+		if mark > 0 || defaultInterface != "" {
 			if ob.StreamSettings == nil {
 				ob.StreamSettings = &StreamSettings{Network: "tcp", Security: "none"}
 			}
-			ob.StreamSettings.Sockopt = &SockoptConfig{Mark: mark}
+			ob.StreamSettings.Sockopt = &SockoptConfig{
+				Mark:      mark,
+				Interface: defaultInterface,
+			}
 		}
 		cfg.Outbounds = append(cfg.Outbounds, *ob)
 		cfg.Routing.Rules = append(cfg.Routing.Rules, RoutingRule{

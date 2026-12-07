@@ -3,10 +3,12 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -266,5 +268,144 @@ func TestTUNRequiresCachedSudoBeforeChangingRuntime(t *testing.T) {
 	s.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusPreconditionRequired {
 		t.Fatalf("expected 428 Precondition Required when Linux TUN lacks privileges or cached sudo, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestAndroidLockedTailscaleEndpointsAndTrueProxyStatus(t *testing.T) {
+	dir := t.TempDir()
+	cfg := appconfig.Default()
+	cfg.Storage.DatabasePath = filepath.Join(dir, "prismray.db")
+	cfg.SetRuntimeDir(dir)
+	store, err := storage.NewStore(cfg.Storage.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	authMgr, err := authservice.NewWithOptions(store, authservice.Options{
+		Mode:    authservice.ModeAndroid,
+		Keyring: keyring.New(keyring.Options{Service: "test", Account: "android-lock", FallbackPath: filepath.Join(dir, ".device.key"), DisableOSKeyring: true}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authMgr.EnablePasswordLock("StrongPass#2026"); err != nil {
+		t.Fatal(err)
+	}
+	if err := authMgr.LockSession(); err != nil {
+		t.Fatal(err)
+	}
+	if !authMgr.UILocked() {
+		t.Fatal("expected auth manager UILocked=true")
+	}
+
+	s := NewServer(nil, store, nil, cfg)
+	s.SetAuth(authMgr)
+	s.SetMode(authservice.ModeAndroid)
+	s.SetDesktopToken("android-ipc-secret")
+	h := s.Handler()
+
+	doAuthReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer android-ipc-secret")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Sensitive endpoints MUST remain 401 when UILocked == true.
+	for _, path := range []string{"/api/tailscale", "/api/routing", "/api/nodes"} {
+		rec := doAuthReq(http.MethodGet, path, "")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for locked %s, got %d (%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Minimal Android Quick Settings Tailscale status & toggle endpoints MUST succeed while locked.
+	stRec := doAuthReq(http.MethodGet, "/api/vpn/android/tailscale/status", "")
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for locked /api/vpn/android/tailscale/status, got %d (%s)", stRec.Code, stRec.Body.String())
+	}
+	var tsResp struct {
+		Enabled      bool   `json:"enabled"`
+		State        string `json:"state"`
+		ProxyRunning bool   `json:"proxy_running"`
+	}
+	if err := json.Unmarshal(stRec.Body.Bytes(), &tsResp); err != nil {
+		t.Fatal(err)
+	}
+	if tsResp.Enabled || tsResp.ProxyRunning {
+		t.Fatalf("unexpected initial locked tailscale status: %+v", tsResp)
+	}
+
+	togRec := doAuthReq(http.MethodPost, "/api/vpn/android/tailscale/toggle", `{"enabled":true}`)
+	if togRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for locked /api/vpn/android/tailscale/toggle, got %d (%s)", togRec.Code, togRec.Body.String())
+	}
+	var togResp struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(togRec.Body.Bytes(), &togResp); err != nil {
+		t.Fatal(err)
+	}
+	if !togResp.Enabled {
+		t.Fatalf("expected toggle to enable Tailscale while locked, got %+v", togResp)
+	}
+
+	// 3. /api/auth/status on Android must reflect true proxy state (orch.Running && androidVPN.Active == false when VpnService not active)
+	// and telemetry must mask active_label to "PrismRay VPN" while locked!
+	if err := store.Add(&config.Node{
+		ID:       "secret",
+		Name:     "MySecretNode",
+		Protocol: config.ProtocolVLESS,
+		Address:  "198.51.100.1",
+		Port:     443,
+		UUID:     "11111111-1111-1111-1111-111111111111",
+		Security: "tls",
+		Sni:      "secret.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.stateMu.Lock()
+	s.activeNodeID = "secret"
+	s.wantRunning = true
+	s.stateMu.Unlock()
+	if sbBin, err := exec.LookPath("sing-box"); err == nil && sbBin != "" {
+		s.cfg.SingBox.BinaryPath = sbBin
+		s.cfg.SingBox.MixedPort = 0
+		s.cfg.SingBox.ClashAPIPort = 0
+		if _, err := s.reconcileRuntime(context.Background(), "secret", "", false); err == nil {
+			defer func() { _ = s.ensureOrchestrator().Stop() }()
+		}
+	}
+
+	authRec := doAuthReq(http.MethodGet, "/api/auth/status", "")
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/auth/status failed: %d", authRec.Code)
+	}
+	var authPayload struct {
+		UILocked         bool `json:"ui_locked"`
+		ProxyRunning     bool `json:"proxy_running"`
+		TailscaleRunning bool `json:"tailscale_running"`
+	}
+	if err := json.Unmarshal(authRec.Body.Bytes(), &authPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !authPayload.UILocked || authPayload.ProxyRunning {
+		t.Fatalf("expected Android ui_locked=true and proxy_running=false when VpnService is not active, got %+v", authPayload)
+	}
+
+	telRec := doAuthReq(http.MethodGet, "/api/vpn/android/telemetry?include_traffic=0", "")
+	if telRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vpn/android/telemetry failed: %d", telRec.Code)
+	}
+	if strings.Contains(telRec.Body.String(), "MySecretNode") {
+		t.Fatalf("telemetry leaked active node name while UILocked=true: %s", telRec.Body.String())
+	}
+	if s.ensureOrchestrator().Status().Running && !strings.Contains(telRec.Body.String(), `"PrismRay VPN"`) {
+		t.Fatalf("expected locked telemetry active_label to be masked as PrismRay VPN, got %s", telRec.Body.String())
 	}
 }

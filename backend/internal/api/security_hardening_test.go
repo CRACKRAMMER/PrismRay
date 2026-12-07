@@ -618,3 +618,37 @@ func TestRound3APIHardeningRegressions(t *testing.T) {
 		t.Fatalf("expected legacy group_members & SelectedNodeID migrated to %s, got %+v", newID, subGrp)
 	}
 }
+
+func TestSSRFGuardBlocksPrivateDoHResponse(t *testing.T) {
+	safeHTTPAllowLoopbackForTest.Store(false)
+
+	mockDoH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		w.Header().Set("Content-Type", "application/dns-json")
+		switch name {
+		case "rebind-private.example.com":
+			_, _ = w.Write([]byte(`{"Answer":[{"type":1,"data":"10.0.0.42"}]}`))
+		case "rebind-imds.example.com":
+			_, _ = w.Write([]byte(`{"Answer":[{"type":1,"data":"169.254.169.254"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"Answer":[{"type":1,"data":"93.184.216.34"}]}`))
+		}
+	}))
+	defer mockDoH.Close()
+
+	tr := &ssrfGuardTransport{
+		base:            mockDoH.Client().Transport.(*http.Transport),
+		allowPrivateLAN: false,
+		dohEndpoint:     mockDoH.URL + "/dns-query",
+	}
+
+	if err := tr.verifyProxiedHostnamePublic(context.Background(), "rebind-private.example.com"); !errors.Is(err, errSSRFBlocked) {
+		t.Fatalf("expected private IP DoH response blocked with errSSRFBlocked, got %v", err)
+	}
+	if err := tr.verifyProxiedHostnamePublic(context.Background(), "rebind-imds.example.com"); !errors.Is(err, errSSRFBlocked) {
+		t.Fatalf("expected IMDS IP DoH response blocked with errSSRFBlocked, got %v", err)
+	}
+	if err := tr.verifyProxiedHostnamePublic(context.Background(), "public.example.com"); err != nil {
+		t.Fatalf("expected public IP DoH response allowed, got %v", err)
+	}
+}

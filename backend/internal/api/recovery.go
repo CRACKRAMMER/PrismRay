@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
@@ -17,22 +18,24 @@ import (
 )
 
 const (
-	defaultSpeedDownURL  = "https://speed.cloudflare.com/__down?bytes=10000000"
-	defaultSpeedUpURL    = "https://speed.cloudflare.com/__up"
-	defaultHighLatencyMS = 800
+	defaultSpeedDownURL      = "https://speed.cloudflare.com/__down?bytes=10000000"
+	defaultSpeedUpURL        = "https://speed.cloudflare.com/__up"
+	defaultHighLatencyMS     = 800
+	defaultConnectTimeoutSec = 5
 )
 
 // HealthSettings configures background connectivity monitoring, probing URLs, and group priority failover.
 type HealthSettings struct {
-	URL             string `json:"url"`
-	SpeedDownURL    string `json:"speed_down_url"`
-	SpeedUpURL      string `json:"speed_up_url"`
-	IntervalSeconds int    `json:"interval_seconds"`
-	ToleranceMS     int    `json:"tolerance_ms"`
-	HighLatencyMS   int    `json:"high_latency_ms"`
-	PriorityRule    string `json:"priority_rule"` // "latency_first" | "speed_first" | "hybrid_score"
-	Failover        bool   `json:"failover"`
-	Recover         bool   `json:"recover"`
+	URL                   string `json:"url"`
+	SpeedDownURL          string `json:"speed_down_url"`
+	SpeedUpURL            string `json:"speed_up_url"`
+	IntervalSeconds       int    `json:"interval_seconds"`
+	ConnectTimeoutSeconds int    `json:"connect_timeout_seconds"`
+	ToleranceMS           int    `json:"tolerance_ms"`
+	HighLatencyMS         int    `json:"high_latency_ms"`
+	PriorityRule          string `json:"priority_rule"` // "latency_first" | "speed_first" | "hybrid_score"
+	Failover              bool   `json:"failover"`
+	Recover               bool   `json:"recover"`
 }
 
 func normalizePriorityRule(raw string) string {
@@ -46,13 +49,16 @@ func normalizePriorityRule(raw string) string {
 
 func (s *Server) healthSettings() (HealthSettings, error) {
 	v := HealthSettings{
-		URL:             defaultProbeURL,
-		SpeedDownURL:    defaultSpeedDownURL,
-		SpeedUpURL:      defaultSpeedUpURL,
-		IntervalSeconds: 120,
-		ToleranceMS:     50,
-		HighLatencyMS:   defaultHighLatencyMS,
-		PriorityRule:    "latency_first",
+		URL:                   defaultProbeURL,
+		SpeedDownURL:          defaultSpeedDownURL,
+		SpeedUpURL:            defaultSpeedUpURL,
+		IntervalSeconds:       120,
+		ConnectTimeoutSeconds: defaultConnectTimeoutSec,
+		ToleranceMS:           50,
+		HighLatencyMS:         defaultHighLatencyMS,
+		PriorityRule:          "latency_first",
+		Failover:              true,
+		Recover:               true,
 	}
 	if s.store == nil {
 		return v, nil
@@ -61,8 +67,11 @@ func (s *Server) healthSettings() (HealthSettings, error) {
 	if err != nil {
 		return v, err
 	}
-	if found && v.IntervalSeconds < 30 {
+	if found && v.IntervalSeconds < 15 {
 		v.IntervalSeconds = 120
+	}
+	if v.ConnectTimeoutSeconds < 2 || v.ConnectTimeoutSeconds > 15 {
+		v.ConnectTimeoutSeconds = defaultConnectTimeoutSec
 	}
 	if stringsTrim(v.URL) == "" {
 		v.URL = defaultProbeURL
@@ -114,8 +123,8 @@ func (s *Server) handleHealthSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleanURL, err := validateHTTPSProbeURL(v.URL)
-	if err != nil || v.IntervalSeconds < 30 {
-		http.Error(w, "需要 HTTPS 测试地址，间隔至少 30 秒", http.StatusBadRequest)
+	if err != nil || v.IntervalSeconds < 15 {
+		http.Error(w, "需要 HTTPS 测试地址，检测间隔至少 15 秒", http.StatusBadRequest)
 		return
 	}
 	downURL, err := validateOptionalHTTPSURL(v.SpeedDownURL)
@@ -139,6 +148,13 @@ func (s *Server) handleHealthSettings(w http.ResponseWriter, r *http.Request) {
 	} else {
 		v.SpeedUpURL = defaultSpeedUpURL
 	}
+	if v.ConnectTimeoutSeconds == 0 {
+		v.ConnectTimeoutSeconds = defaultConnectTimeoutSec
+	} else if v.ConnectTimeoutSeconds < 2 {
+		v.ConnectTimeoutSeconds = 2
+	} else if v.ConnectTimeoutSeconds > 15 {
+		v.ConnectTimeoutSeconds = 15
+	}
 	if v.ToleranceMS < 0 {
 		v.ToleranceMS = 50
 	}
@@ -150,9 +166,20 @@ func (s *Server) handleHealthSettings(w http.ResponseWriter, r *http.Request) {
 		v.HighLatencyMS = 10000
 	}
 	v.PriorityRule = normalizePriorityRule(v.PriorityRule)
+	prev, _ := s.healthSettings()
 	if err := s.store.PutSetting("health.settings", v); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	// Reconcile running core when compiled outbound/urltest parameters changed.
+	if s.ensureOrchestrator().Status().Running &&
+		(prev.URL != v.URL || prev.ConnectTimeoutSeconds != v.ConnectTimeoutSeconds || prev.HighLatencyMS != v.HighLatencyMS) {
+		s.opMu.Lock()
+		if s.ensureOrchestrator().Status().Running {
+			rs := s.runtimeState()
+			_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
+		}
+		s.opMu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, v)
 }
@@ -167,12 +194,41 @@ func (s *Server) activate(n *config.Node) error {
 	return err
 }
 
+func baseNodeIDFromTag(tag string) string {
+	nodeID := strings.TrimPrefix(strings.TrimSpace(tag), "node-")
+	if idx := strings.Index(nodeID, "--via-"); idx > 0 {
+		nodeID = nodeID[:idx]
+	}
+	return nodeID
+}
+
+func (s *Server) persistGroupDelayResults(delays map[string]int) (bestTag string, bestDelay int) {
+	if len(delays) == 0 {
+		return "", 0
+	}
+	for tag, d := range delays {
+		if d <= 0 {
+			continue
+		}
+		if bestDelay == 0 || d < bestDelay {
+			bestDelay = d
+			bestTag = tag
+		}
+		if s.store != nil && strings.HasPrefix(tag, "node-") {
+			if nid := baseNodeIDFromTag(tag); nid != "" {
+				_ = s.store.UpdateLatency(nid, d)
+			}
+		}
+	}
+	return bestTag, bestDelay
+}
+
 func (s *Server) maintainHealth(ctx context.Context) {
 	v, err := s.healthSettings()
 	if err != nil {
 		return
 	}
-	if v.IntervalSeconds < 30 {
+	if v.IntervalSeconds < 15 {
 		v.IntervalSeconds = 120
 	}
 	if !s.lastHealth.IsZero() && time.Since(s.lastHealth) < time.Duration(v.IntervalSeconds)*time.Second {
@@ -183,9 +239,6 @@ func (s *Server) maintainHealth(ctx context.Context) {
 		s.setListenerHealthState(err.Error())
 	} else {
 		s.setListenerHealthState("")
-	}
-	if !v.Failover && !v.Recover {
-		return
 	}
 
 	rs := s.runtimeState()
@@ -214,12 +267,17 @@ func (s *Server) maintainHealth(ctx context.Context) {
 				}
 				strat := storage.CanonicalGroupStrategy(g.Strategy)
 				if strat == "urltest" || strat == "failover" {
-					// sing-box natively manages urltest/failover health with idle_timeout so the mobile
-					// radio can sleep when idle. Avoid redundant full-group probes from Go every 120s.
 					if !g.ManualPin || strings.TrimSpace(g.SelectedNodeID) == "" {
+						// When unpinned on desktop, periodically sync urltest group health via Clash API
+						// if any outage/failure state is present; otherwise let sing-box urltest + reactive handler manage it.
+						if tripped, outageActive, _, _, _, _, _ := s.outageSnapshot(); tripped || outageActive {
+							if clash := s.ensureOrchestrator().ClashClient(); clash != nil {
+								s.evaluateOutageOnce(ctx, clash.ProbeDelay, clash.ProbeGroupDelay)
+							}
+						}
 						return
 					}
-					// When manually pinned, probe ONLY the single pinned node and auto-revert according to trigger.
+					// When manually pinned, probe the pinned member (prefer live scoped Clash API tag when DetourID is set).
 					pinned := s.store.Get(g.SelectedNodeID)
 					if pinned == nil {
 						_ = s.revertPinnedGroupToAuto(ctx, g.ID, "手动锁定节点已不存在")
@@ -227,7 +285,8 @@ func (s *Server) maintainHealth(ctx context.Context) {
 					}
 					trigger := effectiveGroupFailoverTrigger(g)
 					highLatMS := effectiveGroupHighLatencyMS(g, v)
-					if lat, pErr := s.probe(ctx, pinned, v.URL); pErr == nil && lat > 0 {
+					lat, pErr := s.probeGroupMemberSmart(ctx, g, pinned, v.URL)
+					if pErr == nil && lat > 0 {
 						if trigger == "unavailable_only" || lat < highLatMS {
 							return
 						}
@@ -237,7 +296,7 @@ func (s *Server) maintainHealth(ctx context.Context) {
 					_ = s.revertPinnedGroupToAuto(ctx, g.ID, "不可达")
 					return
 				}
-				if !v.Failover && !effectiveGroupAutoFailover(g, false) {
+				if !effectiveGroupAutoFailover(g, v.Failover) {
 					return
 				}
 				_, _, _, _ = s.probeAndReorderGroup(ctx, activeGroupID, "urltest", "", v, false)
@@ -299,6 +358,32 @@ func (s *Server) maintainHealth(ctx context.Context) {
 	}
 }
 
+func (s *Server) probeGroupMemberSmart(ctx context.Context, g storage.Group, node *config.Node, testURL string) (int64, error) {
+	if node == nil {
+		return 0, fmt.Errorf("nil node")
+	}
+	orch := s.ensureOrchestrator()
+	tag := sbcfg.NodeTag(node.ID)
+	if strings.TrimSpace(g.DetourID) != "" {
+		scoped := sbcfg.GroupScopedNodeTag(node.ID, g.ID)
+		if orch.HasLoadedTag(scoped) {
+			tag = scoped
+		}
+	}
+	if orch.HasLoadedTag(tag) {
+		d, err := orch.ProbeProxyDelay(ctx, tag, testURL, 5000)
+		if err == nil && d > 0 {
+			_ = s.store.UpdateLatency(node.ID, d)
+			return int64(d), nil
+		}
+		if err != nil {
+			_ = s.store.UpdateLatency(node.ID, -1)
+			return 0, err
+		}
+	}
+	return s.probe(ctx, node, testURL)
+}
+
 func (s *Server) refreshListenerHealth(ctx context.Context, v HealthSettings) error {
 	listeners := s.store.ListListeners()
 	var needed []*config.Node
@@ -341,25 +426,62 @@ func (s *Server) refreshListenerHealth(ctx context.Context, v HealthSettings) er
 	return nil
 }
 
+func outageBackoffDuration(attempt int, androidMode bool) time.Duration {
+	switch {
+	case attempt <= 1:
+		return 30 * time.Second
+	case attempt == 2:
+		return 60 * time.Second
+	default:
+		if androidMode {
+			return 180 * time.Second
+		}
+		return 120 * time.Second
+	}
+}
+
 func (s *Server) setKillSwitchBaseline(activeTag string) {
 	s.ksMu.Lock()
 	defer s.ksMu.Unlock()
-	if activeTag != "" && activeTag != sbcfg.BlockOutboundTag {
+	if activeTag != "" && activeTag != sbcfg.BlockOutboundTag && activeTag != "direct" {
 		s.intendedActiveTag = activeTag
 	}
 	s.killSwitchTripped = false
+	s.outageActive = false
+	s.outageAllTimedOut = false
 	s.killSwitchFailures = 0
+	s.recoveryAttempt = 0
+	s.nextRecoveryProbeAt = time.Time{}
 	s.killSwitchReason = ""
 }
 
 func (s *Server) setKillSwitchTripped(intendedTag, reason string) {
 	s.ksMu.Lock()
 	defer s.ksMu.Unlock()
-	if intendedTag != "" && intendedTag != sbcfg.BlockOutboundTag {
+	if intendedTag != "" && intendedTag != sbcfg.BlockOutboundTag && intendedTag != "direct" {
 		s.intendedActiveTag = intendedTag
 	}
 	s.killSwitchTripped = true
+	s.outageActive = true
 	s.killSwitchReason = reason
+}
+
+func (s *Server) recordOutageBackoff(intendedTag, reason string, tripped, allTimedOut bool) (attempt int, nextAt time.Time) {
+	s.ksMu.Lock()
+	defer s.ksMu.Unlock()
+	if intendedTag != "" && intendedTag != sbcfg.BlockOutboundTag && intendedTag != "direct" {
+		s.intendedActiveTag = intendedTag
+	}
+	s.outageActive = true
+	s.outageAllTimedOut = allTimedOut
+	s.killSwitchTripped = tripped
+	s.killSwitchReason = reason
+	s.recoveryAttempt++
+	attempt = s.recoveryAttempt
+	delay := outageBackoffDuration(attempt, s.isAndroidPowerMode())
+	nextAt = time.Now().Add(delay)
+	s.nextRecoveryProbeAt = nextAt
+	return attempt, nextAt
 }
 
 func (s *Server) clearKillSwitch() {
@@ -367,7 +489,11 @@ func (s *Server) clearKillSwitch() {
 	defer s.ksMu.Unlock()
 	s.intendedActiveTag = ""
 	s.killSwitchTripped = false
+	s.outageActive = false
+	s.outageAllTimedOut = false
 	s.killSwitchFailures = 0
+	s.recoveryAttempt = 0
+	s.nextRecoveryProbeAt = time.Time{}
 	s.killSwitchReason = ""
 }
 
@@ -377,16 +503,28 @@ func (s *Server) killSwitchSnapshot() (bool, string, string) {
 	return s.killSwitchTripped, s.killSwitchReason, s.intendedActiveTag
 }
 
+func (s *Server) outageSnapshot() (tripped, outageActive, allTimedOut bool, reason, intendedTag string, attempt int, nextProbeAt time.Time) {
+	s.ksMu.RLock()
+	defer s.ksMu.RUnlock()
+	return s.killSwitchTripped, s.outageActive, s.outageAllTimedOut, s.killSwitchReason, s.intendedActiveTag, s.recoveryAttempt, s.nextRecoveryProbeAt
+}
+
 func (s *Server) resetKillSwitchFailures() bool {
 	s.ksMu.Lock()
 	defer s.ksMu.Unlock()
-	wasTripped := s.killSwitchTripped
+	wasOutage := s.killSwitchTripped || s.outageActive
 	s.killSwitchFailures = 0
-	if wasTripped {
+	s.recoveryAttempt = 0
+	s.nextRecoveryProbeAt = time.Time{}
+	s.outageActive = false
+	s.outageAllTimedOut = false
+	if s.killSwitchTripped {
 		s.killSwitchTripped = false
 		s.killSwitchReason = ""
+	} else if wasOutage {
+		s.killSwitchReason = ""
 	}
-	return wasTripped
+	return wasOutage
 }
 
 func (s *Server) incrementKillSwitchFailures() int {
@@ -400,41 +538,67 @@ func (s *Server) maintainKillSwitch(ctx context.Context) {
 	orch := s.ensureOrchestrator()
 	st := orch.Status()
 	androidPassive := s.isAndroidPowerMode()
+	now := time.Now()
 
-	// Adaptive battery-friendly probing:
-	// - Android: passive event-driven when healthy (0 active HTTPS wakeups while idle/screen-off;
-	//   still checks unexpected core exit immediately, and probes every 30s while tripped/recovering).
-	// - Desktop: probe every 60s when healthy, every 15s after failure or while tripped.
+	// Adaptive battery-friendly probing with guaranteed all-timeout recovery:
+	// - When in outage/tripped state (all nodes timed out): ALWAYS probe on the exponential backoff schedule
+	//   (30s -> 60s -> 120s desktop / 180s Android), bypassing sing-box urltest idle_timeout sleep!
+	// - When a first failure just occurred: fast 15s secondary confirmation.
+	// - When healthy: Android stays passive (0 idle wakeups); Desktop probes every 60s.
 	s.ksMu.Lock()
-	trippedOrFailing := s.killSwitchFailures > 0 || s.killSwitchTripped
-	if androidPassive && st.Running && !trippedOrFailing {
-		s.ksMu.Unlock()
-		return
-	}
-	interval := 60 * time.Second
-	if trippedOrFailing {
+	inOutage := s.outageActive || s.killSwitchTripped
+	failing := s.killSwitchFailures > 0
+	if inOutage {
+		if st.Running && !s.nextRecoveryProbeAt.IsZero() && now.Before(s.nextRecoveryProbeAt) {
+			s.ksMu.Unlock()
+			return
+		}
+	} else if failing {
+		interval := 15 * time.Second
 		if androidPassive {
-			interval = 30 * time.Second
-		} else {
-			interval = 15 * time.Second
+			interval = 20 * time.Second
+		}
+		if st.Running && !s.lastKillSwitchCheck.IsZero() && now.Sub(s.lastKillSwitchCheck) < interval {
+			s.ksMu.Unlock()
+			return
+		}
+	} else {
+		if androidPassive && st.Running {
+			s.ksMu.Unlock()
+			return
+		}
+		if st.Running && !s.lastKillSwitchCheck.IsZero() && now.Sub(s.lastKillSwitchCheck) < 60*time.Second {
+			s.ksMu.Unlock()
+			return
 		}
 	}
-	if st.Running && !s.lastKillSwitchCheck.IsZero() && time.Since(s.lastKillSwitchCheck) < interval {
-		s.ksMu.Unlock()
-		return
-	}
-	s.lastKillSwitchCheck = time.Now()
+	s.lastKillSwitchCheck = now
 	s.ksMu.Unlock()
 
 	clash := orch.ClashClient()
 	var probeFn func(context.Context, string, string, int) (int, error)
+	var groupProbeFn func(context.Context, string, string, int) (map[string]int, error)
 	if clash != nil {
 		probeFn = clash.ProbeDelay
+		groupProbeFn = clash.ProbeGroupDelay
 	}
-	s.evaluateKillSwitchOnce(ctx, probeFn)
+	s.evaluateOutageOnce(ctx, probeFn, groupProbeFn)
 }
 
 func (s *Server) evaluateKillSwitchOnce(ctx context.Context, probeDelay func(context.Context, string, string, int) (int, error)) {
+	var groupProbeFn func(context.Context, string, string, int) (map[string]int, error)
+	if clash := s.ensureOrchestrator().ClashClient(); clash != nil && probeDelay != nil {
+		// Keep tests that inject a custom stub probeDelay isolated from real Clash API calls.
+		groupProbeFn = nil
+	}
+	s.evaluateOutageOnce(ctx, probeDelay, groupProbeFn)
+}
+
+func (s *Server) evaluateOutageOnce(
+	ctx context.Context,
+	probeDelay func(context.Context, string, string, int) (int, error),
+	probeGroupDelay func(context.Context, string, string, int) (map[string]int, error),
+) {
 	profile, err := s.routingProfile()
 	if err != nil {
 		return
@@ -448,9 +612,10 @@ func (s *Server) evaluateKillSwitchOnce(ctx context.Context, probeDelay func(con
 
 	orch := s.ensureOrchestrator()
 	st := orch.Status()
+	outagePol := profile.EffectiveOutagePolicy()
 
-	if !wantRunning || profile.Mode == "direct" || !profile.KillSwitchEnabled() {
-		if tripped, _, intended := s.killSwitchSnapshot(); tripped {
+	if !wantRunning || profile.Mode == "direct" {
+		if tripped, outageActive, _, _, intended, _, _ := s.outageSnapshot(); tripped || outageActive {
 			if wantRunning && st.Running && intended != "" {
 				_ = orch.HotSwitch(ctx, "proxy", intended)
 				orch.RestoreAllLBShards(ctx)
@@ -467,8 +632,8 @@ func (s *Server) evaluateKillSwitchOnce(ctx context.Context, probeDelay func(con
 			_, recErr = s.reconcileRuntime(ctx, activeNodeID, activeGroupID, tunEnabled)
 		}
 		s.opMu.Unlock()
-		if recErr != nil {
-			s.setKillSwitchTripped("", "代理核心异常退出，Kill Switch 已激活防直连保护")
+		if recErr != nil && outagePol == "kill_switch" {
+			s.recordOutageBackoff("", "代理核心异常退出，Kill Switch 已激活防直连保护", true, false)
 			orch.AppendLog("system", "error", "Kill Switch active after unexpected core exit: "+recErr.Error())
 		}
 		return
@@ -476,59 +641,235 @@ func (s *Server) evaluateKillSwitchOnce(ctx context.Context, probeDelay func(con
 
 	_, _, intended := s.killSwitchSnapshot()
 	probeTag := intended
-	if probeTag == "" && st.ActiveTag != sbcfg.BlockOutboundTag {
+	if probeTag == "" && st.ActiveTag != sbcfg.BlockOutboundTag && st.ActiveTag != "direct" {
 		probeTag = st.ActiveTag
 	}
-	if probeTag == "" || probeTag == sbcfg.BlockOutboundTag {
-		if st.ActiveTag == sbcfg.BlockOutboundTag {
-			s.setKillSwitchTripped("", "无可用代理出站，Kill Switch 已阻断代理流量防止直连泄漏")
+	if probeTag == "" || probeTag == sbcfg.BlockOutboundTag || probeTag == "direct" {
+		if st.ActiveTag == sbcfg.BlockOutboundTag && outagePol == "kill_switch" {
+			s.recordOutageBackoff("", "无可用代理出站，Kill Switch 已阻断代理流量防止直连泄漏", true, true)
 		}
 		return
 	}
-	if probeDelay == nil {
+	if probeDelay == nil && probeGroupDelay == nil {
 		return
 	}
 
 	hs, _ := s.healthSettings()
-	testURL := hs.URL
-	if stringsTrim(testURL) == "" {
+	testURL := stringsTrim(hs.URL)
+	if testURL == "" {
 		testURL = defaultProbeURL
 	}
-	delay, probeErr := probeDelay(ctx, probeTag, testURL, 5000)
-	if probeErr == nil && delay > 0 {
-		if s.resetKillSwitchFailures() {
+
+	restoreHealthy := func(detailTag string, delay int) {
+		wasOutage := s.resetKillSwitchFailures()
+		needSwitch := wasOutage || st.ActiveTag == sbcfg.BlockOutboundTag || (st.ActiveTag == "direct" && probeTag != "direct")
+		if needSwitch {
 			if err := orch.HotSwitch(ctx, "proxy", probeTag); err == nil {
 				orch.RestoreAllLBShards(ctx)
 				s.setKillSwitchBaseline(probeTag)
-				orch.AppendLog("system", "info", fmt.Sprintf("Kill Switch 已恢复：主代理已切回 %s (%dms)", probeTag, delay))
+				orch.AppendLog("system", "info", fmt.Sprintf("代理连接已自动恢复：主代理已切回 %s（可用节点 %s，%dms）", probeTag, detailTag, delay))
 			}
 		}
-		return
 	}
 
-	// If the failing active target is a urltest/failover group with a manual pin, immediately
-	// auto-revert back to group-<id>-auto before tripping Kill Switch so healthy peers take over.
-	if activeGroupID != "" && s.revertPinnedGroupToAuto(ctx, activeGroupID, "Kill Switch 探测到手动锁定节点不可达") {
-		return
+	// Stage 1: Full-group aware probe BEFORE tripping any outage policy (eliminates urltest/Kill Switch deadlock).
+	var activeGroup *storage.Group
+	if activeGroupID != "" && s.store != nil {
+		if groups, gErr := s.store.ListGroups(); gErr == nil {
+			for i := range groups {
+				if groups[i].ID == activeGroupID {
+					cp := groups[i]
+					activeGroup = &cp
+					break
+				}
+			}
+		}
 	}
 
+	allGroupTimedOut := false
+	if activeGroup != nil {
+		strat := storage.CanonicalGroupStrategy(activeGroup.Strategy)
+		switch strat {
+		case "urltest", "failover":
+			if activeGroup.ManualPin && strings.TrimSpace(activeGroup.SelectedNodeID) != "" && probeDelay != nil {
+				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+					restoreHealthy(probeTag, delay)
+					return
+				}
+				// Pinned node failed: immediately revert to auto group and test ALL peers in the same pass.
+				_ = s.revertPinnedGroupToAuto(ctx, activeGroup.ID, "探测到手动锁定节点不可达")
+			}
+			autoTag := sbcfg.GroupAutoTag(activeGroup.ID)
+			if probeGroupDelay != nil && orch.HasLoadedTag(autoTag) {
+				delays, gErr := probeGroupDelay(ctx, autoTag, testURL, 5000)
+				if gErr == nil {
+					if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
+						restoreHealthy(bestTag, bestDelay)
+						return
+					}
+				}
+				allGroupTimedOut = true
+			} else if probeDelay != nil {
+				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+					restoreHealthy(probeTag, delay)
+					return
+				}
+				allGroupTimedOut = true
+			}
+		case "selector":
+			if probeDelay != nil {
+				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+					restoreHealthy(probeTag, delay)
+					return
+				}
+				if effectiveGroupAutoFailover(*activeGroup, hs.Failover) && len(activeGroup.NodeIDs) > 1 {
+					if bestNodeID, bestTag, bestDelay := s.findHealthySelectorPeer(ctx, *activeGroup, testURL, probeDelay); bestDelay > 0 {
+						_ = s.store.SetGroupSelection(activeGroup.ID, bestNodeID, false)
+						_ = orch.HotSwitch(ctx, sbcfg.GroupTag(activeGroup.ID), bestTag)
+						orch.AppendLog("system", "warn", fmt.Sprintf("策略组「%s」主节点不可达，已自动故障切换至 %s (%dms)", activeGroup.Name, bestTag, bestDelay))
+						restoreHealthy(bestTag, bestDelay)
+						return
+					}
+					allGroupTimedOut = true
+				}
+			}
+		default: // loadbalance
+			if probeGroupDelay != nil && orch.HasLoadedTag(sbcfg.GroupTag(activeGroup.ID)) {
+				delays, gErr := probeGroupDelay(ctx, sbcfg.GroupTag(activeGroup.ID), testURL, 5000)
+				if gErr == nil {
+					if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
+						restoreHealthy(bestTag, bestDelay)
+						return
+					}
+				}
+				allGroupTimedOut = true
+			} else if probeDelay != nil {
+				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+					restoreHealthy(probeTag, delay)
+					return
+				}
+				allGroupTimedOut = true
+			}
+		}
+	} else if probeDelay != nil {
+		if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+			restoreHealthy(probeTag, delay)
+			return
+		}
+	}
+
+	// Stage 2: Confirmed failure -> fast double-check on first miss, then apply OutagePolicy + exponential backoff auto-recovery.
 	failures := s.incrementKillSwitchFailures()
 	if failures < 2 {
 		return
 	}
 
-	if tripped, _, _ := s.killSwitchSnapshot(); !tripped {
-		reason := fmt.Sprintf("当前代理出站 (%s) 连续探测不可达，已自动断网阻断代理流量防止直连泄漏", probeTag)
-		s.setKillSwitchTripped(probeTag, reason)
-		orch.AppendLog("system", "error", reason)
-		_ = orch.HotSwitch(ctx, "proxy", sbcfg.BlockOutboundTag)
-		if strings.HasPrefix(probeTag, "group-") {
-			orch.SetLBShardsBlocked(ctx, strings.TrimPrefix(probeTag, "group-"), true)
+	switch outagePol {
+	case "kill_switch":
+		wasTripped, _, _ := s.killSwitchSnapshot()
+		reason := fmt.Sprintf("当前代理出站 (%s) 全部节点连续探测不可达，Kill Switch 已阻断代理流量并持续后台自动复测", probeTag)
+		attempt, nextAt := s.recordOutageBackoff(probeTag, reason, true, allGroupTimedOut)
+		if !wasTripped {
+			orch.AppendLog("system", "error", fmt.Sprintf("%s（第 %d 次复测将于 %ds 后执行）", reason, attempt, int(time.Until(nextAt).Seconds())))
+			_ = orch.HotSwitch(ctx, "proxy", sbcfg.BlockOutboundTag)
+			if strings.HasPrefix(probeTag, "group-") {
+				orch.SetLBShardsBlocked(ctx, strings.TrimPrefix(probeTag, "group-"), true)
+			}
+			if clash := orch.ClashClient(); clash != nil {
+				_ = clash.CloseAllConnections(ctx)
+			}
+		} else {
+			orch.AppendLog("system", "warn", fmt.Sprintf("全组自动复测第 %d 次仍全部超时，将在 %ds 后继续探测恢复", attempt, int(time.Until(nextAt).Seconds())))
 		}
-		if clash := orch.ClashClient(); clash != nil {
-			_ = clash.CloseAllConnections(ctx)
+	case "direct_fallback":
+		_, wasOutage, _, _, _, _, _ := s.outageSnapshot()
+		reason := fmt.Sprintf("当前代理出站 (%s) 全部节点不可达，已按兜底策略临时回落直连，后台持续自动复测恢复中", probeTag)
+		attempt, nextAt := s.recordOutageBackoff(probeTag, reason, false, allGroupTimedOut)
+		if st.ActiveTag != "direct" {
+			_ = orch.HotSwitch(ctx, "proxy", "direct")
+			orch.RestoreAllLBShards(ctx)
+		}
+		if !wasOutage {
+			orch.AppendLog("system", "warn", fmt.Sprintf("%s（下次复测：%ds 后）", reason, int(time.Until(nextAt).Seconds())))
+		} else {
+			orch.AppendLog("system", "warn", fmt.Sprintf("直连兜底中：第 %d 次全组自动复测仍超时，%ds 后重试", attempt, int(time.Until(nextAt).Seconds())))
+		}
+	default: // "keep_retrying"
+		wasTripped, wasOutage, _, _, _, _, _ := s.outageSnapshot()
+		reason := fmt.Sprintf("当前代理出站 (%s) 全部节点不可达，保持当前策略组重试并由后台持续自动复测", probeTag)
+		attempt, nextAt := s.recordOutageBackoff(probeTag, reason, false, allGroupTimedOut)
+		if wasTripped || st.ActiveTag == sbcfg.BlockOutboundTag {
+			_ = orch.HotSwitch(ctx, "proxy", probeTag)
+			orch.RestoreAllLBShards(ctx)
+		}
+		if !wasOutage {
+			orch.AppendLog("system", "warn", fmt.Sprintf("%s（下次复测：%ds 后）", reason, int(time.Until(nextAt).Seconds())))
+		} else {
+			orch.AppendLog("system", "warn", fmt.Sprintf("持续重试中：第 %d 次全组自动复测仍超时，%ds 后重试", attempt, int(time.Until(nextAt).Seconds())))
 		}
 	}
+}
+
+func (s *Server) findHealthySelectorPeer(
+	ctx context.Context,
+	g storage.Group,
+	testURL string,
+	probeDelay func(context.Context, string, string, int) (int, error),
+) (bestNodeID, bestTag string, bestDelay int) {
+	if probeDelay == nil || len(g.NodeIDs) == 0 {
+		return "", "", 0
+	}
+	orch := s.ensureOrchestrator()
+	type candidate struct {
+		nodeID string
+		tag    string
+	}
+	cands := make([]candidate, 0, len(g.NodeIDs))
+	for _, nid := range g.NodeIDs {
+		tag := sbcfg.NodeTag(nid)
+		if strings.TrimSpace(g.DetourID) != "" {
+			scoped := sbcfg.GroupScopedNodeTag(nid, g.ID)
+			if orch.HasLoadedTag(scoped) {
+				tag = scoped
+			}
+		}
+		if !orch.HasLoadedTag(tag) {
+			continue
+		}
+		cands = append(cands, candidate{nodeID: nid, tag: tag})
+	}
+	if len(cands) == 0 {
+		return "", "", 0
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for _, c := range cands {
+		wg.Add(1)
+		go func(cand candidate) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			d, err := probeDelay(ctx, cand.tag, testURL, 4500)
+			if err == nil && d > 0 {
+				if s.store != nil {
+					_ = s.store.UpdateLatency(cand.nodeID, d)
+				}
+				mu.Lock()
+				if bestDelay == 0 || d < bestDelay {
+					bestDelay = d
+					bestNodeID = cand.nodeID
+					bestTag = cand.tag
+				}
+				mu.Unlock()
+			} else if s.store != nil {
+				_ = s.store.UpdateLatency(cand.nodeID, -1)
+			}
+		}(c)
+	}
+	wg.Wait()
+	return bestNodeID, bestTag, bestDelay
 }
 
 func (s *Server) revertPinnedGroupToAuto(ctx context.Context, groupID, reason string) bool {
@@ -560,21 +901,71 @@ func (s *Server) revertPinnedGroupToAuto(ctx context.Context, groupID, reason st
 	return false
 }
 
-// handleOutboundFailureEvent reacts to real-time sing-box outbound dial/timeout/EOF log bursts.
-// Zero idle overhead: only probes a single node when it records >=2 failures within 10s AND is
-// currently pinned/active in a failover-capable group; on confirmed timeout, marks node red (-1)
-// and immediately switches back to auto mode.
-func (s *Server) handleOutboundFailureEvent(outboundTag, _ string) {
+func (s *Server) tryClaimGroupFastProbe(groupID string, cooldown time.Duration) bool {
+	now := time.Now()
+	s.failMu.Lock()
+	defer s.failMu.Unlock()
+	if s.groupFastProbeAt == nil {
+		s.groupFastProbeAt = map[string]time.Time{}
+	}
+	if len(s.groupFastProbeAt) > 128 {
+		cutoff := now.Add(-5 * time.Minute)
+		for k, ts := range s.groupFastProbeAt {
+			if ts.Before(cutoff) {
+				delete(s.groupFastProbeAt, k)
+			}
+		}
+	}
+	if last, ok := s.groupFastProbeAt[groupID]; ok && now.Sub(last) < cooldown {
+		return false
+	}
+	s.groupFastProbeAt[groupID] = now
+	return true
+}
+
+// handleOutboundFailureEvent reacts to real-time sing-box outbound/endpoint/urltest dial/timeout log bursts.
+// Supports unpinned urltest/failover groups (immediate Clash API /group/<autoTag>/delay full-group reprobe),
+// pinned groups, selector failover groups, detour-scoped tags (--via-<groupID>), and single nodes.
+func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 	if s.store == nil {
 		return
 	}
-	nodeID := strings.TrimPrefix(strings.TrimSpace(outboundTag), "node-")
-	if idx := strings.Index(nodeID, "--via-"); idx > 0 {
-		nodeID = nodeID[:idx]
+	rawTag := strings.TrimSpace(outboundTag)
+	if rawTag == "" {
+		return
 	}
+	hs, _ := s.healthSettings()
+	testURL := stringsTrim(hs.URL)
+	if testURL == "" {
+		testURL = defaultProbeURL
+	}
+	orch := s.ensureOrchestrator()
+
+	// Fast path 1: sing-box logged a direct urltest group failure (e.g. outbound/urltest[group-xxx-auto]: context deadline exceeded).
+	if strings.HasPrefix(rawTag, "group-") && strings.HasSuffix(rawTag, "-auto") {
+		groupID := strings.TrimSuffix(strings.TrimPrefix(rawTag, "group-"), "-auto")
+		if groupID == "" || !s.tryClaimGroupFastProbe(groupID, 10*time.Second) {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+		defer cancel()
+		if delays, err := orch.ProbeGroupDelay(probeCtx, rawTag, testURL, 4500); err == nil {
+			if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
+				orch.AppendLog("system", "info", fmt.Sprintf("检测到策略组超时，已立即并发快测切换至可用节点 %s (%dms)", bestTag, bestDelay))
+				return
+			}
+		}
+		if clash := orch.ClashClient(); clash != nil {
+			s.evaluateOutageOnce(probeCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+		}
+		return
+	}
+
+	nodeID := baseNodeIDFromTag(rawTag)
 	if nodeID == "" {
 		return
 	}
+	isDeadlineTimeout := strings.Contains(strings.ToLower(errLine), "context deadline exceeded")
 
 	now := time.Now()
 	s.failMu.Lock()
@@ -584,7 +975,6 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, _ string) {
 	if s.nodeFastProbeAt == nil {
 		s.nodeFastProbeAt = map[string]time.Time{}
 	}
-	// Periodically prune stale entries so long-running router daemons never accumulate deleted node IDs.
 	if len(s.nodeFailTimes) > 256 {
 		cutoff := now.Add(-5 * time.Minute)
 		for k, times := range s.nodeFailTimes {
@@ -601,124 +991,155 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, _ string) {
 			}
 		}
 	}
-	windowStart := now.Add(-10 * time.Second)
+	windowStart := now.Add(-15 * time.Second)
 	var recent []time.Time
-	for _, ts := range s.nodeFailTimes[nodeID] {
+	for _, ts := range s.nodeFailTimes[rawTag] {
 		if ts.After(windowStart) {
 			recent = append(recent, ts)
 		}
 	}
 	recent = append(recent, now)
-	s.nodeFailTimes[nodeID] = recent
-	if len(recent) < 2 {
+	s.nodeFailTimes[rawTag] = recent
+	threshold := 2
+	if isDeadlineTimeout {
+		// With bounded 5s connect_timeout, a single context deadline exceeded already confirms a stalled dial.
+		threshold = 1
+	}
+	if len(recent) < threshold {
 		s.failMu.Unlock()
 		return
 	}
-	if lastProbe, ok := s.nodeFastProbeAt[nodeID]; ok && now.Sub(lastProbe) < 15*time.Second {
+	if lastProbe, ok := s.nodeFastProbeAt[rawTag]; ok && now.Sub(lastProbe) < 12*time.Second {
 		s.failMu.Unlock()
 		return
 	}
-	s.nodeFastProbeAt[nodeID] = now
-	s.nodeFailTimes[nodeID] = nil
+	s.nodeFastProbeAt[rawTag] = now
+	s.nodeFailTimes[rawTag] = nil
 	s.failMu.Unlock()
 
 	groups, err := s.store.ListGroups()
 	if err != nil {
 		return
 	}
-	hs, _ := s.healthSettings()
+	rs := s.runtimeState()
+
+	var unpinnedAutoGroups []storage.Group
 	var pinnedAutoGroups []storage.Group
 	var failoverSelectorGroups []storage.Group
 	for _, g := range groups {
 		strat := storage.CanonicalGroupStrategy(g.Strategy)
 		if (strat == "urltest" || strat == "failover") && g.ManualPin && g.SelectedNodeID == nodeID {
 			pinnedAutoGroups = append(pinnedAutoGroups, g)
+		} else if (strat == "urltest" || strat == "failover") && !g.ManualPin {
+			for _, mid := range g.NodeIDs {
+				if mid == nodeID {
+					unpinnedAutoGroups = append(unpinnedAutoGroups, g)
+					break
+				}
+			}
 		} else if strat == "selector" && g.SelectedNodeID == nodeID && effectiveGroupAutoFailover(g, hs.Failover) {
 			failoverSelectorGroups = append(failoverSelectorGroups, g)
 		}
 	}
 
-	passiveKillSwitch := false
-	if s.isAndroidPowerMode() {
-		if profile, pErr := s.routingProfile(); pErr == nil && profile.KillSwitchEnabled() && profile.Mode != "direct" {
-			rs := s.runtimeState()
-			activeNodeID := rs.activeNodeID
-			activeGroupID := rs.activeGroupID
-			wantRunning := rs.wantRunning
-			if wantRunning {
-				if activeGroupID == "" && activeNodeID == nodeID {
-					passiveKillSwitch = true
-				} else if activeGroupID != "" {
-					for _, g := range groups {
-						if g.ID == activeGroupID {
-							for _, mid := range g.NodeIDs {
-								if mid == nodeID {
-									passiveKillSwitch = true
-									break
-								}
-							}
-							break
-						}
-					}
+	isActiveSingleNode := rs.wantRunning && rs.activeGroupID == "" && rs.activeNodeID == nodeID
+	if len(unpinnedAutoGroups) == 0 && len(pinnedAutoGroups) == 0 && len(failoverSelectorGroups) == 0 && !isActiveSingleNode {
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+
+	// Fast path 2: unpinned urltest/failover groups immediately re-probe ALL peers via Clash API /group/<autoTag>/delay.
+	allTimedOutTriggered := false
+	for _, g := range unpinnedAutoGroups {
+		if !s.tryClaimGroupFastProbe(g.ID, 10*time.Second) {
+			continue
+		}
+		autoTag := sbcfg.GroupAutoTag(g.ID)
+		if orch.HasLoadedTag(autoTag) {
+			delays, gErr := orch.ProbeGroupDelay(probeCtx, autoTag, testURL, 4500)
+			if gErr == nil {
+				if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
+					orch.AppendLog("system", "info", fmt.Sprintf("节点 %s 拨号超时，策略组「%s」已自动快测切换至 %s (%dms)", rawTag, g.Name, bestTag, bestDelay))
+					continue
 				}
+			}
+			_ = s.store.UpdateLatency(nodeID, -1)
+			if g.ID == rs.activeGroupID {
+				allTimedOutTriggered = true
 			}
 		}
 	}
-
-	if len(pinnedAutoGroups) == 0 && len(failoverSelectorGroups) == 0 && !passiveKillSwitch {
+	if allTimedOutTriggered {
+		if clash := orch.ClashClient(); clash != nil {
+			s.evaluateOutageOnce(probeCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+		}
 		return
 	}
 
-	node := s.store.Get(nodeID)
-	if node == nil {
+	if len(pinnedAutoGroups) == 0 && len(failoverSelectorGroups) == 0 && !isActiveSingleNode {
 		return
 	}
-	probeCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	testURL := stringsTrim(hs.URL)
-	if testURL == "" {
-		testURL = defaultProbeURL
-	}
-	localDNS, androidMode, protectPath := s.probeEnvOptions()
-	allNodes := s.store.List()
-	results := s.ensureOrchestrator().ProbeNodesWithOptions(probeCtx, []*config.Node{node}, orchestrator.ProbeOptions{
-		Mode:        "urltest",
-		TestURL:     testURL,
-		LocalDNS:    localDNS,
-		AndroidMode: androidMode,
-		ProtectPath: protectPath,
-		Timeout:     5 * time.Second,
-		AllNodes:    allNodes,
-		AllGroups:   groups,
-	})
-	res, ok := results[nodeID]
+
+	// Probe the exact failing outbound tag via live Clash API first (preserves --via-<groupID> detour chains!);
+	// fall back to ephemeral ProbeNodesWithOptions when core is not running or tag isn't loaded.
 	unreachable := true
-	if ok && res.Error == "" && res.LatencyMS > 0 {
-		unreachable = false
-		_ = s.store.UpdateLatency(nodeID, int(res.LatencyMS))
-	} else {
-		_ = s.store.UpdateLatency(nodeID, -1)
+	var measuredMS int64
+	if orch.HasLoadedTag(rawTag) {
+		if d, pErr := orch.ProbeProxyDelay(probeCtx, rawTag, testURL, 5000); pErr == nil && d > 0 {
+			unreachable = false
+			measuredMS = int64(d)
+			_ = s.store.UpdateLatency(nodeID, d)
+		} else {
+			_ = s.store.UpdateLatency(nodeID, -1)
+		}
+	} else if node := s.store.Get(nodeID); node != nil {
+		localDNS, androidMode, protectPath := s.probeEnvOptions()
+		allNodes := s.store.List()
+		results := orch.ProbeNodesWithOptions(probeCtx, []*config.Node{node}, orchestrator.ProbeOptions{
+			Mode:        "urltest",
+			TestURL:     testURL,
+			LocalDNS:    localDNS,
+			AndroidMode: androidMode,
+			ProtectPath: protectPath,
+			Timeout:     5 * time.Second,
+			AllNodes:    allNodes,
+			AllGroups:   groups,
+		})
+		if res, ok := results[nodeID]; ok && res.Error == "" && res.LatencyMS > 0 {
+			unreachable = false
+			measuredMS = res.LatencyMS
+			_ = s.store.UpdateLatency(nodeID, int(res.LatencyMS))
+		} else {
+			_ = s.store.UpdateLatency(nodeID, -1)
+		}
 	}
 
 	reverted := false
 	for _, g := range pinnedAutoGroups {
 		trigger := effectiveGroupFailoverTrigger(g)
 		highLatMS := effectiveGroupHighLatencyMS(g, hs)
-		if !unreachable && (trigger == "unavailable_only" || res.LatencyMS < highLatMS) {
+		if !unreachable && (trigger == "unavailable_only" || measuredMS < highLatMS) {
 			continue
 		}
 		reason := "连续报错且快速复测不可达"
 		if !unreachable {
-			reason = fmt.Sprintf("连续报错且延迟过高 (%dms ≥ %dms)", res.LatencyMS, highLatMS)
+			reason = fmt.Sprintf("连续报错且延迟过高 (%dms ≥ %dms)", measuredMS, highLatMS)
 		}
 		if s.revertPinnedGroupToAuto(probeCtx, g.ID, reason) {
 			reverted = true
+			if autoTag := sbcfg.GroupAutoTag(g.ID); orch.HasLoadedTag(autoTag) {
+				if delays, gErr := orch.ProbeGroupDelay(probeCtx, autoTag, testURL, 4500); gErr == nil {
+					_, _ = s.persistGroupDelayResults(delays)
+				}
+			}
 		}
 	}
 	for _, g := range failoverSelectorGroups {
 		trigger := effectiveGroupFailoverTrigger(g)
 		highLatMS := effectiveGroupHighLatencyMS(g, hs)
-		if !unreachable && (trigger == "unavailable_only" || res.LatencyMS < highLatMS) {
+		if !unreachable && (trigger == "unavailable_only" || measuredMS < highLatMS) {
 			continue
 		}
 		_, _, sw, _ := s.probeAndReorderGroup(probeCtx, g.ID, "urltest", "", hs, false)
@@ -726,9 +1147,9 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, _ string) {
 			reverted = true
 		}
 	}
-	if passiveKillSwitch && unreachable && !reverted {
-		if clash := s.ensureOrchestrator().ClashClient(); clash != nil {
-			s.evaluateKillSwitchOnce(probeCtx, clash.ProbeDelay)
+	if unreachable && !reverted {
+		if clash := orch.ClashClient(); clash != nil {
+			s.evaluateOutageOnce(probeCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
 		}
 	}
 }
