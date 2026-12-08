@@ -466,12 +466,13 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 				return nil, fmt.Errorf("missing Xray coprocessor loopback port for node %q", n.ID)
 			}
 			outbounds = append(outbounds, map[string]any{
-				"type":            "socks",
-				"tag":             tag,
-				"server":          "127.0.0.1",
-				"server_port":     bridgePort,
-				"version":         "5",
-				"connect_timeout": connectTimeoutStr,
+				"type":               "socks",
+				"tag":                tag,
+				"server":             "127.0.0.1",
+				"server_port":        bridgePort,
+				"version":            "5",
+				"connect_timeout":    connectTimeoutStr,
+				"inet4_bind_address": "127.0.0.1",
 			})
 			out.IncludedTags[tag] = true
 			selectableTags = append(selectableTags, tag)

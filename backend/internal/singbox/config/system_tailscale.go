@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -344,9 +345,16 @@ func parseTailscaleStatusJSON(raw string) (magicActive bool, domains []string, s
 	return magicActive, domains, subnets
 }
 
-func isZeroTierIfaceName(name string) bool {
+func isZeroTierIfaceName(name string, goos string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
-	return len(low) >= 3 && strings.HasPrefix(low, "zt")
+	if len(low) >= 3 && strings.HasPrefix(low, "zt") {
+		return true
+	}
+	// Modern ZeroTier on macOS uses kernel Fake Ethernet (fethXXXX) interfaces instead of zt*.
+	if goos == "darwin" && len(low) >= 5 && strings.HasPrefix(low, "feth") && low[4] >= '0' && low[4] <= '9' {
+		return true
+	}
+	return false
 }
 
 func detectSystemZeroTierHost() SystemZeroTierInfo {
@@ -357,22 +365,38 @@ func detectSystemZeroTierHost() SystemZeroTierInfo {
 	if len(probes) == 0 {
 		return SystemZeroTierInfo{}
 	}
-	info := analyzeSystemZeroTier(probes)
-	if !info.Detected || runtime.GOOS != "linux" {
+	info := analyzeSystemZeroTierForOS(probes, runtime.GOOS)
+	if !info.Detected {
 		return info
 	}
 	seen := map[string]bool{}
 	for _, s := range info.Subnets {
 		seen[s] = true
 	}
-	for _, iface := range info.Interfaces {
-		for _, family := range []string{"-4", "-6"} {
-			if out, err := runQuickCmdOutput(1000*time.Millisecond, "ip", family, "route", "show", "dev", iface); err == nil {
-				for _, cidr := range parseInterfaceRouteSubnets(out) {
-					if !seen[cidr] {
-						seen[cidr] = true
-						info.Subnets = append(info.Subnets, cidr)
+	switch runtime.GOOS {
+	case "linux":
+		for _, iface := range info.Interfaces {
+			for _, family := range []string{"-4", "-6"} {
+				if out, err := runQuickCmdOutput(1000*time.Millisecond, "ip", family, "route", "show", "dev", iface); err == nil {
+					for _, cidr := range parseInterfaceRouteSubnets(out) {
+						if !seen[cidr] {
+							seen[cidr] = true
+							info.Subnets = append(info.Subnets, cidr)
+						}
 					}
+				}
+			}
+		}
+	case "darwin":
+		netstatBin := "/usr/sbin/netstat"
+		if _, err := os.Stat(netstatBin); err != nil {
+			netstatBin = "netstat"
+		}
+		if out, err := runQuickCmdOutput(1500*time.Millisecond, netstatBin, "-rn", "-f", "inet"); err == nil {
+			for _, cidr := range parseDarwinInterfaceRouteSubnets(out, info.Interfaces) {
+				if !seen[cidr] {
+					seen[cidr] = true
+					info.Subnets = append(info.Subnets, cidr)
 				}
 			}
 		}
@@ -382,17 +406,18 @@ func detectSystemZeroTierHost() SystemZeroTierInfo {
 }
 
 func analyzeSystemZeroTier(ifaces []ifaceProbe) SystemZeroTierInfo {
+	return analyzeSystemZeroTierForOS(ifaces, runtime.GOOS)
+}
+
+func analyzeSystemZeroTierForOS(ifaces []ifaceProbe, goos string) SystemZeroTierInfo {
 	var info SystemZeroTierInfo
 	seenIf := map[string]bool{}
 	seenSub := map[string]bool{}
 	for _, iface := range ifaces {
-		if !iface.Up || !isZeroTierIfaceName(iface.Name) {
+		if !iface.Up || !isZeroTierIfaceName(iface.Name, goos) {
 			continue
 		}
-		if !seenIf[iface.Name] {
-			seenIf[iface.Name] = true
-			info.Interfaces = append(info.Interfaces, iface.Name)
-		}
+		var validSubnets []string
 		for _, pfx := range iface.Prefixes {
 			if !pfx.IsValid() || pfx.Bits() == 0 {
 				continue
@@ -401,7 +426,18 @@ func analyzeSystemZeroTier(ifaces []ifaceProbe) SystemZeroTierInfo {
 			if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
 				continue
 			}
-			canon := pfx.Masked().String()
+			validSubnets = append(validSubnets, pfx.Masked().String())
+		}
+		// Require at least one valid non-link-local subnet on macOS feth* interfaces so
+		// unconfigured system/VM feth pairs do not trigger false ZeroTier detection.
+		if goos == "darwin" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(iface.Name)), "feth") && len(validSubnets) == 0 {
+			continue
+		}
+		if !seenIf[iface.Name] {
+			seenIf[iface.Name] = true
+			info.Interfaces = append(info.Interfaces, iface.Name)
+		}
+		for _, canon := range validSubnets {
 			if !seenSub[canon] {
 				seenSub[canon] = true
 				info.Subnets = append(info.Subnets, canon)
@@ -414,6 +450,80 @@ func analyzeSystemZeroTier(ifaces []ifaceProbe) SystemZeroTierInfo {
 		sort.Strings(info.Subnets)
 	}
 	return info
+}
+
+func parseBSDIPv4Destination(dest string) (netip.Prefix, bool) {
+	raw := strings.TrimSpace(dest)
+	if raw == "" || raw == "default" {
+		return netip.Prefix{}, false
+	}
+	ipPart := raw
+	explicitBits := -1
+	if slash := strings.IndexByte(raw, '/'); slash >= 0 {
+		ipPart = raw[:slash]
+		b, err := strconv.Atoi(raw[slash+1:])
+		if err != nil || b <= 0 || b > 32 {
+			return netip.Prefix{}, false
+		}
+		explicitBits = b
+	}
+	octets := strings.Split(ipPart, ".")
+	if len(octets) < 1 || len(octets) > 4 {
+		return netip.Prefix{}, false
+	}
+	defaultBits := len(octets) * 8
+	for len(octets) < 4 {
+		octets = append(octets, "0")
+	}
+	addr, err := netip.ParseAddr(strings.Join(octets, "."))
+	if err != nil || !addr.Is4() {
+		return netip.Prefix{}, false
+	}
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() || addr.String() == "255.255.255.255" {
+		return netip.Prefix{}, false
+	}
+	bits := defaultBits
+	if explicitBits > 0 {
+		bits = explicitBits
+	}
+	return netip.PrefixFrom(addr, bits).Masked(), true
+}
+
+func parseDarwinInterfaceRouteSubnets(raw string, targetIfaces []string) []string {
+	if len(targetIfaces) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(targetIfaces))
+	for _, iface := range targetIfaces {
+		want[strings.TrimSpace(iface)] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 4 {
+			continue
+		}
+		dest, flags, netif := fields[0], fields[2], fields[3]
+		if !want[netif] || !strings.Contains(flags, "U") {
+			continue
+		}
+		// Skip broadcast and ARP link-layer host entries.
+		if strings.ContainsAny(flags, "BL") {
+			continue
+		}
+		pfx, ok := parseBSDIPv4Destination(dest)
+		if !ok {
+			continue
+		}
+		canon := pfx.String()
+		if !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func parseInterfaceRouteSubnets(raw string) []string {

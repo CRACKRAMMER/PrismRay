@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import urllib.error
 import urllib.request
@@ -120,7 +121,8 @@ def build_desktop_singbox_wrapper(target: str, dest: Path) -> None:
     ext = spec['ext']
     dest.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env['CGO_ENABLED'] = '0'
+    # Enable CGO on native macOS runners so sing-box compiles darwin dnsinfo/systemconfig/keychain support.
+    env['CGO_ENABLED'] = '1' if (spec['goos'] == 'darwin' and sys.platform == 'darwin') else '0'
     env['GOOS'] = spec['goos']
     env['GOARCH'] = spec['goarch']
     cmd = [

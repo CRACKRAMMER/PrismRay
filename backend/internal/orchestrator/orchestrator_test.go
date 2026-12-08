@@ -15,7 +15,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -522,5 +524,55 @@ func TestOutboundFailureRegexAndTopologyMultiNIC(t *testing.T) {
 	fpIPs, _ := topologyFingerprint(inIPs, false)
 	if fp0 == fpIPs {
 		t.Fatal("expected ResolvedNodeIPs DDNS change to alter topologyFingerprint")
+	}
+}
+
+func TestSudoKillScriptPOSIXTreeAndOrphanMatch(t *testing.T) {
+	cfgPath := "/tmp/prismray test/sing-box.json"
+	script := buildSudoKillScript("-TERM", 4242, cfgPath)
+	if strings.Contains(script, "kill -TERM --") || strings.Contains(script, "kill -s TERM --") {
+		t.Fatalf("buildSudoKillScript must not pass GNU-only `--` to POSIX kill: %s", script)
+	}
+	if !strings.Contains(script, `kill -s TERM "$p"`) {
+		t.Fatalf("expected POSIX `kill -s TERM \"$p\"` in script: %s", script)
+	}
+	if !strings.Contains(script, "PRISMRAY_KILL_CFG=") {
+		t.Fatalf("expected PRISMRAY_KILL_CFG env injection in script: %s", script)
+	}
+
+	psSample := strings.Join([]string{
+		"    1 /sbin/launchd",
+		"  500 /Applications/PrismRay.app/Contents/MacOS/prismray-server",
+		"  501 /Users/u/Library/Application Support/PrismRay/sing-box run -c /Users/u/Library/Application Support/PrismRay/sing-box.json",
+		"  502 /usr/local/bin/sing-box run -c /other/config.json",
+		"  503 /bin/sh -c PRISMRAY_KILL_CFG='/Users/u/Library/Application Support/PrismRay/sing-box.json' ...",
+		"  504 /Users/u/Library/Application Support/PrismRay/xray run -config /Users/u/Library/Application Support/PrismRay/xray-sidecar.json",
+	}, "\n")
+	got := parseOrphanedCorePIDs(psSample, "/Users/u/Library/Application Support/PrismRay/sing-box.json", 500, 1)
+	if len(got) != 1 || got[0] != 501 {
+		t.Fatalf("parseOrphanedCorePIDs = %v, want [501]", got)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// Verify buildSudoKillScript actually terminates a 2-level child process tree on POSIX /bin/sh.
+	child := exec.Command("/bin/sh", "-c", "sh -c 'sleep 30' & wait")
+	if err := child.Start(); err != nil {
+		t.Fatalf("start nested child: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	time.Sleep(120 * time.Millisecond)
+
+	killScript := buildSudoKillScript("TERM", child.Process.Pid, "")
+	if out, err := exec.Command("/bin/sh", "-c", killScript).CombinedOutput(); err != nil {
+		t.Fatalf("kill script failed: %v (%s)", err, string(out))
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		_ = child.Process.Kill()
+		t.Fatal("nested child tree did not exit after buildSudoKillScript TERM")
 	}
 }

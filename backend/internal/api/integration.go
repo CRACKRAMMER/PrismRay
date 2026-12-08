@@ -66,13 +66,22 @@ func (s *Server) handleSystemProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		s.opMu.Lock()
 		st := s.ensureOrchestrator().Status()
+		var recErr error
 		if !st.Running && s.store != nil && len(s.store.List()) > 0 {
 			rs := s.runtimeState()
-			if reconciled, recErr := s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled); recErr == nil {
+			// Start the core explicitly in non-TUN mode when enabling System Proxy from a stopped state
+			// so toggling System Proxy alone never implicitly activates TUN.
+			if reconciled, err := s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, false); err == nil {
 				st = reconciled
+			} else {
+				recErr = err
 			}
 		}
 		s.opMu.Unlock()
+		if recErr != nil {
+			respondError(w, recErr, http.StatusBadGateway)
+			return
+		}
 
 		port := st.MixedPort
 		if port <= 0 && s.cfg != nil {

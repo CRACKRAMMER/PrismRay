@@ -18,6 +18,7 @@ import (
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/appconfig"
 	authservice "github.com/CRACKRAMMER/PrismRay/backend/internal/auth"
+	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/keyring"
 )
 
@@ -666,5 +667,38 @@ func TestRouterTProxyEmptyBypassBlockIPv6AndNodeIPRollingMerge(t *testing.T) {
 	e3 := mergeObservedNodeIPs(e2, []string{"1.1.1.1", "1.1.1.3"}, t0.Add(10*time.Minute))
 	if strings.Join(e3.ips, ",") != strings.Join(e2.ips, ",") {
 		t.Fatalf("expected rotating subset to preserve stable IP set without cold-restart churn: %v vs %v", e3.ips, e2.ips)
+	}
+}
+
+func TestSystemProxyEnableWhenStoppedDoesNotStartTUN(t *testing.T) {
+	s := newDesktopTestServer(t)
+	if !s.runtimeCapabilities().SystemProxy.Supported {
+		t.Skip("system proxy unsupported in headless test environment")
+	}
+	if err := s.store.Add(&config.Node{
+		ID:       "n1",
+		Name:     "Socks Node",
+		Protocol: config.ProtocolSocks,
+		Address:  "198.51.100.1",
+		Port:     1080,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Remember TUN=true from an earlier session, while the core is currently stopped and no sudo password is cached.
+	s.setTunEnabledState(true)
+	// Point to an unprivileged fake sing-box binary that fails preflight cleanly so we can verify
+	// handleSystemProxy attempts non-TUN startup (502 preflight error) rather than requesting TUN elevation (428).
+	fakeSB := filepath.Join(t.TempDir(), "sing-box")
+	if err := os.WriteFile(fakeSB, []byte("#!/bin/sh\necho fake-preflight-stop >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.SetSingBoxPath(fakeSB)
+
+	rec := request(s, http.MethodPut, "/api/system-proxy", `{"enabled":true}`)
+	if rec.Code == http.StatusPreconditionRequired {
+		t.Fatalf("expected PUT /api/system-proxy from stopped state to start non-TUN without requiring TUN privilege, got 428: %s", rec.Body.String())
+	}
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "fake-preflight-stop") {
+		t.Fatalf("expected real non-TUN startup error surfaced (502 fake-preflight-stop), got %d: %s", rec.Code, rec.Body.String())
 	}
 }

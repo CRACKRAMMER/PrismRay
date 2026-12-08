@@ -50,3 +50,13 @@ func CleanupStaleRoutes(_ context.Context, _ []byte) error {
 func EnsureSystemdResolvedTUN(_ context.Context, _ []byte) string {
 	return ""
 }
+
+// EnsureDarwinTUNDNS is a no-op outside macOS.
+func EnsureDarwinTUNDNS(_ context.Context, _ []byte) string {
+	return ""
+}
+
+// DetectDarwinUpstreamDNS is a no-op outside macOS.
+func DetectDarwinUpstreamDNS(_ context.Context) string {
+	return ""
+}

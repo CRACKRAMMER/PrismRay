@@ -21,3 +21,21 @@ func terminateGracefully(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Signal(syscall.SIGTERM)
 }
+
+func forceKillProcess(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
+}
+
+func signalPID(pid int, force bool) error {
+	if pid <= 1 {
+		return nil
+	}
+	sig := syscall.SIGTERM
+	if force {
+		sig = syscall.SIGKILL
+	}
+	return syscall.Kill(pid, sig)
+}

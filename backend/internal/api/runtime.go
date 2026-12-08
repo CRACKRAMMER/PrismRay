@@ -91,7 +91,7 @@ func (s *Server) ensureOrchestrator() *orchestrator.Orchestrator {
 			// and Desktop Linux TUN routes/nftables never blackhole.
 			go func() {
 				s.stopRouterTProxyIfActive()
-				if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
+				if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && s.mode != authservice.ModeAndroid {
 					_ = tun.CleanupStaleRoutes(context.Background(), s.effectiveSudoPassword())
 				}
 			}()
@@ -656,6 +656,17 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 		tsStateDir = s.tailscaleStateDir()
 		_ = os.MkdirAll(tsStateDir, 0o700)
 	}
+	if runtime.GOOS == "darwin" && enableTUN && !androidMode && routing.HijackDNSEnabled() {
+		localLow := strings.ToLower(strings.TrimSpace(routing.LocalDNS))
+		if localLow == "" || localLow == "local" || strings.HasPrefix(localLow, "dhcp://") {
+			upstream := tun.DetectDarwinUpstreamDNS(ctx)
+			if upstream == "" {
+				upstream = "223.5.5.5"
+			}
+			routing.LocalDNS = upstream
+			orch.AppendLog("tun", "info", fmt.Sprintf("macOS TUN: local-dns pinned to %s to avoid hijack loop", upstream))
+		}
+	}
 	var resolvedNodeIPs map[string][]string
 	if routing.BypassProxyNodes && routing.Mode != "direct" {
 		resolvedNodeIPs = s.resolveProxyNodeDomainIPs(ctx, nodes, routing.LocalDNS, false)
@@ -742,9 +753,16 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 	s.activePinnedNIC = effectiveDefaultInterface
 	s.activeNetTopologyFP = netTopologyFP
 	s.stateMu.Unlock()
-	if enableTUN && st.Running && st.TUNEnabled && runtime.GOOS == "linux" && !androidMode && routing.HijackDNSEnabled() {
-		if warnMsg := tun.EnsureSystemdResolvedTUN(ctx, s.effectiveSudoPassword()); warnMsg != "" {
-			orch.AppendLog("tun", "warn", warnMsg)
+	if enableTUN && st.Running && st.TUNEnabled && !androidMode && routing.HijackDNSEnabled() {
+		switch runtime.GOOS {
+		case "linux":
+			if warnMsg := tun.EnsureSystemdResolvedTUN(ctx, s.effectiveSudoPassword()); warnMsg != "" {
+				orch.AppendLog("tun", "warn", warnMsg)
+			}
+		case "darwin":
+			if warnMsg := tun.EnsureDarwinTUNDNS(ctx, s.effectiveSudoPassword()); warnMsg != "" {
+				orch.AppendLog("tun", "warn", warnMsg)
+			}
 		}
 	}
 	s.persistRuntimeSelection(activeNodeID, activeGroupID, enableTUN)

@@ -265,6 +265,7 @@ type managedProc struct {
 	core     string
 	cmd      *exec.Cmd
 	pid      int
+	cfgPath  string
 	doneCh   chan error
 	sudoPass []byte
 }
@@ -731,12 +732,26 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 
 	o.mu.RLock()
 	wasRunning := o.running
+	prevTUN := o.tunEnabled
 	var prevApply *ApplyInput
 	if wasRunning && o.lastApplyInput != nil {
 		cp := *o.lastApplyInput
 		prevApply = &cp
 	}
+	var prevSudoPass []byte
+	if o.singBoxProc != nil && len(o.singBoxProc.sudoPass) > 0 {
+		prevSudoPass = append([]byte(nil), o.singBoxProc.sudoPass...)
+	}
 	o.mu.RUnlock()
+	defer func() {
+		for i := range prevSudoPass {
+			prevSudoPass[i] = 0
+		}
+	}()
+	cleanupSudoPass := in.SudoPassword
+	if len(cleanupSudoPass) == 0 {
+		cleanupSudoPass = prevSudoPass
+	}
 
 	rollbackOnFailure := func(origErr error) (Status, error) {
 		if allowRollback && prevApply != nil {
@@ -758,8 +773,14 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 		o.resetTailscaleTelemetry("")
 	}
 
-	if in.EnableTUN && !in.AndroidMode {
-		_ = tun.CleanupStaleRoutes(ctx, in.SudoPassword)
+	if (in.EnableTUN || prevTUN) && !in.AndroidMode {
+		_ = tun.CleanupStaleRoutes(ctx, cleanupSudoPass)
+	}
+	if !in.AndroidMode && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		cleanupOrphanedCore(sbCfgPath, cleanupSudoPass)
+		if xrayCfgPath != "" {
+			cleanupOrphanedCore(xrayCfgPath, cleanupSudoPass)
+		}
 	}
 
 	var xProc *managedProc
@@ -774,6 +795,7 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 			o.setLastError(msg)
 			return rollbackOnFailure(errors.New(msg))
 		}
+		xProc.cfgPath = xrayCfgPath
 		if err := waitPortOrExit(ctx, xraySpecs[0].ListenPort, 3*time.Second, xProc.doneCh); err != nil {
 			_ = terminateAndWait(xProc, 2*time.Second)
 			msg := o.redactString(fmt.Sprintf("xray coprocessor failed to become ready: %v", err))
@@ -862,6 +884,7 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 		o.setLastError(msg)
 		return rollbackOnFailure(errors.New(msg))
 	}
+	sbProc.cfgPath = sbCfgPath
 
 	clashClient := clashapi.New(fmt.Sprintf("127.0.0.1:%d", in.ClashAPIPort), in.ClashAPISecret)
 	if err := waitClashReady(ctx, clashClient, o.readyTimeout, sbProc.doneCh); err != nil {
@@ -2472,8 +2495,10 @@ func terminateAndWait(proc *managedProc, grace time.Duration) error {
 		}
 		proc.sudoPass = nil
 	}()
-	if err := terminateGracefully(proc.cmd); err != nil && len(proc.sudoPass) > 0 {
-		sudoKill(proc.sudoPass, "-TERM", proc.pid)
+	if len(proc.sudoPass) > 0 {
+		sudoKill(proc.sudoPass, "TERM", proc.pid, proc.cfgPath)
+	} else {
+		_ = terminateGracefully(proc.cmd)
 	}
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
@@ -2481,8 +2506,10 @@ func terminateAndWait(proc *managedProc, grace time.Duration) error {
 	case err := <-proc.doneCh:
 		return err
 	case <-timer.C:
-		if err := proc.cmd.Process.Kill(); err != nil && len(proc.sudoPass) > 0 {
-			sudoKill(proc.sudoPass, "-KILL", proc.pid)
+		if len(proc.sudoPass) > 0 {
+			sudoKill(proc.sudoPass, "KILL", proc.pid, proc.cfgPath)
+		} else {
+			_ = forceKillProcess(proc.cmd)
 		}
 		killTimer := time.NewTimer(5 * time.Second)
 		defer killTimer.Stop()
@@ -2495,21 +2522,152 @@ func terminateAndWait(proc *managedProc, grace time.Duration) error {
 	}
 }
 
-func sudoKill(password []byte, sig string, pid int) {
-	if len(password) == 0 || pid <= 0 {
+func normalizeKillSignal(sig string) string {
+	s := strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(sig), "-"))
+	switch s {
+	case "TERM", "KILL", "INT", "HUP":
+		return s
+	default:
+		return "TERM"
+	}
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+// buildSudoKillScript builds a POSIX-portable /bin/sh script (compatible with both macOS BSD sh/awk/kill
+// and Linux procps/dash/busybox) that recursively collects all descendants and process-group members of pid
+// (plus any reparented sing-box/xray process running PrismRay's exact runtime cfgPath) and sends sig cleanly
+// without GNU-only `--` or negative-PID syntax to `kill`.
+func buildSudoKillScript(sig string, pid int, cfgPath string) string {
+	cleanSig := normalizeKillSignal(sig)
+	cfgEnv := ""
+	if trimmed := strings.TrimSpace(cfgPath); trimmed != "" {
+		cfgEnv = "PRISMRAY_KILL_CFG=" + shellSingleQuote(trimmed) + " "
+	}
+	return fmt.Sprintf(
+		`self=$$; pids=$(%sps -eo pid=,ppid=,pgid=,args= 2>/dev/null | awk -v root=%d -v self="$self" -v gopid=%d '`+
+			`{ p=$1+0; pp=$2+0; pg=$3+0; if (p<=1) next; ppid[p]=pp; pgid[p]=pg; args[p]=$0; all[++n]=p; if (root>1 && pg==root && p!=root) seed[p]=1; } `+
+			`END { `+
+			`my_sudo=ppid[self]; `+
+			`if (root>1) { seed[root]=1; changed=1; while (changed) { changed=0; for (i=1;i<=n;i++) { p=all[i]; if (!seed[p] && seed[ppid[p]]) { seed[p]=1; changed=1; } } } } `+
+			`cfg=ENVIRON["PRISMRAY_KILL_CFG"]; `+
+			`if (cfg!="") { for (i=1;i<=n;i++) { p=all[i]; if (p==self || p==my_sudo || p==gopid || ppid[p]==self) continue; a=args[p]; if (index(a, cfg)>0 && (index(a, "sing-box")>0 || index(a, "xray")>0) && index(a, "PRISMRAY_KILL_CFG")==0) seed[p]=1; } } `+
+			`for (i=1;i<=n;i++) { p=all[i]; if (seed[p] && p!=root && p!=self && p!=my_sudo && p!=gopid && ppid[p]!=self) print p; } `+
+			`if (root>1 && root!=self && root!=my_sudo && root!=gopid) print root; `+
+			`}' ); for p in $pids; do kill -s %s "$p" 2>/dev/null || true; done`,
+		cfgEnv, pid, os.Getpid(), cleanSig,
+	)
+}
+
+func sudoKill(password []byte, sig string, pid int, cfgPath string) {
+	if len(password) == 0 || (pid <= 0 && strings.TrimSpace(cfgPath) == "") {
 		return
 	}
 	buf := make([]byte, len(password)+1)
 	copy(buf, password)
 	buf[len(password)] = '\n'
-	// Terminate both the process group (-pid) and any child sing-box spawned under sudo/env
-	// so elevated sing-box never leaks as an orphaned root daemon.
-	script := fmt.Sprintf("pkill %s -P %d 2>/dev/null || true; kill %s -- -%d %d 2>/dev/null || true", sig, pid, sig, pid, pid)
+	script := buildSudoKillScript(sig, pid, cfgPath)
 	cmd := exec.Command("sudo", "-S", "-k", "-p", "", "--", "/bin/sh", "-c", script)
 	cmd.Stdin = bytes.NewReader(buf)
 	_ = cmd.Run()
 	for i := range buf {
 		buf[i] = 0
+	}
+}
+
+func parseOrphanedCorePIDs(psOutput string, cfgPath string, selfPID int, parentPID int) []int {
+	cfg := strings.TrimSpace(cfgPath)
+	if cfg == "" {
+		return nil
+	}
+	var pids []int
+	seen := map[int]bool{}
+	for _, line := range strings.Split(psOutput, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		idx := strings.IndexAny(trimmed, " \t")
+		if idx <= 0 {
+			continue
+		}
+		pid, err := strconv.Atoi(trimmed[:idx])
+		if err != nil || pid <= 1 || pid == selfPID || pid == parentPID || seen[pid] {
+			continue
+		}
+		args := trimmed[idx:]
+		if !strings.Contains(args, cfg) {
+			continue
+		}
+		if !strings.Contains(args, "sing-box") && !strings.Contains(args, "xray") {
+			continue
+		}
+		if strings.Contains(args, "PRISMRAY_KILL_CFG") {
+			continue
+		}
+		seen[pid] = true
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func findOrphanedCorePIDs(cfgPath string) []int {
+	if strings.TrimSpace(cfgPath) == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-eo", "pid=,args=").Output()
+	if err != nil {
+		return nil
+	}
+	return parseOrphanedCorePIDs(string(out), cfgPath, os.Getpid(), os.Getppid())
+}
+
+// cleanupOrphanedCore terminates any leftover sing-box/xray process still running PrismRay's exact
+// runtime config file (e.g. from an unclean crash or elevated sudo process reparented to PID 1).
+func cleanupOrphanedCore(cfgPath string, sudoPass []byte) {
+	pids := findOrphanedCorePIDs(cfgPath)
+	if len(pids) == 0 {
+		return
+	}
+	needSudo := false
+	for _, p := range pids {
+		if err := signalPID(p, false); err != nil {
+			needSudo = true
+		}
+	}
+	if needSudo && len(sudoPass) > 0 {
+		sudoKill(sudoPass, "TERM", 0, cfgPath)
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(findOrphanedCorePIDs(cfgPath)) == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	remaining := findOrphanedCorePIDs(cfgPath)
+	if len(remaining) == 0 {
+		return
+	}
+	needSudo = false
+	for _, p := range remaining {
+		if err := signalPID(p, true); err != nil {
+			needSudo = true
+		}
+	}
+	if needSudo && len(sudoPass) > 0 {
+		sudoKill(sudoPass, "KILL", 0, cfgPath)
+	}
+	killDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(killDeadline) {
+		if len(findOrphanedCorePIDs(cfgPath)) == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

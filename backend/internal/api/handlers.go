@@ -206,7 +206,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 func (s *Server) stopCoreAndCleanupRoutes(ctx context.Context, restoreProxy bool) error {
 	s.stopRouterTProxyIfActive()
 	err := s.ensureOrchestrator().Stop()
-	if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
+	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && s.mode != authservice.ModeAndroid {
 		_ = tun.CleanupStaleRoutes(ctx, s.effectiveSudoPassword())
 	}
 	if restoreProxy && s.proxyManager().Active() {
@@ -235,7 +235,7 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 	rs := s.runtimeState()
 	st, err := s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 	if err != nil {
-		if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
+		if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && s.mode != authservice.ModeAndroid {
 			_ = tun.CleanupStaleRoutes(r.Context(), s.effectiveSudoPassword())
 		}
 		respondError(w, err, http.StatusBadGateway)

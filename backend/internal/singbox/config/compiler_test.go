@@ -5,6 +5,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3436,6 +3437,85 @@ func TestCompileConnectivityCheckFakeIPBypassAndNodeBypassCoalescing(t *testing.
 	}
 	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
 		cfgPath := filepath.Join(t.TempDir(), "connectivity-bypass.json")
+		if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check failed: %v\n%s", err, output)
+		}
+	}
+}
+
+func TestDarwinZeroTierFethDetectionAndXrayLoopbackBind(t *testing.T) {
+	// 1. macOS ZeroTier uses fethXXXX interfaces; ignore idle feth with no valid subnets.
+	probes := []ifaceProbe{
+		{Name: "en0", Up: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}},
+		{Name: "feth1000", Up: true, Prefixes: nil},
+		{Name: "feth4001", Up: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("172.20.0.0/16")}},
+	}
+	ztDarwin := analyzeSystemZeroTierForOS(probes, "darwin")
+	if !ztDarwin.Detected || len(ztDarwin.Interfaces) != 1 || ztDarwin.Interfaces[0] != "feth4001" {
+		t.Fatalf("expected macOS feth4001 detected, got %+v", ztDarwin)
+	}
+	if len(ztDarwin.Subnets) != 1 || ztDarwin.Subnets[0] != "172.20.0.0/16" {
+		t.Fatalf("unexpected macOS ZeroTier subnets: %+v", ztDarwin.Subnets)
+	}
+	if ztLinux := analyzeSystemZeroTierForOS(probes, "linux"); ztLinux.Detected {
+		t.Fatalf("did not expect feth* to match ZeroTier on Linux, got %+v", ztLinux)
+	}
+
+	// 2. Parse macOS BSD `netstat -rn -f inet` shorthand routes for feth4001 while skipping ARP/broadcast/default.
+	netstatOut := strings.Join([]string{
+		"Destination        Gateway            Flags               Netif Expire",
+		"default            192.168.1.1        UGScIg                en0",
+		"10.99/30           172.20.0.1         UGSc             feth4001",
+		"172.20             link#24            UCS              feth4001",
+		"172.20.1.5         aa:bb:cc:dd:ee:ff  UHLWIi           feth4001",
+		"172.20.255.255     ff:ff:ff:ff:ff:ff  UHLWbI           feth4001",
+		"192.168.50         172.20.0.1         UGSc             feth4001",
+	}, "\n")
+	subs := parseDarwinInterfaceRouteSubnets(netstatOut, []string{"feth4001"})
+	wantSubs := []string{"10.99.0.0/30", "172.20.0.0/16", "192.168.50.0/24"}
+	if strings.Join(subs, ",") != strings.Join(wantSubs, ",") {
+		t.Fatalf("parseDarwinInterfaceRouteSubnets = %v, want %v", subs, wantSubs)
+	}
+
+	// 3. Xray loopback SOCKS bridge outbound pins inet4_bind_address=127.0.0.1 so default_interface cannot break loopback dialing.
+	xNode := &config.Node{
+		ID: "xhttp-1", Name: "VLESS XHTTP", Protocol: config.ProtocolVLESS,
+		Address: "xhttp.example.com", Port: 443, UUID: "11111111-1111-4111-8111-111111111111",
+		Network: "xhttp", Security: "tls", Sni: "xhttp.example.com", Path: "/x",
+	}
+	out, err := Compile(CompileInput{
+		Nodes:            []*config.Node{xNode},
+		Routing:          ruleset.DefaultRoutingProfile(),
+		ActiveNodeID:     xNode.ID,
+		DefaultInterface: "en0",
+		XrayBridgePorts:  map[string]int{xNode.ID: 23456},
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	foundXraySocks := false
+	for _, ob := range doc.Outbounds {
+		if ob["tag"] == NodeTag(xNode.ID) {
+			foundXraySocks = true
+			if ob["inet4_bind_address"] != "127.0.0.1" {
+				t.Fatalf("expected inet4_bind_address=127.0.0.1 on Xray loopback socks outbound, got %+v", ob)
+			}
+		}
+	}
+	if !foundXraySocks {
+		t.Fatal("expected Xray loopback socks outbound in compiled config")
+	}
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		cfgPath := filepath.Join(t.TempDir(), "xray-loopback-bind.json")
 		if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
 			t.Fatal(err)
 		}

@@ -73,3 +73,13 @@ func CleanupStaleRoutes(_ context.Context, _ []byte) error {
 func EnsureSystemdResolvedTUN(_ context.Context, _ []byte) string {
 	return ""
 }
+
+// EnsureDarwinTUNDNS is a no-op on Windows.
+func EnsureDarwinTUNDNS(_ context.Context, _ []byte) string {
+	return ""
+}
+
+// DetectDarwinUpstreamDNS is a no-op on Windows.
+func DetectDarwinUpstreamDNS(_ context.Context) string {
+	return ""
+}

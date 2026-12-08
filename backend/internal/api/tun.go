@@ -29,12 +29,12 @@ func (s *Server) StopTUN() error {
 	}
 	if s.ensureOrchestrator().Status().Running && wasTUN {
 		_, err := s.reconcileRuntime(context.Background(), rs.activeNodeID, rs.activeGroupID, false)
-		if runtime.GOOS == "linux" {
+		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 			_ = tun.CleanupStaleRoutes(context.Background(), s.effectiveSudoPassword())
 		}
 		return err
 	}
-	if wasTUN && runtime.GOOS == "linux" {
+	if wasTUN && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 		return tun.CleanupStaleRoutes(context.Background(), s.effectiveSudoPassword())
 	}
 	return nil
@@ -55,7 +55,7 @@ func (s *Server) ShutdownCleanup(ctx context.Context) error {
 	s.stopRouterTProxyIfActive()
 	orch := s.ensureOrchestrator()
 	err := orch.Stop()
-	if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
+	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && s.mode != authservice.ModeAndroid {
 		_ = tun.CleanupStaleRoutes(ctx, s.effectiveSudoPassword())
 	}
 	if restoreErr := s.RestoreSystemProxy(); restoreErr != nil && err == nil {

@@ -319,3 +319,13 @@ func EnsureSystemdResolvedTUN(ctx context.Context, sudoPassword []byte) string {
 	}
 	return "systemd-resolved 处于活动状态且非 root setcap 进程无法写入 resolvectl；若 DNS 解析失败，请在设置中缓存 sudo 密码或切换至 TPROXY 模式"
 }
+
+// EnsureDarwinTUNDNS is a no-op on Linux.
+func EnsureDarwinTUNDNS(_ context.Context, _ []byte) string {
+	return ""
+}
+
+// DetectDarwinUpstreamDNS is a no-op on Linux.
+func DetectDarwinUpstreamDNS(_ context.Context) string {
+	return ""
+}

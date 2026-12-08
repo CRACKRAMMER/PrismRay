@@ -5,6 +5,7 @@
 package tun
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -115,12 +116,98 @@ func HasMarkCapability(_ string) bool {
 	return false
 }
 
-// CleanupStaleRoutes is a no-op on macOS (utun routes are cleaned when utun fd closes).
-func CleanupStaleRoutes(_ context.Context, _ []byte) error {
+func findAdminTool(name string) string {
+	for _, candidate := range []string{
+		filepath.Join("/usr/sbin", name),
+		filepath.Join("/usr/bin", name),
+		filepath.Join("/sbin", name),
+		filepath.Join("/bin", name),
+	} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	return ""
+}
+
+func runPrivilegedScript(ctx context.Context, sudoPassword []byte, script string) error {
+	if strings.TrimSpace(script) == "" {
+		return nil
+	}
+	if os.Geteuid() == 0 {
+		return exec.CommandContext(ctx, "/bin/sh", "-c", script).Run()
+	}
+	if len(sudoPassword) == 0 {
+		return fmt.Errorf("missing sudo credentials for macOS privileged network operation")
+	}
+	cmd := exec.CommandContext(ctx, "sudo", "-S", "-k", "-p", "", "--", "/bin/sh", "-c", script)
+	buf := make([]byte, len(sudoPassword)+1)
+	copy(buf, sudoPassword)
+	buf[len(sudoPassword)] = '\n'
+	cmd.Stdin = bytes.NewReader(buf)
+	out, err := cmd.CombinedOutput()
+	for i := range buf {
+		buf[i] = 0
+	}
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
 	return nil
+}
+
+// CleanupStaleRoutes removes PrismRay's ephemeral macOS TUN DNS resolver entry from configd
+// if present and flushes mDNSResponder cache so stopping/crashing TUN never leaves broken DNS.
+func CleanupStaleRoutes(ctx context.Context, sudoPassword []byte) error {
+	scutilBin := findAdminTool("scutil")
+	if scutilBin == "" {
+		return nil
+	}
+	checkCmd := exec.CommandContext(ctx, scutilBin)
+	checkCmd.Stdin = strings.NewReader("show " + darwinTUNDNSServiceKey + "\nquit\n")
+	out, err := checkCmd.CombinedOutput()
+	if err != nil || !scutilOutputHasPrismRayTUNDNS(string(out)) {
+		return nil
+	}
+	script := buildDarwinTUNDNSCleanupScript(scutilBin, findAdminTool("dscacheutil"), findAdminTool("killall"))
+	return runPrivilegedScript(ctx, sudoPassword, script)
 }
 
 // EnsureSystemdResolvedTUN is a no-op on macOS.
 func EnsureSystemdResolvedTUN(_ context.Context, _ []byte) string {
 	return ""
+}
+
+// EnsureDarwinTUNDNS registers an ephemeral high-priority supplemental catch-all resolver
+// (State:/Network/Service/com.prismray.tun/DNS -> 172.19.0.2) in macOS configd so mDNSResponder
+// routes system DNS queries through utunX without mutating persistent Wi-Fi/Ethernet preferences.
+func EnsureDarwinTUNDNS(ctx context.Context, sudoPassword []byte) string {
+	scutilBin := findAdminTool("scutil")
+	if scutilBin == "" {
+		return "macOS TUN DNS: 未找到 scutil，无法自动配置系统 DNS 接管"
+	}
+	script := buildDarwinTUNDNSApplyScript(scutilBin, findAdminTool("dscacheutil"), findAdminTool("killall"))
+	if err := runPrivilegedScript(ctx, sudoPassword, script); err != nil {
+		return fmt.Sprintf("macOS TUN DNS 配置失败（%v），域名解析可能无法走 TUN", err)
+	}
+	return ""
+}
+
+// DetectDarwinUpstreamDNS inspects `scutil --dns` for a usable non-TUN IPv4 upstream nameserver.
+func DetectDarwinUpstreamDNS(ctx context.Context) string {
+	scutilBin := findAdminTool("scutil")
+	if scutilBin == "" {
+		return ""
+	}
+	out, err := exec.CommandContext(ctx, scutilBin, "--dns").Output()
+	if err != nil {
+		return ""
+	}
+	return parseDarwinUpstreamDNSFromScutil(string(out))
 }

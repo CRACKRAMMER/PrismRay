@@ -14,3 +14,14 @@ func terminateGracefully(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+func forceKillProcess(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
+}
+
+func signalPID(_ int, _ bool) error {
+	return nil
+}
