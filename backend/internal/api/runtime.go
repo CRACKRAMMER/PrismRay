@@ -87,8 +87,14 @@ func (s *Server) ensureOrchestrator() *orchestrator.Orchestrator {
 	s.orch.SetOutboundFailureHandler(s.handleOutboundFailureEvent)
 	s.orch.SetUnexpectedExitHandler(func(core string) {
 		if core == "sing-box" {
-			// Immediate Fail-Open on unexpected sing-box crash or OOM kill so LAN traffic & DNS never blackhole.
-			go s.stopRouterTProxyIfActive()
+			// Immediate Fail-Open on unexpected sing-box crash or OOM kill so LAN traffic, DNS,
+			// and Desktop Linux TUN routes/nftables never blackhole.
+			go func() {
+				s.stopRouterTProxyIfActive()
+				if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
+					_ = tun.CleanupStaleRoutes(context.Background(), s.effectiveSudoPassword())
+				}
+			}()
 		}
 	})
 	return s.orch
@@ -278,6 +284,11 @@ func (s *Server) effectiveRuleSets() ([]ruleset.RuleSetSpec, error) {
 	for _, r := range stored {
 		if deletedBuiltins[r.ID] {
 			continue
+		}
+		migratedURL := ruleset.MigrateBuiltinRuleSetURL(r.ID, r.URL)
+		if migratedURL != r.URL {
+			r.URL = migratedURL
+			_ = s.store.SaveRuleSet(r)
 		}
 		spec := ruleset.RuleSetSpec{
 			ID:             r.ID,

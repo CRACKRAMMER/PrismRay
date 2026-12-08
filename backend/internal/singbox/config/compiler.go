@@ -1120,6 +1120,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 	routerDNSActive := !in.AndroidMode && in.DNSPort > 0 && in.DNSPort <= 65535
 	dnsObj := buildDNS(routing, in.Nodes, ruleSetTags, in.ProtectPath, in.Tailscale, in.AndroidMode, routerDNSActive, sysTS)
 	routeObj := buildRoute(routing, in, in.Listeners, listenerTargets, compiledRuleSets, ruleSetTags, out.IncludedTags, nameToTag, lbShards, out.ActiveTag, sysTS, sysZT, secondaryDirectRules)
+	pruneUnreferencedRuleSets(dnsObj, routeObj)
 
 	clashMode := "Rule"
 	switch routing.Mode {
@@ -1653,16 +1654,21 @@ func collectFakeIPBypass(routing ruleset.RoutingProfile, nodes []*config.Node, t
 		"localhost": true,
 	}
 	suffixSet := map[string]bool{
-		".lan":                true,
-		".local":              true,
-		".arpa":               true,
-		".home.arpa":          true,
-		".ts.net":             true,
-		"pool.ntp.org":        true,
-		"time.apple.com":      true,
-		"time.windows.com":    true,
-		"msftconnecttest.com": true,
-		"msftncsi.com":        true,
+		".lan":                          true,
+		".local":                        true,
+		".arpa":                         true,
+		".home.arpa":                    true,
+		".ts.net":                       true,
+		"pool.ntp.org":                  true,
+		"time.apple.com":                true,
+		"time.windows.com":              true,
+		"msftconnecttest.com":           true,
+		"msftncsi.com":                  true,
+		"ping.archlinux.org":            true,
+		"nmcheck.gnome.org":             true,
+		"networkcheck.kde.org":          true,
+		"connectivity-check.ubuntu.com": true,
+		"captive.apple.com":             true,
 	}
 	if tailscale != nil && tailscale.Enabled && tailscale.MagicDNS {
 		// Let tailscale-dns resolve Tailnet domains instead of local-dns.
@@ -2302,7 +2308,7 @@ func parseNodeHopPorts(hopPorts string) (ports []int, ranges []string) {
 	return ports, ranges
 }
 
-func buildProxyNodeBypassRules(nodes []*config.Node, resolvedNodeIPs map[string][]string) []map[string]any {
+func buildProxyNodeBypassRules(nodes []*config.Node, resolvedNodeIPs map[string][]string) (ipRules, domainRules []map[string]any) {
 	ipByPort := map[int]map[string]bool{}
 	domByPort := map[int]map[string]bool{}
 	ipByRange := map[string]map[string]bool{}
@@ -2396,7 +2402,14 @@ func buildProxyNodeBypassRules(nodes []*config.Node, resolvedNodeIPs map[string]
 		}
 	}
 
-	var rules []map[string]any
+	// Coalesce ports sharing the exact same sorted ip_cidr set into one rule (cuts dozens of
+	// CDN/multi-port subscription rules down to a handful of rules for faster router matching).
+	type ipPortGroup struct {
+		cidrs []string
+		ports []int
+	}
+	ipGroupsByKey := map[string]*ipPortGroup{}
+	var ipGroupKeys []string
 	sortedPorts := make([]int, 0, len(ipByPort))
 	for p := range ipByPort {
 		sortedPorts = append(sortedPorts, p)
@@ -2408,31 +2421,32 @@ func buildProxyNodeBypassRules(nodes []*config.Node, resolvedNodeIPs map[string]
 			cidrs = append(cidrs, c)
 		}
 		sort.Strings(cidrs)
-		rules = append(rules, map[string]any{
-			"ip_cidr":  cidrs,
-			"port":     []int{p},
-			"outbound": "direct",
-		})
-	}
-
-	sortedDomPorts := make([]int, 0, len(domByPort))
-	for p := range domByPort {
-		sortedDomPorts = append(sortedDomPorts, p)
-	}
-	sort.Ints(sortedDomPorts)
-	for _, p := range sortedDomPorts {
-		doms := make([]string, 0, len(domByPort[p]))
-		for d := range domByPort[p] {
-			doms = append(doms, d)
+		key := strings.Join(cidrs, ",")
+		grp, ok := ipGroupsByKey[key]
+		if !ok {
+			grp = &ipPortGroup{cidrs: cidrs}
+			ipGroupsByKey[key] = grp
+			ipGroupKeys = append(ipGroupKeys, key)
 		}
-		sort.Strings(doms)
-		rules = append(rules, map[string]any{
-			"domain":   doms,
-			"port":     []int{p},
+		grp.ports = append(grp.ports, p)
+	}
+	sort.Strings(ipGroupKeys)
+	for _, key := range ipGroupKeys {
+		grp := ipGroupsByKey[key]
+		sort.Ints(grp.ports)
+		ipRules = append(ipRules, map[string]any{
+			"ip_cidr":  grp.cidrs,
+			"port":     grp.ports,
 			"outbound": "direct",
 		})
 	}
 
+	type ipRangeGroup struct {
+		cidrs  []string
+		ranges []string
+	}
+	ipRangeByKey := map[string]*ipRangeGroup{}
+	var ipRangeKeys []string
 	sortedIPRanges := make([]string, 0, len(ipByRange))
 	for r := range ipByRange {
 		sortedIPRanges = append(sortedIPRanges, r)
@@ -2444,10 +2458,60 @@ func buildProxyNodeBypassRules(nodes []*config.Node, resolvedNodeIPs map[string]
 			cidrs = append(cidrs, c)
 		}
 		sort.Strings(cidrs)
-		rules = append(rules, map[string]any{
-			"ip_cidr":    cidrs,
-			"port_range": []string{r},
+		key := strings.Join(cidrs, ",")
+		grp, ok := ipRangeByKey[key]
+		if !ok {
+			grp = &ipRangeGroup{cidrs: cidrs}
+			ipRangeByKey[key] = grp
+			ipRangeKeys = append(ipRangeKeys, key)
+		}
+		grp.ranges = append(grp.ranges, r)
+	}
+	sort.Strings(ipRangeKeys)
+	for _, key := range ipRangeKeys {
+		grp := ipRangeByKey[key]
+		sort.Strings(grp.ranges)
+		ipRules = append(ipRules, map[string]any{
+			"ip_cidr":    grp.cidrs,
+			"port_range": grp.ranges,
 			"outbound":   "direct",
+		})
+	}
+
+	type domPortGroup struct {
+		doms  []string
+		ports []int
+	}
+	domGroupsByKey := map[string]*domPortGroup{}
+	var domGroupKeys []string
+	sortedDomPorts := make([]int, 0, len(domByPort))
+	for p := range domByPort {
+		sortedDomPorts = append(sortedDomPorts, p)
+	}
+	sort.Ints(sortedDomPorts)
+	for _, p := range sortedDomPorts {
+		doms := make([]string, 0, len(domByPort[p]))
+		for d := range domByPort[p] {
+			doms = append(doms, d)
+		}
+		sort.Strings(doms)
+		key := strings.Join(doms, ",")
+		grp, ok := domGroupsByKey[key]
+		if !ok {
+			grp = &domPortGroup{doms: doms}
+			domGroupsByKey[key] = grp
+			domGroupKeys = append(domGroupKeys, key)
+		}
+		grp.ports = append(grp.ports, p)
+	}
+	sort.Strings(domGroupKeys)
+	for _, key := range domGroupKeys {
+		grp := domGroupsByKey[key]
+		sort.Ints(grp.ports)
+		domainRules = append(domainRules, map[string]any{
+			"domain":   grp.doms,
+			"port":     grp.ports,
+			"outbound": "direct",
 		})
 	}
 
@@ -2462,13 +2526,67 @@ func buildProxyNodeBypassRules(nodes []*config.Node, resolvedNodeIPs map[string]
 			doms = append(doms, d)
 		}
 		sort.Strings(doms)
-		rules = append(rules, map[string]any{
+		domainRules = append(domainRules, map[string]any{
 			"domain":     doms,
 			"port_range": []string{r},
 			"outbound":   "direct",
 		})
 	}
-	return rules
+	return ipRules, domainRules
+}
+
+func collectRuleSetRefs(rules any, used map[string]bool) {
+	list, ok := rules.([]map[string]any)
+	if !ok {
+		return
+	}
+	for _, r := range list {
+		if rs, ok := r["rule_set"]; ok {
+			switch v := rs.(type) {
+			case string:
+				if v != "" {
+					used[v] = true
+				}
+			case []string:
+				for _, tag := range v {
+					if tag != "" {
+						used[tag] = true
+					}
+				}
+			}
+		}
+		if sub, ok := r["rules"]; ok {
+			collectRuleSetRefs(sub, used)
+		}
+	}
+}
+
+// pruneUnreferencedRuleSets drops .srs entries from route.rule_set that are never referenced by
+// any active dns.rules or route.rules entry, avoiding loading unused multi-MB domain tries into RAM
+// on memory-constrained routers (e.g. geosite-geolocation-!cn in whitelist mode, or geosite-cn in blacklist mode).
+func pruneUnreferencedRuleSets(dnsObj, routeObj map[string]any) {
+	rawSets, ok := routeObj["rule_set"].([]map[string]any)
+	if !ok || len(rawSets) == 0 {
+		return
+	}
+	used := map[string]bool{}
+	collectRuleSetRefs(dnsObj["rules"], used)
+	collectRuleSetRefs(routeObj["rules"], used)
+	if len(used) == 0 {
+		delete(routeObj, "rule_set")
+		return
+	}
+	filtered := make([]map[string]any, 0, len(rawSets))
+	for _, rs := range rawSets {
+		if tag, _ := rs["tag"].(string); used[tag] {
+			filtered = append(filtered, rs)
+		}
+	}
+	if len(filtered) == 0 {
+		delete(routeObj, "rule_set")
+		return
+	}
+	routeObj["rule_set"] = filtered
 }
 
 func buildFakeIPSafePrivateCIDRs(routing ruleset.RoutingProfile) []string {
@@ -2517,9 +2635,7 @@ func buildRoute(
 	// Opt-in remote IPv4 pre-resolution for proxy-bound domains (default OFF so normal dials do not
 	// pay an extra remote-dns round-trip before connecting).
 	preResolveIPv4 := routing.PreResolveIPv4Enabled() && !routing.IPv6Enabled() && routing.Mode != "direct"
-	rules := []map[string]any{
-		{"action": "sniff"},
-	}
+	var rules []map[string]any
 	if !in.AndroidMode && in.DNSPort > 0 && in.DNSPort <= 65535 {
 		rules = append(rules, map[string]any{
 			"inbound": []string{"dns-in"},
@@ -2527,10 +2643,7 @@ func buildRoute(
 		})
 	}
 	if routing.HijackDNSEnabled() {
-		rules = append(rules,
-			map[string]any{"protocol": "dns", "action": "hijack-dns"},
-			map[string]any{"port": 53, "action": "hijack-dns"},
-		)
+		rules = append(rules, map[string]any{"port": 53, "action": "hijack-dns"})
 	}
 	// Always block cloud instance metadata service (IMDS) probes across all routing modes (including direct).
 	rules = append(rules, map[string]any{
@@ -2577,6 +2690,22 @@ func buildRoute(
 			},
 			"action": "reject",
 		})
+	}
+	// Anti-nesting proxy-node IP bypass runs BEFORE sniff (strictly after DNS hijack & IMDS/SSRF guards)
+	// so LAN clients running local proxies never pay sniff latency or have REALITY fake SNIs misrouted.
+	var proxyNodeDomainBypass []map[string]any
+	if routing.BypassProxyNodes && routing.Mode != "direct" {
+		ipBypass, domBypass := buildProxyNodeBypassRules(in.Nodes, in.ResolvedNodeIPs)
+		if len(ipBypass) > 0 {
+			rules = append(rules, ipBypass...)
+		}
+		proxyNodeDomainBypass = domBypass
+	}
+	// Cap sniff wait at 100ms (down from 300ms default) so opaque/server-speaks-first protocols
+	// (SSH, Shadowsocks, games, databases) do not stall while TLS/HTTP/QUIC first packets sniff in <1ms.
+	rules = append(rules, map[string]any{"action": "sniff", "timeout": "100ms"})
+	if routing.HijackDNSEnabled() {
+		rules = append(rules, map[string]any{"protocol": "dns", "action": "hijack-dns"})
 	}
 	// Dedicated multi-inbound listener bindings take priority over global/direct/general rules
 	// so secondary listening ports reliably steer to their bound node, group, or direct exit.
@@ -2638,12 +2767,9 @@ func buildRoute(
 		})
 	}
 
-	// Anti-nesting proxy-node bypass: when enabled, bypass exact saved node (address + port / hop ranges)
-	// directly in both Rule and Global modes (strictly after cloud_metadata & proxyGuardInbounds).
-	if routing.BypassProxyNodes && routing.Mode != "direct" {
-		if bypassRules := buildProxyNodeBypassRules(in.Nodes, in.ResolvedNodeIPs); len(bypassRules) > 0 {
-			rules = append(rules, bypassRules...)
-		}
+	// Anti-nesting proxy-node domain bypass (after sniff so domain metadata is available).
+	if len(proxyNodeDomainBypass) > 0 {
+		rules = append(rules, proxyNodeDomainBypass...)
 	}
 
 	rules = append(rules, map[string]any{"clash_mode": "Direct", "outbound": "direct"})

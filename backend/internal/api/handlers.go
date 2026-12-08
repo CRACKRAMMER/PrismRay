@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -199,22 +200,29 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.buildStatusPayload())
 }
 
+// stopCoreAndCleanupRoutes stops transparent firewall rules, terminates cores,
+// idempotently cleans stale Linux TUN routes/nftables, and optionally restores system proxy.
+// Caller must hold s.opMu.
+func (s *Server) stopCoreAndCleanupRoutes(ctx context.Context, restoreProxy bool) error {
+	s.stopRouterTProxyIfActive()
+	err := s.ensureOrchestrator().Stop()
+	if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
+		_ = tun.CleanupStaleRoutes(ctx, s.effectiveSudoPassword())
+	}
+	if restoreProxy && s.proxyManager().Active() {
+		_ = s.RestoreSystemProxy()
+	}
+	return err
+}
+
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	wasTUN := s.ensureOrchestrator().Status().TUNEnabled
 	s.persistWantRunning(false)
 	s.clearKillSwitch()
-	s.stopRouterTProxyIfActive()
-	if err := s.ensureOrchestrator().Stop(); err != nil {
+	if err := s.stopCoreAndCleanupRoutes(r.Context(), true); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-	if wasTUN {
-		_ = tun.CleanupStaleRoutes(r.Context(), s.effectiveSudoPassword())
-	}
-	if s.proxyManager().Active() {
-		_ = s.RestoreSystemProxy()
 	}
 	writeJSON(w, http.StatusOK, s.buildStatusPayload())
 }
@@ -222,10 +230,14 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.stopRouterTProxyIfActive()
 	_ = s.ensureOrchestrator().Stop()
 	rs := s.runtimeState()
 	st, err := s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 	if err != nil {
+		if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
+			_ = tun.CleanupStaleRoutes(r.Context(), s.effectiveSudoPassword())
+		}
 		respondError(w, err, http.StatusBadGateway)
 		return
 	}
@@ -804,7 +816,7 @@ func (s *Server) handleBatchNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	if (updated > 0 || deleted > 0) && s.ensureOrchestrator().Status().Running {
 		if deleted > 0 && len(s.store.List()) == 0 {
-			_ = s.ensureOrchestrator().Stop()
+			_ = s.stopCoreAndCleanupRoutes(r.Context(), true)
 			s.persistWantRunning(false)
 		} else {
 			rs := s.runtimeState()
@@ -838,8 +850,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	// Reconcile running core whenever any node is deleted (even if inside a group/listener) so stale outbounds never linger (B9).
 	if s.ensureOrchestrator().Status().Running {
 		if len(s.store.List()) == 0 {
-			s.stopRouterTProxyIfActive()
-			_ = s.ensureOrchestrator().Stop()
+			_ = s.stopCoreAndCleanupRoutes(r.Context(), true)
 			s.persistWantRunning(false)
 		} else {
 			_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)

@@ -150,10 +150,13 @@ func (s *Store) initialize() error {
 	_, err := s.db.Exec(fmt.Sprintf(`
 		PRAGMA foreign_keys=ON;
 		PRAGMA journal_mode=WAL;
+		PRAGMA wal_autocheckpoint=64;
+		PRAGMA journal_size_limit=524288;
 		PRAGMA secure_delete=ON;
 		PRAGMA busy_timeout=5000;
 		PRAGMA cache_size=-1024;
 		PRAGMA mmap_size=0;
+		PRAGMA wal_checkpoint(TRUNCATE);
 		CREATE TABLE IF NOT EXISTS schema_migrations(
 			version INTEGER PRIMARY KEY,
 			applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

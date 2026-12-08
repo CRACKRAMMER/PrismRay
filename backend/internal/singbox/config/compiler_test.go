@@ -2756,7 +2756,7 @@ func TestCompileBlacklistModeAndDNSSync(t *testing.T) {
 			Tag:        ruleset.TagGeoSiteGFW,
 			Format:     "binary",
 			SourceType: "remote",
-			URL:        "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs",
+			URL:        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs",
 			Enabled:    true,
 			Synced:     true,
 		},
@@ -3272,5 +3272,175 @@ func TestCompileBlacklistCustomRuleDNSPriorityAndRuleSet(t *testing.T) {
 	}
 	if openaiIdx < 0 {
 		t.Fatalf("expected custom rule_set geosite-openai to emit remote-dns rule in blacklist mode")
+	}
+}
+
+func TestCompilePrunesUnreferencedRuleSets(t *testing.T) {
+	node := &config.Node{
+		ID:       "n1",
+		Name:     "Node1",
+		Protocol: config.ProtocolVLESS,
+		Address:  "198.51.100.1",
+		Port:     443,
+		UUID:     "11111111-1111-1111-1111-111111111111",
+		Security: "tls",
+		Sni:      "edge.example.com",
+	}
+	allBuiltins := ruleset.BuiltinRuleSets("")
+
+	extractTags := func(raw []byte) map[string]bool {
+		var doc struct {
+			Route struct {
+				RuleSet []struct {
+					Tag string `json:"tag"`
+				} `json:"rule_set"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, rs := range doc.Route.RuleSet {
+			got[rs.Tag] = true
+		}
+		return got
+	}
+
+	// 1. Whitelist with BlockAds=false should load ONLY geosite-cn and geoip-cn.
+	wl := ruleset.DefaultRoutingProfile()
+	wl.Mode = "rule"
+	wl.RuleStrategy = "whitelist"
+	wl.BlockAds = false
+	outWL, err := Compile(CompileInput{
+		Nodes: []*config.Node{node}, Routing: wl, RuleSets: allBuiltins,
+		ActiveNodeID: node.ID, MixedPort: 10808, ForceRemoteRules: true,
+		SystemTailscale: &SystemTailscaleInfo{}, SystemZeroTier: &SystemZeroTierInfo{},
+	})
+	if err != nil {
+		t.Fatalf("Compile(whitelist prune) failed: %v", err)
+	}
+	wlTags := extractTags(outWL.Raw)
+	if len(wlTags) != 2 || !wlTags[ruleset.TagGeoSiteCN] || !wlTags[ruleset.TagGeoIPCN] {
+		t.Fatalf("expected only geosite-cn + geoip-cn in whitelist (BlockAds=false), got %+v", wlTags)
+	}
+
+	// 2. Blacklist (gfw) with BlockAds=false should load ONLY geosite-gfw (saving multi-MB router RAM).
+	bl := ruleset.DefaultRoutingProfile()
+	bl.Mode = "rule"
+	bl.RuleStrategy = "blacklist"
+	bl.BlacklistRuleSet = "gfw"
+	bl.BlockAds = false
+	outBL, err := Compile(CompileInput{
+		Nodes: []*config.Node{node}, Routing: bl, RuleSets: allBuiltins,
+		ActiveNodeID: node.ID, MixedPort: 10808, ForceRemoteRules: true,
+		SystemTailscale: &SystemTailscaleInfo{}, SystemZeroTier: &SystemZeroTierInfo{},
+	})
+	if err != nil {
+		t.Fatalf("Compile(blacklist gfw prune) failed: %v", err)
+	}
+	blTags := extractTags(outBL.Raw)
+	if len(blTags) != 1 || !blTags[ruleset.TagGeoSiteGFW] {
+		t.Fatalf("expected only geosite-gfw in blacklist gfw (BlockAds=false), got %+v", blTags)
+	}
+
+	// 3. Direct mode with no custom rule_set should omit route.rule_set completely.
+	dirProf := ruleset.DefaultRoutingProfile()
+	dirProf.Mode = "direct"
+	outDir, err := Compile(CompileInput{
+		Nodes: []*config.Node{node}, Routing: dirProf, RuleSets: allBuiltins,
+		ActiveNodeID: node.ID, MixedPort: 10808, ForceRemoteRules: true,
+		SystemTailscale: &SystemTailscaleInfo{}, SystemZeroTier: &SystemZeroTierInfo{},
+	})
+	if err != nil {
+		t.Fatalf("Compile(direct prune) failed: %v", err)
+	}
+	if len(extractTags(outDir.Raw)) != 0 {
+		t.Fatalf("expected 0 rule_sets in direct mode, got %+v", extractTags(outDir.Raw))
+	}
+}
+
+func TestCompileConnectivityCheckFakeIPBypassAndNodeBypassCoalescing(t *testing.T) {
+	nodes := []*config.Node{
+		{ID: "n1", Name: "CDN-1", Protocol: config.ProtocolVLESS, Address: "cdn1.example.net", Port: 10001, UUID: "11111111-1111-1111-1111-111111111111", Security: "tls"},
+		{ID: "n2", Name: "CDN-2", Protocol: config.ProtocolVLESS, Address: "cdn2.example.net", Port: 10002, UUID: "11111111-1111-1111-1111-111111111111", Security: "tls"},
+		{ID: "n3", Name: "CDN-3", Protocol: config.ProtocolVLESS, Address: "cdn3.example.net", Port: 10003, UUID: "11111111-1111-1111-1111-111111111111", Security: "tls"},
+	}
+	prof := ruleset.DefaultRoutingProfile()
+	prof.FakeIP = true
+	prof.BypassProxyNodes = true
+	prof.BlockAds = false
+	out, err := Compile(CompileInput{
+		Nodes:        nodes,
+		Routing:      prof,
+		ActiveNodeID: "n1",
+		MixedPort:    10808,
+		EnableTUN:    true,
+		TUNStack:     "mixed",
+		ResolvedNodeIPs: map[string][]string{
+			"n1": {"198.51.100.10", "198.51.100.11"},
+			"n2": {"198.51.100.10", "198.51.100.11"},
+			"n3": {"198.51.100.10", "198.51.100.11"},
+		},
+		SystemTailscale: &SystemTailscaleInfo{},
+		SystemZeroTier:  &SystemZeroTierInfo{},
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	raw := string(out.Raw)
+	for _, probeHost := range []string{
+		"ping.archlinux.org",
+		"nmcheck.gnome.org",
+		"networkcheck.kde.org",
+		"connectivity-check.ubuntu.com",
+		"captive.apple.com",
+	} {
+		if !strings.Contains(raw, probeHost) {
+			t.Fatalf("expected OS connectivity probe %q in local-dns FakeIP bypass, got:\n%s", probeHost, raw)
+		}
+	}
+
+	var doc struct {
+		Route struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	ipBypassIdx, sniffIdx := -1, -1
+	ipBypassCount := 0
+	for i, r := range doc.Route.Rules {
+		if r["action"] == "sniff" {
+			sniffIdx = i
+			if r["timeout"] != "100ms" {
+				t.Fatalf("expected sniff timeout=100ms, got %v", r["timeout"])
+			}
+		}
+		if r["outbound"] == "direct" {
+			if cidrs, ok := r["ip_cidr"].([]any); ok && len(cidrs) == 2 && cidrs[0] == "198.51.100.10/32" {
+				ipBypassIdx = i
+				ipBypassCount++
+				ports, _ := r["port"].([]any)
+				if len(ports) != 3 {
+					t.Fatalf("expected 3 ports coalesced into 1 ip_cidr bypass rule, got %+v", ports)
+				}
+			}
+		}
+	}
+	if ipBypassCount != 1 {
+		t.Fatalf("expected 1 coalesced ip_cidr bypass rule across 3 ports, got %d", ipBypassCount)
+	}
+	if ipBypassIdx < 0 || sniffIdx < 0 || ipBypassIdx >= sniffIdx {
+		t.Fatalf("expected IP proxy-node bypass (%d) BEFORE sniff (%d)", ipBypassIdx, sniffIdx)
+	}
+	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
+		cfgPath := filepath.Join(t.TempDir(), "connectivity-bypass.json")
+		if err := os.WriteFile(cfgPath, out.Raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command(binary, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check failed: %v\n%s", err, output)
+		}
 	}
 }

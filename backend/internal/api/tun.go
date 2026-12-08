@@ -54,9 +54,8 @@ func (s *Server) ShutdownCleanup(ctx context.Context) error {
 	s.stopHubAndFlushLedger()
 	s.stopRouterTProxyIfActive()
 	orch := s.ensureOrchestrator()
-	wasTUN := orch.Status().TUNEnabled
 	err := orch.Stop()
-	if wasTUN && runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" && s.mode != authservice.ModeAndroid {
 		_ = tun.CleanupStaleRoutes(ctx, s.effectiveSudoPassword())
 	}
 	if restoreErr := s.RestoreSystemProxy(); restoreErr != nil && err == nil {

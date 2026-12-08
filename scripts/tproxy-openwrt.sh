@@ -352,11 +352,20 @@ clear_policy_route() {
 	ip route flush table "$tbl" 2>/dev/null || true
 }
 
+protect_dhcp_oom() {
+	for svc in dnsmasq odhcpd; do
+		for pid in $(pidof "$svc" 2>/dev/null || true); do
+			[ -w "/proc/${pid}/oom_score_adj" ] && printf '%s' '-500' > "/proc/${pid}/oom_score_adj" 2>/dev/null || true
+		done
+	done
+}
+
 remove_dnsmasq_dropin() {
 	if [ -f "$DNSMASQ_DROPIN" ]; then
 		rm -f "$DNSMASQ_DROPIN"
 		if [ -x /etc/init.d/dnsmasq ]; then
 			/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+			protect_dhcp_oom
 		fi
 	fi
 }
@@ -375,6 +384,16 @@ wait_for_dns_port() {
 	return 1
 }
 
+validate_dnsmasq_config() {
+	command -v dnsmasq >/dev/null 2>&1 || return 0
+	for main_conf in /var/etc/dnsmasq.conf.*; do
+		[ -f "$main_conf" ] || continue
+		dnsmasq --test -C "$main_conf" >/dev/null 2>&1 || return 1
+		return 0
+	done
+	return 0
+}
+
 sync_dnsmasq_dropin() {
 	if [ "$DNS_ENABLED" != "1" ]; then
 		remove_dnsmasq_dropin
@@ -386,20 +405,34 @@ sync_dnsmasq_dropin() {
 	fi
 	mkdir -p "$DNSMASQ_DIR"
 	tmp="${DNSMASQ_DROPIN}.tmp"
+	# Never emit single-instance directives like cache-size here: OpenWrt UCI already writes
+	# cache-size into /var/etc/dnsmasq.conf.*, and repeating it causes dnsmasq (and DHCP) to abort.
 	cat > "$tmp" <<EOF
 # Managed by PrismRay Router Transparent Proxy (Fail-Open drop-in)
 no-resolv
-cache-size=0
 no-negcache
 server=${DNS_LISTEN}#${DNS_PORT}
 EOF
 	if [ ! -f "$DNSMASQ_DROPIN" ] || ! cmp -s "$tmp" "$DNSMASQ_DROPIN"; then
 		mv -f "$tmp" "$DNSMASQ_DROPIN"
+		if ! validate_dnsmasq_config; then
+			echo "WARN: dnsmasq syntax check rejected ${DNSMASQ_DROPIN}; rolling back to preserve DHCP/DNS" >&2
+			rm -f "$DNSMASQ_DROPIN"
+			return 0
+		fi
 		if [ -x /etc/init.d/dnsmasq ]; then
 			/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+			sleep 1
+			if command -v pidof >/dev/null 2>&1 && ! pidof dnsmasq >/dev/null 2>&1; then
+				echo "WARN: dnsmasq failed to start with ${DNSMASQ_DROPIN}; rolling back to preserve DHCP/DNS" >&2
+				rm -f "$DNSMASQ_DROPIN"
+				/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+			fi
+			protect_dhcp_oom
 		fi
 	else
 		rm -f "$tmp"
+		protect_dhcp_oom
 	fi
 }
 

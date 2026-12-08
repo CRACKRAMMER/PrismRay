@@ -157,8 +157,7 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 			s.opMu.Lock()
 			rs := s.runtimeState()
 			if len(s.store.List()) == 0 {
-				s.stopRouterTProxyIfActive()
-				_ = s.ensureOrchestrator().Stop()
+				_ = s.stopCoreAndCleanupRoutes(r.Context(), true)
 				s.persistWantRunning(false)
 			} else {
 				_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)

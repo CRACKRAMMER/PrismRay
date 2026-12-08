@@ -456,6 +456,21 @@ func (p *RoutingProfile) Normalize() {
 	}
 }
 
+const (
+	legacyBrokenGeoSiteGFWURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs"
+	canonicalGeoSiteGFWURL    = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs"
+)
+
+// MigrateBuiltinRuleSetURL upgrades known dead upstream built-in .srs URLs (such as the
+// 404 SagerNet/sing-geosite/rule-set/geosite-gfw.srs path) to their verified canonical mirror.
+func MigrateBuiltinRuleSetURL(id, rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if id == "builtin-geosite-gfw" && strings.EqualFold(trimmed, legacyBrokenGeoSiteGFWURL) {
+		return canonicalGeoSiteGFWURL
+	}
+	return trimmed
+}
+
 // BuiltinRuleSets returns the canonical 2026 sing-box .srs rule sets.
 func BuiltinRuleSets(dir string) []RuleSetSpec {
 	specs := []RuleSetSpec{
@@ -491,7 +506,7 @@ func BuiltinRuleSets(dir string) []RuleSetSpec {
 			Tag:            TagGeoSiteGFW,
 			Format:         "binary",
 			SourceType:     "remote",
-			URL:            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs",
+			URL:            canonicalGeoSiteGFWURL,
 			UpdateInterval: "24h",
 			Enabled:        true,
 		},

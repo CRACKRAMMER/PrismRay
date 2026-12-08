@@ -22,9 +22,11 @@ TPROXY_PORT="${TPROXY_PORT:-12345}"
 DNS_PORT="${DNS_PORT:-1053}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/prismray}"
 SINGBOX_TAGS="${SINGBOX_TAGS:-with_quic,with_wireguard,with_utls,with_clash_api}"
-SERVER_GOMEMLIMIT="${SERVER_GOMEMLIMIT:-18MiB}"
-CORE_GOMEMLIMIT="${CORE_GOMEMLIMIT:-24MiB}"
-GO_GC="${GO_GC:-25}"
+SERVER_GOMEMLIMIT="${SERVER_GOMEMLIMIT:-16MiB}"
+CORE_GOMEMLIMIT="${CORE_GOMEMLIMIT:-20MiB}"
+GO_GC="${GO_GC:-20}"
+SERVER_OOM_SCORE_ADJ="${SERVER_OOM_SCORE_ADJ:-200}"
+CORE_OOM_SCORE_ADJ="${CORE_OOM_SCORE_ADJ:-400}"
 ROUTER_TZ="${ROUTER_TZ:-CST-8}"
 ROUTER_TZ_NAME="${ROUTER_TZ_NAME:-Asia/Shanghai}"
 ROUTER_TZ_OFFSET_SEC="${ROUTER_TZ_OFFSET_SEC:-28800}"
@@ -204,6 +206,13 @@ start_service() {
 	[ -x "\${PROG}" ] || return 1
 	mkdir -p "\${DATA_DIR}" "\${INSTALL_DIR}/backup"
 
+	# Shield DHCP / LAN DNS daemons from Linux OOM killer on low-RAM routers.
+	for svc in dnsmasq odhcpd; do
+		for pid in \$(pidof "\${svc}" 2>/dev/null || true); do
+			[ -w "/proc/\${pid}/oom_score_adj" ] && printf '%s' '-500' > "/proc/\${pid}/oom_score_adj" 2>/dev/null || true
+		done
+	done
+
 	procd_open_instance "\${NAME}"
 	procd_set_param command "\${PROG}" \
 		--mode web \
@@ -213,8 +222,10 @@ start_service() {
 	procd_set_param env \
 		GOMEMLIMIT="${SERVER_GOMEMLIMIT}" \
 		GOGC="${GO_GC}" \
+		PRISMRAY_OOM_SCORE_ADJ="${SERVER_OOM_SCORE_ADJ}" \
 		PRISMRAY_CORE_GOMEMLIMIT="${CORE_GOMEMLIMIT}" \
 		PRISMRAY_CORE_GOGC="${GO_GC}" \
+		PRISMRAY_CORE_OOM_SCORE_ADJ="${CORE_OOM_SCORE_ADJ}" \
 		TZ="${ROUTER_TZ}" \
 		PRISMRAY_TZ_NAME="${ROUTER_TZ_NAME}" \
 		PRISMRAY_TZ_OFFSET_SEC="${ROUTER_TZ_OFFSET_SEC}"

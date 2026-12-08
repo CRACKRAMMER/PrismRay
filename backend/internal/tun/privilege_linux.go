@@ -196,8 +196,17 @@ func CleanupStaleRoutes(ctx context.Context, sudoPassword []byte) error {
 	linkExists := ipBin != "" && exec.CommandContext(ctx, ipBin, "link", "show", "prismray0").Run() == nil
 	rule4Out, _ := exec.CommandContext(ctx, ipBin, "-4", "rule", "show").Output()
 	rule6Out, _ := exec.CommandContext(ctx, ipBin, "-6", "rule", "show").Output()
-	rule4Exists := ipBin != "" && (bytes.Contains(rule4Out, []byte("2178")) || bytes.Contains(rule4Out, []byte("32778:")))
-	rule6Exists := ipBin != "" && (bytes.Contains(rule6Out, []byte("2178")) || bytes.Contains(rule6Out, []byte("32778:")))
+	route4Out, _ := exec.CommandContext(ctx, ipBin, "-4", "route", "show", "table", "2178").Output()
+	route6Out, _ := exec.CommandContext(ctx, ipBin, "-6", "route", "show", "table", "2178").Output()
+	hasPrismRayRule := func(out []byte) bool {
+		return bytes.Contains(out, []byte("2178")) ||
+			bytes.Contains(out, []byte("32778:")) ||
+			bytes.Contains(out, []byte("5256:")) ||
+			bytes.Contains(out, []byte("5257:")) ||
+			bytes.Contains(out, []byte("5258:"))
+	}
+	rule4Exists := ipBin != "" && (hasPrismRayRule(rule4Out) || len(bytes.TrimSpace(route4Out)) > 0)
+	rule6Exists := ipBin != "" && (hasPrismRayRule(rule6Out) || len(bytes.TrimSpace(route6Out)) > 0)
 
 	prismrayNFTStale := false
 	if nftBin != "" {

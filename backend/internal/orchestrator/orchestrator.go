@@ -1217,7 +1217,9 @@ func (o *Orchestrator) stopLocked() {
 	o.appPackages = nil
 	o.mu.Unlock()
 
-	_ = terminateAndWait(sbProc, 2*time.Second)
+	// Allow sing-box up to 5s to cleanly tear down TUN auto_redirect nftables & iproute2 rules
+	// before escalating to SIGKILL (important when running non-root via setcap without cached sudo).
+	_ = terminateAndWait(sbProc, 5*time.Second)
 	_ = terminateAndWait(xProc, 2*time.Second)
 	if wasRunning {
 		o.AppendLog("system", "info", "proxy cores stopped")
@@ -2366,6 +2368,13 @@ func spawnCmdWithEnv(core, bin string, args []string, stdinData []byte, extraEnv
 			_ = stdinPipe.Close()
 		}
 		return nil, err
+	}
+	if runtime.GOOS == "linux" && cmd.Process != nil {
+		if rawAdj := strings.TrimSpace(os.Getenv("PRISMRAY_CORE_OOM_SCORE_ADJ")); rawAdj != "" {
+			if adj, convErr := strconv.Atoi(rawAdj); convErr == nil && adj >= -1000 && adj <= 1000 {
+				_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte(strconv.Itoa(adj)), 0o644)
+			}
+		}
 	}
 	if stdinPipe != nil {
 		// Synchronously deliver credentials and close stdin before caller zeroes stdinData,

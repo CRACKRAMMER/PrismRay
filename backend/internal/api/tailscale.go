@@ -484,8 +484,9 @@ func (s *Server) handleTailscaleResetState(w http.ResponseWriter, r *http.Reques
 	orch := s.ensureOrchestrator()
 	running := orch.Status().Running
 	if running {
-		// Stop sing-box BEFORE deleting tailscale-state so an exiting tsnet cannot write stale
-		// state back into the recreated directory.
+		// Tear down transparent firewall (Fail-Open) and stop sing-box BEFORE deleting
+		// tailscale-state so an exiting tsnet cannot write stale state back.
+		s.stopRouterTProxyIfActive()
 		_ = orch.Stop()
 	}
 	if rmErr := os.RemoveAll(dir); rmErr != nil && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {

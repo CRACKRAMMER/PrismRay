@@ -883,3 +883,31 @@ func TestSecurityHardeningSettingsBackupAuthAndSSRF(t *testing.T) {
 		t.Fatalf("expected 200 for valid Android biometric_kek unlock, got %d %s", recAndGood.Code, recAndGood.Body.String())
 	}
 }
+
+func TestEffectiveRuleSetsMigratesLegacyGeoSiteGFWURL(t *testing.T) {
+	s := testServer(t, "")
+	if err := s.store.SaveRuleSet(storage.RuleSetRecord{
+		ID:         "builtin-geosite-gfw",
+		Tag:        ruleset.TagGeoSiteGFW,
+		Format:     "binary",
+		SourceType: "remote",
+		URL:        "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	specs, err := s.effectiveRuleSets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantURL := "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs"
+	for _, sp := range specs {
+		if sp.ID == "builtin-geosite-gfw" {
+			if sp.URL != wantURL {
+				t.Fatalf("expected migrated URL %q, got %q", wantURL, sp.URL)
+			}
+			return
+		}
+	}
+	t.Fatal("builtin-geosite-gfw missing from effectiveRuleSets")
+}

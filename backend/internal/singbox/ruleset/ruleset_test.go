@@ -92,17 +92,30 @@ func TestDefaultRemoteDNSAndMirrorURLs(t *testing.T) {
 }
 
 func TestRuleStrategyBlacklistAndLegacyMigration(t *testing.T) {
-	// BuiltinRuleSets must include geosite-gfw for blacklist mode.
+	// BuiltinRuleSets must include geosite-gfw pointing at the working MetaCubeX .srs endpoint.
 	builtins := BuiltinRuleSets(t.TempDir())
 	foundGFW := false
 	for _, rs := range builtins {
 		if rs.ID == "builtin-geosite-gfw" && rs.Tag == TagGeoSiteGFW {
 			foundGFW = true
+			if rs.URL != "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs" {
+				t.Fatalf("expected working MetaCubeX geosite-gfw URL, got %q", rs.URL)
+			}
+			mirrors := MirrorURLs(rs.URL)
+			if len(mirrors) != 1 || mirrors[0] != "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/gfw.srs" {
+				t.Fatalf("unexpected geosite-gfw mirrors: %+v", mirrors)
+			}
 			break
 		}
 	}
 	if !foundGFW {
 		t.Fatalf("expected BuiltinRuleSets to include builtin-geosite-gfw (%s)", TagGeoSiteGFW)
+	}
+	if got := MigrateBuiltinRuleSetURL("builtin-geosite-gfw", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs"); got != "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs" {
+		t.Fatalf("expected legacy 404 geosite-gfw URL to migrate, got %q", got)
+	}
+	if got := MigrateBuiltinRuleSetURL("builtin-geosite-gfw", "https://example.com/custom-gfw.srs"); got != "https://example.com/custom-gfw.srs" {
+		t.Fatalf("expected custom URL to stay untouched, got %q", got)
 	}
 
 	// Legacy BypassCN=false with empty RuleStrategy migrates to "custom" + "proxy" final outbound.

@@ -150,8 +150,24 @@ func initLocalTimezone() {
 	}
 }
 
+func applyOOMScoreAdj() {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	raw := strings.TrimSpace(os.Getenv("PRISMRAY_OOM_SCORE_ADJ"))
+	if raw == "" {
+		return
+	}
+	adj, err := strconv.Atoi(raw)
+	if err != nil || adj < -1000 || adj > 1000 {
+		return
+	}
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(adj)), 0o644)
+}
+
 func main() {
 	initLocalTimezone()
+	applyOOMScoreAdj()
 	log.SetOutput(os.Stderr)
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
