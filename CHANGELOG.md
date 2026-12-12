@@ -4,6 +4,14 @@ All notable changes to PrismRay are documented in this file.
 
 > 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [1.2.1] - 2026-12-12
+
+### Highlights
+- **OpenWrt router performance, bypass-range DNS latency & auto-tiered memory/GC tuning**: Replaced global `dnsmasq` rewrite/restarts with per-source `iptables -t nat PREROUTING -> PRISMRAY_DNS` split DNS so `.1–.99` bypassed LAN clients hit native `dnsmasq`/ISP DNS with zero `sing-box` traversal, plus `lan-dns` rules for `.lan`/`.local`/`.arpa`; omitted `process_name` rules in router transparent mode to eliminate `SOCK_DIAG` + `/proc` scan jitter; moved `PRISMRAY_DIVERT` earlier, auto-restored `mtkhnat` when disabled, and added mounted-state short-circuiting to stop idle `tproxy.sh stop` fork loops; added configurable & `MemTotal`-based auto-tiered `mem_profile` / `GOMEMLIMIT` / `GOGC` across [deploy-openwrt.sh](scripts/deploy-openwrt.sh), [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh), control plane, `sing-box`, and Settings UI.
+- **Health checks, `DetourID` relay timeout & `keep_retrying` outage fixes**: Excluded `block-out` from the top-level `"proxy"` selector unless `outage_policy == "kill_switch"` and synced the active target via Clash API after startup so `cache.db` cannot resurrect `"block-out"`; dynamically scaled probe timeouts by `connect_timeout` and detour hop count (`7s–18s`), pre-probed upstream `DetourID` relay groups bottom-up, and fell back to concurrent per-member `/proxies/{tag}/delay` probes when `sing-box` returns an empty `{}` busy-race map; fixed `outageEvalMu` serialization, fresh retry contexts, `loadbalance` dead-shard recovery, and manual-probe outage clearing; upgraded the Overview Kill Switch card to a 3-way Outage Policy selector with live recovery countdown and lightweight status polling.
+- **Per-listener independent routing policies**: Added `ListenConfig.RoutingPolicy` (`default` / `inherit` / `rule` [Whitelist, Blacklist `!CN` or `GFW`, Custom] / `global` / `direct`, with per-listener `bypass_lan`, `block_ads`, and `custom_rules_mode`), compiling isolated `inbound: ["in-<id>"]` rules, retaining/syncing referenced `.srs` rule-sets, updating the routing simulator, and adding the `ListenerRoutingModal` editor and badges across Settings and Overview.
+- **Security & concurrency hardening**: Made proxied DoH SSRF verification fail-closed on transport errors or non-200 HTTP responses with a bounded response body; removed legacy `GET /api/export` and `GET /api/nodes/{id}/probe` endpoints; added listener, core port-conflict, and detour-cycle validation to `POST /api/restore`; fixed `s.cfg`/`s.lastHealth` data races; guarded `/api/router/tproxy/hwnat` on Linux desktop; aligned backup `interval_seconds >= 15`; hardened `deploy-openwrt.sh` parameter validation; and gated `proxy_running`/`tailscale_running` on unauthenticated Web `/api/auth/status`.
+
 ## [1.2.0] - 2026-12-07
 
 ### Highlights

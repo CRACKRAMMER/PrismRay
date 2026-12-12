@@ -409,6 +409,7 @@ func (s *Server) RestoreLastSession(ctx context.Context) {
 	s.maybeSeedCommonRules()
 	// Hydrate persisted Linux desktop TPROXY / LAN-relay TUN configuration before reconciling (B4).
 	s.hydrateDesktopTransparentConfig()
+	s.hydrateRouterTransparentConfig()
 
 	effectiveTUN := wantTUN
 	if effectiveTUN && !s.runtimeCapabilities().TUN.Supported {

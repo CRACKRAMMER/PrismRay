@@ -739,6 +739,8 @@ func (s *Server) RunMaintenance(ctx context.Context) {
 	tickInterval := 15 * time.Second
 	if s.isAndroidPowerMode() {
 		tickInterval = 60 * time.Second
+	} else if s.isOpenWrtRouterMode() {
+		tickInterval = 30 * time.Second
 	}
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
@@ -827,6 +829,9 @@ func (s *Server) maintainMultiNICFailover(ctx context.Context) {
 	// Check more frequently during the first 90s after process launch to catch boot-order races
 	// where tailscale0 / ZeroTier / DHCP finishes coming up after PrismRay autostarted.
 	checkInterval := 30 * time.Second
+	if s.isOpenWrtRouterMode() {
+		checkInterval = 120 * time.Second
+	}
 	if !s.startedAt.IsZero() && time.Since(s.startedAt) < 90*time.Second {
 		checkInterval = 12 * time.Second
 	}

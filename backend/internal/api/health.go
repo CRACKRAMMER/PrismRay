@@ -17,13 +17,16 @@ import (
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/storage"
 )
 
-func (s *Server) probeEnvOptions() (localDNS string, androidMode bool, protectPath string) {
+func (s *Server) probeEnvOptions() (localDNS string, androidMode bool, protectPath string, defaultMark uint32) {
 	if profile, err := s.routingProfile(); err == nil && strings.TrimSpace(profile.LocalDNS) != "" {
 		localDNS = strings.TrimSpace(profile.LocalDNS)
 	}
 	androidMode = s.mode == auth.ModeAndroid
 	protectPath = s.effectiveProtectPath()
-	return localDNS, androidMode, protectPath
+	if cfg := s.configSnapshot(); cfg != nil {
+		defaultMark = cfg.SingBox.DefaultMark
+	}
+	return localDNS, androidMode, protectPath, defaultMark
 }
 
 const defaultProbeURL = "https://www.gstatic.com/generate_204"
@@ -81,7 +84,7 @@ func (s *Server) probeNodesAndPersist(
 		allNodes = s.store.List()
 		allGroups, _ = s.store.ListGroups()
 	}
-	localDNS, androidMode, protectPath := s.probeEnvOptions()
+	localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
 	rawResults := s.ensureOrchestrator().ProbeNodesWithOptions(ctx, targets, orchestrator.ProbeOptions{
 		Mode:         normMode,
 		TestURL:      testURL,
@@ -90,6 +93,7 @@ func (s *Server) probeNodesAndPersist(
 		LocalDNS:     localDNS,
 		AndroidMode:  androidMode,
 		ProtectPath:  protectPath,
+		DefaultMark:  defaultMark,
 		Timeout:      timeout,
 		AllNodes:     allNodes,
 		AllGroups:    allGroups,
@@ -227,11 +231,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		upURL = hs.SpeedUpURL
 	}
 	mode := normalizeProbeMode(req.Mode)
-	ordered, _ := s.probeNodesAndPersist(r.Context(), []*config.Node{n}, mode, cleanURL, downURL, upURL, 10*time.Second)
+	allNodes := s.store.List()
+	allGroups, _ := s.store.ListGroups()
+	if mode == "urltest" && s.ensureOrchestrator().Status().Running {
+		if clash := s.ensureOrchestrator().ClashClient(); clash != nil {
+			s.probeUpstreamDetourGroups(r.Context(), n.ID, "", cleanURL, hs, clash.ProbeDelay, clash.ProbeGroupDelay)
+		}
+	}
+	hops := detourChainHopsForNode(n.ID, "", allNodes, allGroups)
+	probeTimeout := time.Duration(computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, hops)) * time.Millisecond
+	if probeTimeout < 10*time.Second {
+		probeTimeout = 10 * time.Second
+	}
+	ordered, rawResults := s.probeNodesAndPersist(r.Context(), []*config.Node{n}, mode, cleanURL, downURL, upURL, probeTimeout)
 	if len(ordered) == 0 {
 		http.Error(w, "probe produced no result", http.StatusBadGateway)
 		return
 	}
+	s.maybeRecoverOutageFromManualProbe(r.Context(), rawResults)
 	res := ordered[0]
 	if res.Error != "" && mode == "urltest" {
 		http.Error(w, res.Error, http.StatusBadGateway)
@@ -300,6 +317,7 @@ func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 	}
 
 	allNodes := s.store.List()
+	allGroups, _ := s.store.ListGroups()
 	var targets []*config.Node
 	if len(req.NodeIDs) == 0 {
 		targets = allNodes
@@ -314,8 +332,20 @@ func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if req.TimeoutMS < 500 {
+		maxHops := 0
+		for _, n := range targets {
+			if h := detourChainHopsForNode(n.ID, "", allNodes, allGroups); h > maxHops {
+				maxHops = h
+			}
+		}
+		if dynamic := time.Duration(computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, maxHops)) * time.Millisecond; dynamic > timeout {
+			timeout = dynamic
+		}
+	}
 
 	ordered, rawResults := s.probeNodesAndPersist(r.Context(), targets, req.Mode, cleanURL, downURL, upURL, timeout)
+	s.maybeRecoverOutageFromManualProbe(r.Context(), rawResults)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode":    normalizeProbeMode(req.Mode),

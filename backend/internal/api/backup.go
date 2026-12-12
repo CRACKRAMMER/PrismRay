@@ -242,8 +242,15 @@ func validateFullBackup(b FullBackup) error {
 		if _, err := validateHTTPSProbeURL(b.Health.URL); err != nil {
 			return err
 		}
-		if b.Health.IntervalSeconds != 0 && b.Health.IntervalSeconds < 30 {
-			return &httpError{Code: http.StatusBadRequest, Msg: "health interval must be >= 30s"}
+		if b.Health.IntervalSeconds != 0 && b.Health.IntervalSeconds < 15 {
+			return &httpError{Code: http.StatusBadRequest, Msg: "health interval must be >= 15s"}
+		}
+	}
+	for _, l := range b.Listeners {
+		if l != nil && l.RoutingPolicy != nil {
+			if err := l.RoutingPolicy.NormalizeAndValidate(); err != nil {
+				return &httpError{Code: http.StatusBadRequest, Msg: err.Error()}
+			}
 		}
 	}
 	return nil
@@ -798,6 +805,11 @@ func (s *Server) validateMergeBundle(b *FullBackup) error {
 		if l.Port < 1 || l.Port > 65535 || l.Address == "" ||
 			(l.Protocol != "http" && l.Protocol != "socks" && l.Protocol != "mixed") {
 			return &httpError{Code: http.StatusBadRequest, Msg: fmt.Sprintf("invalid listener %q", l.ID)}
+		}
+		if l.RoutingPolicy != nil {
+			if err := l.RoutingPolicy.NormalizeAndValidate(); err != nil {
+				return &httpError{Code: http.StatusBadRequest, Msg: err.Error()}
+			}
 		}
 		for _, nid := range l.NodeIDs {
 			if !knownNodes[nid] {

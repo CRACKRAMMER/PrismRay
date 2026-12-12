@@ -981,9 +981,9 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 	if outagePol == "kill_switch" {
 		proxyMembers = append(proxyMembers, BlockOutboundTag)
 	} else if !hasProxyTargets {
-		proxyMembers = []string{"direct", BlockOutboundTag}
-	} else {
-		proxyMembers = append(proxyMembers, BlockOutboundTag, "direct")
+		proxyMembers = []string{"direct"}
+	} else if outagePol == "direct_fallback" {
+		proxyMembers = append(proxyMembers, "direct")
 	}
 
 	defaultProxy := proxyMembers[0]
@@ -1949,6 +1949,22 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 		})
 	}
 
+	if routerDNSActive {
+		// Per-source NAT DNS redirection leaves stock OpenWrt dnsmasq on 127.0.0.1:53 without
+		// forwarding back to sing-box:1053, so .lan / .local / .arpa hostnames resolve locally
+		// via dnsmasq with zero DNS loop.
+		servers = append(servers, map[string]any{
+			"tag":         "lan-dns",
+			"type":        "udp",
+			"server":      "127.0.0.1",
+			"server_port": 53,
+		})
+		rules = append(rules, map[string]any{
+			"domain_suffix": []string{".lan", ".local", ".arpa", ".home.arpa"},
+			"server":        "lan-dns",
+		})
+	}
+
 	// RFC 6761 §6.4: .invalid is reserved to never exist; answer locally in 0ms instead of
 	// forwarding probes (e.g. disabled.invalid) upstream and logging spurious NXDOMAIN errors.
 	rules = append(rules, map[string]any{
@@ -2198,6 +2214,338 @@ func cloneRuleMap(src map[string]any) map[string]any {
 		dst[k] = v
 	}
 	return dst
+}
+
+func wrapRuleWithInbound(inboundTag string, cond map[string]any) map[string]any {
+	if len(cond) == 0 {
+		return map[string]any{"inbound": []string{inboundTag}}
+	}
+	if cond["type"] == "logical" || cond["invert"] == true || cond["inbound"] != nil {
+		return map[string]any{
+			"type": "logical",
+			"mode": "and",
+			"rules": []map[string]any{
+				{"inbound": []string{inboundTag}},
+				cloneRuleMap(cond),
+			},
+		}
+	}
+	wrapped := cloneRuleMap(cond)
+	wrapped["inbound"] = []string{inboundTag}
+	return wrapped
+}
+
+func compileCustomRuleMatch(cr ruleset.RoutingRule, in CompileInput, ruleSetTags map[string]bool, includeInbound bool) map[string]any {
+	rule := map[string]any{}
+	if len(cr.Domains) > 0 {
+		rule["domain"] = cr.Domains
+	}
+	if len(cr.DomainSuffix) > 0 {
+		rule["domain_suffix"] = cr.DomainSuffix
+	}
+	if len(cr.DomainKeyword) > 0 {
+		rule["domain_keyword"] = cr.DomainKeyword
+	}
+	if len(cr.DomainRegex) > 0 {
+		rule["domain_regex"] = cr.DomainRegex
+	}
+	if len(cr.IPCIDR) > 0 {
+		rule["ip_cidr"] = cr.IPCIDR
+	}
+	if len(cr.SourceIPCIDR) > 0 {
+		rule["source_ip_cidr"] = cr.SourceIPCIDR
+	}
+	if cr.IPIsPrivate {
+		rule["ip_is_private"] = true
+	}
+	if len(cr.Network) > 0 {
+		rule["network"] = cr.Network
+	}
+	if len(cr.ProcessName) > 0 {
+		rule["process_name"] = cr.ProcessName
+	}
+	if len(cr.ProcessPath) > 0 {
+		rule["process_path"] = cr.ProcessPath
+	}
+	if len(cr.PackageName) > 0 {
+		if in.AndroidMode && in.AndroidAppSocksPort > 0 {
+			rule["auth_user"] = cr.PackageName
+		} else {
+			rule["package_name"] = cr.PackageName
+		}
+	}
+	if len(cr.Port) > 0 {
+		rule["port"] = cr.Port
+	}
+	if len(cr.PortRange) > 0 {
+		rule["port_range"] = cr.PortRange
+	}
+	if len(cr.SourcePort) > 0 {
+		rule["source_port"] = cr.SourcePort
+	}
+	if len(cr.Protocol) > 0 {
+		rule["protocol"] = cr.Protocol
+	}
+	if includeInbound && len(cr.Inbound) > 0 {
+		rule["inbound"] = cr.Inbound
+	}
+	var validRS []string
+	for _, rsTag := range cr.RuleSet {
+		if ruleSetTags[rsTag] {
+			validRS = append(validRS, rsTag)
+		}
+	}
+	if len(validRS) > 0 {
+		rule["rule_set"] = validRS
+	}
+	if len(rule) == 0 {
+		return nil
+	}
+	if cr.Invert {
+		rule["invert"] = true
+	}
+	return rule
+}
+
+func resolveCustomRuleOutbound(rawOutbound, defaultProxyTag string, includedTags map[string]bool, nameToTag map[string]string) string {
+	outTag := strings.TrimSpace(rawOutbound)
+	if outTag == "" || strings.EqualFold(outTag, "proxy") {
+		if defaultProxyTag != "" {
+			return defaultProxyTag
+		}
+		return "proxy"
+	}
+	if strings.EqualFold(outTag, "direct") {
+		return "direct"
+	}
+	if includedTags[outTag] {
+		return outTag
+	}
+	if includedTags[NodeTag(outTag)] {
+		return NodeTag(outTag)
+	}
+	if includedTags[GroupTag(outTag)] {
+		return GroupTag(outTag)
+	}
+	if mapped, ok := nameToTag[strings.ToLower(outTag)]; ok && includedTags[mapped] {
+		return mapped
+	}
+	if defaultProxyTag != "" {
+		return defaultProxyTag
+	}
+	return "proxy"
+}
+
+func appendListenerScopedRoutes(
+	rules *[]map[string]any,
+	l *config.ListenConfig,
+	target string,
+	routing ruleset.RoutingProfile,
+	in CompileInput,
+	ruleSetTags map[string]bool,
+	includedTags map[string]bool,
+	nameToTag map[string]string,
+	lbShards map[string][]string,
+	activeTag string,
+	preResolveIPv4 bool,
+) {
+	inTag := "in-" + l.ID
+	if target == "" {
+		target = "proxy"
+	}
+	shardTarget := target
+	if target == "proxy" {
+		shardTarget = activeTag
+	}
+
+	pol := l.RoutingPolicy
+	if pol == nil || !pol.IsActive() {
+		// Legacy behavior: dedicated exit listeners route directly to their bound exit;
+		// default-proxy listeners fall through to the global routing table.
+		if target != "proxy" {
+			appendShardedOrDirectRoute(rules, map[string]any{
+				"inbound": []string{inTag},
+			}, target, target, lbShards, preResolveIPv4)
+		}
+		return
+	}
+
+	effMode := strings.ToLower(strings.TrimSpace(pol.Mode))
+	effStrategy := pol.EffectiveRuleStrategy()
+	effBLTag := pol.EffectiveBlacklistRuleSetTag()
+	effCustomFinal := pol.EffectiveCustomFinalOutbound()
+	effBypassLAN := pol.BypassLANEnabled()
+	effBlockAds := pol.BlockAds
+	effCustomRulesMode := pol.EffectiveCustomRulesMode()
+	var effCustomRules []ruleset.RoutingRule
+
+	if effMode == "inherit" {
+		if target == "proxy" {
+			// Default-proxy listener with "inherit" falls through directly to the global routing table
+			// without duplicating global rules per inbound.
+			return
+		}
+		effMode = strings.ToLower(strings.TrimSpace(routing.Mode))
+		if effMode == "" {
+			effMode = "rule"
+		}
+		effStrategy = routing.EffectiveRuleStrategy()
+		effBLTag = routing.EffectiveBlacklistRuleSetTag()
+		effCustomFinal = routing.EffectiveCustomFinalOutbound()
+		effBypassLAN = routing.BypassLAN
+		effBlockAds = routing.BlockAds
+		if routing.CustomRulesEnabledOrDefault() {
+			effCustomRules = append(effCustomRules, routing.CustomRules...)
+		}
+	} else if effMode == "rule" {
+		switch effCustomRulesMode {
+		case "inherit":
+			if routing.CustomRulesEnabledOrDefault() {
+				effCustomRules = append(effCustomRules, routing.CustomRules...)
+			}
+		case "append":
+			effCustomRules = append(effCustomRules, pol.CustomRules...)
+			if routing.CustomRulesEnabledOrDefault() {
+				effCustomRules = append(effCustomRules, routing.CustomRules...)
+			}
+		case "override":
+			effCustomRules = append(effCustomRules, pol.CustomRules...)
+		case "off":
+		}
+	}
+
+	if effMode == "direct" {
+		*rules = append(*rules, map[string]any{
+			"inbound":  []string{inTag},
+			"outbound": "direct",
+		})
+		return
+	}
+
+	if effBypassLAN {
+		if routing.FakeIP {
+			if privCIDRs := buildFakeIPSafePrivateCIDRs(routing); len(privCIDRs) > 0 {
+				*rules = append(*rules, map[string]any{
+					"inbound":  []string{inTag},
+					"ip_cidr":  privCIDRs,
+					"outbound": "direct",
+				})
+			}
+		} else {
+			*rules = append(*rules, map[string]any{
+				"inbound":       []string{inTag},
+				"ip_is_private": true,
+				"outbound":      "direct",
+			})
+		}
+	}
+
+	if effMode == "global" {
+		appendShardedOrDirectRoute(rules, map[string]any{
+			"inbound": []string{inTag},
+		}, shardTarget, target, lbShards, preResolveIPv4)
+		return
+	}
+
+	// Independent "rule" mode scoped strictly to inbound in-<l.ID>.
+	if effBlockAds && ruleSetTags[ruleset.TagGeoSiteAds] {
+		*rules = append(*rules, map[string]any{
+			"type": "logical",
+			"mode": "and",
+			"rules": []map[string]any{
+				{"inbound": []string{inTag}},
+				{"rule_set": ruleset.TagGeoSiteAds},
+				{"domain_suffix": ruleset.GooglePlayAllowlistDomains, "invert": true},
+			},
+			"action": "reject",
+		})
+	}
+
+	for _, cr := range effCustomRules {
+		if !cr.Enabled {
+			continue
+		}
+		if len(cr.Inbound) > 0 {
+			matched := false
+			for _, ib := range cr.Inbound {
+				if strings.TrimSpace(ib) == inTag {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		match := compileCustomRuleMatch(cr, in, ruleSetTags, false)
+		if match == nil {
+			continue
+		}
+		scoped := wrapRuleWithInbound(inTag, match)
+		if cr.Outbound == "block" || cr.Outbound == "reject" {
+			scoped["action"] = "reject"
+			*rules = append(*rules, scoped)
+			continue
+		}
+		outTag := resolveCustomRuleOutbound(cr.Outbound, target, includedTags, nameToTag)
+		crShardTarget := outTag
+		if outTag == "proxy" {
+			crShardTarget = activeTag
+		}
+		appendShardedOrDirectRoute(rules, scoped, crShardTarget, outTag, lbShards, preResolveIPv4)
+	}
+
+	switch effStrategy {
+	case "whitelist":
+		var cnSets []string
+		if ruleSetTags[ruleset.TagGeoSiteCN] {
+			cnSets = append(cnSets, ruleset.TagGeoSiteCN)
+		}
+		if ruleSetTags[ruleset.TagGeoIPCN] {
+			cnSets = append(cnSets, ruleset.TagGeoIPCN)
+		}
+		if len(cnSets) > 0 {
+			*rules = append(*rules, map[string]any{
+				"type": "logical",
+				"mode": "and",
+				"rules": []map[string]any{
+					{"inbound": []string{inTag}},
+					{"rule_set": cnSets},
+					{"domain_suffix": ruleset.GooglePlayAllowlistDomains, "invert": true},
+				},
+				"outbound": "direct",
+			})
+		}
+		appendShardedOrDirectRoute(rules, map[string]any{
+			"inbound": []string{inTag},
+		}, shardTarget, target, lbShards, preResolveIPv4)
+	case "blacklist":
+		if ruleSetTags[effBLTag] {
+			appendShardedOrDirectRoute(rules, map[string]any{
+				"inbound":  []string{inTag},
+				"rule_set": []string{effBLTag},
+			}, shardTarget, target, lbShards, preResolveIPv4)
+		}
+		appendShardedOrDirectRoute(rules, map[string]any{
+			"inbound":       []string{inTag},
+			"domain_suffix": ruleset.GooglePlayAllowlistDomains,
+		}, shardTarget, target, lbShards, preResolveIPv4)
+		*rules = append(*rules, map[string]any{
+			"inbound":  []string{inTag},
+			"outbound": "direct",
+		})
+	default: // "custom"
+		if effCustomFinal == "direct" {
+			*rules = append(*rules, map[string]any{
+				"inbound":  []string{inTag},
+				"outbound": "direct",
+			})
+		} else {
+			appendShardedOrDirectRoute(rules, map[string]any{
+				"inbound": []string{inTag},
+			}, shardTarget, target, lbShards, preResolveIPv4)
+		}
+	}
 }
 
 func appendShardedOrDirectRoute(
@@ -2708,18 +3056,26 @@ func buildRoute(
 	if routing.HijackDNSEnabled() {
 		rules = append(rules, map[string]any{"protocol": "dns", "action": "hijack-dns"})
 	}
-	// Dedicated multi-inbound listener bindings take priority over global/direct/general rules
-	// so secondary listening ports reliably steer to their bound node, group, or direct exit.
+	// Dedicated multi-inbound listener bindings & independent per-listener routing policies
+	// run BEFORE global rules (after security/sniff guards) so each listener port can isolate
+	// its own target exit and whitelist/blacklist/adblock/custom-rule policy.
 	for _, l := range listeners {
 		if l == nil || !l.Enabled {
 			continue
 		}
-		target := listenerTargets[l.ID]
-		if target != "" && target != "proxy" {
-			appendShardedOrDirectRoute(&rules, map[string]any{
-				"inbound": []string{"in-" + l.ID},
-			}, target, target, lbShards, preResolveIPv4)
-		}
+		appendListenerScopedRoutes(
+			&rules,
+			l,
+			listenerTargets[l.ID],
+			routing,
+			in,
+			ruleSetTags,
+			includedTags,
+			nameToTag,
+			lbShards,
+			activeTag,
+			preResolveIPv4,
+		)
 	}
 	// Route Tailscale CGNAT/ULA subnets, user-declared Tailnet subnets, and MagicDNS domains
 	// to tailscale-ep BEFORE Direct, Global, and BypassLAN so Tailscale stays reachable in all modes.
@@ -2802,13 +3158,17 @@ func buildRoute(
 		if !in.AndroidMode {
 			// Exempt external mesh VPN P2P/STUN/WireGuard/VL1 UDP transport directly BEFORE WebRTC and Global rules
 			// so auto_redirect output_udp_icmp never proxies Tailscale (UDP 41641/STUN) or ZeroTier (UDP 9993/STUN).
+			// Omit process_name rules on router transparent mode so sing-box does not activate Linux SOCK_DIAG + /proc
+			// process scanning on every forwarded LAN connection and dns-in query.
 			if (in.Tailscale == nil || !in.Tailscale.Enabled) && routing.BypassSystemTailscaleEnabled() {
-				rules = append(rules,
-					map[string]any{
+				if !routerTransparentActive {
+					rules = append(rules, map[string]any{
 						"process_name": []string{"tailscaled", "tailscaled.exe", "IPNExtension"},
 						"network":      []string{"udp"},
 						"outbound":     "direct",
-					},
+					})
+				}
+				rules = append(rules,
 					map[string]any{
 						"network":  []string{"udp"},
 						"port":     []int{41641},
@@ -2821,12 +3181,14 @@ func buildRoute(
 					},
 				)
 			}
-			rules = append(rules,
-				map[string]any{
+			if !routerTransparentActive {
+				rules = append(rules, map[string]any{
 					"process_name": []string{"zerotier-one", "zerotier-one_x64.exe"},
 					"network":      []string{"udp"},
 					"outbound":     "direct",
-				},
+				})
+			}
+			rules = append(rules,
 				map[string]any{
 					"network":  []string{"udp"},
 					"port":     []int{9993},

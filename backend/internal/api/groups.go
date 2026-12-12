@@ -547,54 +547,79 @@ func (s *Server) probeAndReorderGroup(
 	var ordered []orchestrator.ProbeResult
 	var rawResults map[string]orchestrator.ProbeResult
 	orch := s.ensureOrchestrator()
+	allNodes := s.store.List()
+	groupHops := detourChainHopsForGroup(*target, allNodes, groups)
+	probeTimeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, groupHops)
+	probeTimeout := time.Duration(probeTimeoutMS) * time.Millisecond
+	if probeTimeout < 10*time.Second {
+		probeTimeout = 10 * time.Second
+	}
+
+	// Pre-probe any upstream detour relay groups first so a dead relay member is evicted
+	// before measuring the dependent landing group.
+	if normMode == "urltest" && orch.Status().Running {
+		if clash := orch.ClashClient(); clash != nil {
+			s.probeUpstreamDetourGroups(ctx, "", target.ID, testURL, hs, clash.ProbeDelay, clash.ProbeGroupDelay)
+		}
+	}
+
 	if strings.TrimSpace(target.DetourID) != "" && normMode == "urltest" && orch.Status().Running {
-		// When a policy group defines a DetourID relay, probe the live scoped outbound tags
-		// (node-<id>--via-<groupID>) via Clash API so latency reflects the real chained path (D7).
+		// Resolve detour-scoped tags per member so a single Xray/unloaded member never forces
+		// the remaining sing-box members to lose the group's relay detour chain.
 		rawResults = make(map[string]orchestrator.ProbeResult, len(memberNodes))
 		ordered = make([]orchestrator.ProbeResult, len(memberNodes))
-		allScopedLoaded := true
-		for _, n := range memberNodes {
-			if !orch.HasLoadedTag(sbcfg.GroupScopedNodeTag(n.ID, target.ID)) {
-				allScopedLoaded = false
-				break
+		var fallbackNodes []*config.Node
+		fallbackIdx := map[string]int{}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		sem := make(chan struct{}, 6)
+		for idx, n := range memberNodes {
+			scopedTag := sbcfg.GroupScopedNodeTag(n.ID, target.ID)
+			if !orch.HasLoadedTag(scopedTag) {
+				fallbackNodes = append(fallbackNodes, n)
+				fallbackIdx[n.ID] = idx
+				continue
 			}
-		}
-		if allScopedLoaded {
-			var wg sync.WaitGroup
-			var mu sync.Mutex
-			sem := make(chan struct{}, 6)
-			for idx, n := range memberNodes {
-				wg.Add(1)
-				go func(i int, node *config.Node) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					scopedTag := sbcfg.GroupScopedNodeTag(node.ID, target.ID)
-					d, pErr := orch.ProbeProxyDelay(ctx, scopedTag, testURL, 6000)
-					res := orchestrator.ProbeResult{NodeID: node.ID, Mode: "urltest"}
-					if pErr == nil && d > 0 {
-						res.LatencyMS = int64(d)
-						_ = s.store.UpdateLatency(node.ID, d)
+			wg.Add(1)
+			go func(i int, node *config.Node, tag string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				nodeHops := detourChainHopsForNode(node.ID, target.ID, allNodes, groups)
+				memberTimeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, nodeHops)
+				d, pErr := orch.ProbeProxyDelay(ctx, tag, testURL, memberTimeoutMS)
+				res := orchestrator.ProbeResult{NodeID: node.ID, Mode: "urltest"}
+				if pErr == nil && d > 0 {
+					res.LatencyMS = int64(d)
+					_ = s.store.UpdateLatency(node.ID, d)
+				} else {
+					if pErr != nil {
+						res.Error = pErr.Error()
 					} else {
-						if pErr != nil {
-							res.Error = pErr.Error()
-						} else {
-							res.Error = "timeout"
-						}
-						_ = s.store.UpdateLatency(node.ID, -1)
+						res.Error = "timeout"
 					}
-					mu.Lock()
-					ordered[i] = res
-					rawResults[node.ID] = res
-					mu.Unlock()
-				}(idx, n)
+					_ = s.store.UpdateLatency(node.ID, -1)
+				}
+				mu.Lock()
+				ordered[i] = res
+				rawResults[node.ID] = res
+				mu.Unlock()
+			}(idx, n, scopedTag)
+		}
+		wg.Wait()
+		if len(fallbackNodes) > 0 {
+			_, fbRaw := s.probeNodesAndPersist(ctx, fallbackNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, probeTimeout)
+			for _, fn := range fallbackNodes {
+				res, ok := fbRaw[fn.ID]
+				if !ok {
+					res = orchestrator.ProbeResult{NodeID: fn.ID, LatencyMS: -1, Mode: normMode, Error: "no probe result"}
+				}
+				ordered[fallbackIdx[fn.ID]] = res
+				rawResults[fn.ID] = res
 			}
-			wg.Wait()
-		} else {
-			ordered, rawResults = s.probeNodesAndPersist(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, 10*time.Second)
 		}
 	} else {
-		ordered, rawResults = s.probeNodesAndPersist(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, 10*time.Second)
+		ordered, rawResults = s.probeNodesAndPersist(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, probeTimeout)
 	}
 
 	rankedIDs := append([]string(nil), target.NodeIDs...)
@@ -714,6 +739,7 @@ func (s *Server) probeAndReorderGroup(
 		s.opMu.Unlock()
 	}
 
+	s.maybeRecoverOutageFromManualProbe(ctx, rawResults)
 	return target, ordered, switched, nil
 }
 

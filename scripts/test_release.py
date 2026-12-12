@@ -86,7 +86,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('Package Selection Guide', notes)
         self.assertIn('SHA256SUMS.txt', notes)
         self.assertIn('0123456789ab', notes)
-        self.assertIn('nftables', notes)
+        self.assertIn('### 版本亮点', notes)
+        self.assertIn('### Highlights', notes)
         self.assertIn(f'https://github.com/CRACKRAMMER/PrismRay/blob/{tag}/scripts/deploy-openwrt.sh', notes)
 
     def test_render_bilingual_release_notes_fallback_when_missing(self):

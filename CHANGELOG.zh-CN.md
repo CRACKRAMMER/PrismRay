@@ -4,6 +4,14 @@ PrismRay 的所有重要变更均记录于此文件。
 
 > For the English changelog, see [CHANGELOG.md](CHANGELOG.md).
 
+## [1.2.1] - 2026-12-12
+
+### 版本亮点
+- **OpenWrt 路由器性能、绕过段延迟与分级内存/GC 调优**：将路由器透明 DNS 分流由全局改写 `dnsmasq` 改为 `iptables -t nat PREROUTING -> PRISMRAY_DNS` 按源 IP 分流，使 `.1–.99` 绕过设备直连原生 `dnsmasq`/ISP DNS（零 `sing-box` 转发开销），并为 `.lan`/`.local`/`.arpa` 增加 `lan-dns` 规则；路由器透明模式下移除 `process_name` 规则消除 `SOCK_DIAG` + `/proc` 扫描抖动；`PRISMRAY_DIVERT` 前移、`ENABLED != 1` 自动恢复 `mtkhnat`、新增停机状态短路避免 15s 循环 fork；支持按 `MemTotal` 自动分级或自定义 `mem_profile` / `GOMEMLIMIT` / `GOGC`（[deploy-openwrt.sh](scripts/deploy-openwrt.sh) / [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh) 与控制面/设置页全链路生效）。
+- **连接检测、中转 (`DetourID`) 超时与 `keep_retrying` 断网修复**：非 `kill_switch` 策略时顶层 `"proxy"` 选择器不再包含 `"block-out"`，核心就绪后主动同步活动出站防止 `cache.db` 复活历史阻断态；按 `connect_timeout` 与中转跳数动态扩展测速超时（`7s–18s`），探测前自底向上预探测上游 `DetourID` 中转组，并针对 `sing-box` 并发组测速空返回竞态回退并发逐成员探测；修复串行化锁、复测上下文复用、`loadbalance` 死分片恢复与手动测速自动解异常；概览页升级为 3 态「异常兜底策略」选择器卡片并支持异常态倒计时与轻量化状态轮询。
+- **多路入站监听独立路由策略**：支持为每条独立入站监听配置专属路由策略（默认直绑 / 继承全局 / 独立规则分流〔白名单 / 黑名单 `!CN` 或 `GFW` / 仅自定义〕/ 独立全局 / 独立直连，含独立广告拦截与自定义规则模式），编译器生成 `inbound: ["in-<id>"]` 隔离规则并自动保留/同步 `.srs` 规则集，路由模拟器与设置/概览页同步支持。
+- **安全与并发加固**：代理 DoH SSRF 校验在网络异常或非 HTTP 200 时改为 fail-closed 并限制响应体大小；移除遗留路由 `GET /api/export` 与 `GET /api/nodes/{id}/probe`；`POST /api/restore` 补全监听、端口冲突与中转回环校验；修复 `s.cfg`/`s.lastHealth` 数据竞争；限制 `/api/router/tproxy/hwnat` 仅 OpenWrt 可用；对齐备份健康检查最小间隔 `15s`；收紧 `deploy-openwrt.sh` 参数校验及未认证 Web `/api/auth/status` 状态暴露。
+
 ## [1.2.0] - 2026-12-07
 
 ### 版本亮点

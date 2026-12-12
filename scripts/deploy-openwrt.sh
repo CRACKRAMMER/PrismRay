@@ -22,9 +22,10 @@ TPROXY_PORT="${TPROXY_PORT:-12345}"
 DNS_PORT="${DNS_PORT:-1053}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/prismray}"
 SINGBOX_TAGS="${SINGBOX_TAGS:-with_quic,with_wireguard,with_utls,with_clash_api}"
-SERVER_GOMEMLIMIT="${SERVER_GOMEMLIMIT:-16MiB}"
-CORE_GOMEMLIMIT="${CORE_GOMEMLIMIT:-20MiB}"
-GO_GC="${GO_GC:-20}"
+MEM_PROFILE="${MEM_PROFILE:-auto}"
+SERVER_GOMEMLIMIT="${SERVER_GOMEMLIMIT:-}"
+CORE_GOMEMLIMIT="${CORE_GOMEMLIMIT:-}"
+GO_GC="${GO_GC:-}"
 SERVER_OOM_SCORE_ADJ="${SERVER_OOM_SCORE_ADJ:-200}"
 CORE_OOM_SCORE_ADJ="${CORE_OOM_SCORE_ADJ:-400}"
 ROUTER_TZ="${ROUTER_TZ:-CST-8}"
@@ -65,9 +66,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Strictly validate interpolated path and IPv4 parameters before SSH/JSON generation.
-if [[ ! "$INSTALL_DIR" =~ ^/[A-Za-z0-9._/-]+$ || "$INSTALL_DIR" == *".."* ]]; then
+# Strictly validate interpolated path, SSH host, and IPv4 parameters before SSH/JSON generation.
+INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | sed -E 's#/+#/#g; s#/$##')"
+if [[ -z "$INSTALL_DIR" || "$INSTALL_DIR" == "/" || ! "$INSTALL_DIR" =~ ^/[A-Za-z0-9._/-]+$ || "$INSTALL_DIR" == *".."* ]]; then
   echo "ERROR: Invalid --install-dir: $INSTALL_DIR" >&2
+  exit 2
+fi
+if [[ -z "$ROUTER_SSH" || "$ROUTER_SSH" == -* || "$ROUTER_SSH" =~ [[:space:]] ]]; then
+  echo "ERROR: Invalid --host: $ROUTER_SSH" >&2
   exit 2
 fi
 if [[ ! "$ROUTER_LAN_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -144,13 +150,17 @@ EXTRA_BYPASS_DST=""
 TPROXY_LISTEN="127.0.0.1"
 TPROXY_PORT=${TPROXY_PORT}
 DNS_ENABLED=1
-DNS_LISTEN="127.0.0.1"
+DNS_LISTEN="0.0.0.0"
 DNS_PORT=${DNS_PORT}
 FWMARK="0x1"
 OUTBOUND_MARK="0xff"
 ROUTE_TABLE=100
 ROUTE_PREF=100
 DISABLE_HWNAT=1
+MEM_PROFILE="${MEM_PROFILE}"
+SERVER_GOMEMLIMIT="${SERVER_GOMEMLIMIT}"
+CORE_GOMEMLIMIT="${CORE_GOMEMLIMIT}"
+GO_GC="${GO_GC}"
 EOF
 chmod 0600 "$STAGE_DIR/tproxy.conf.default"
 
@@ -202,6 +212,72 @@ CONFIG="\${INSTALL_DIR}/settings.json"
 DATA_DIR="\${INSTALL_DIR}/data"
 WEB_DIR="\${INSTALL_DIR}/web"
 
+resolve_mem_tuning() {
+	mem_profile="${MEM_PROFILE}"
+	srv_limit="${SERVER_GOMEMLIMIT}"
+	core_limit="${CORE_GOMEMLIMIT}"
+	gc_pct="${GO_GC}"
+
+	if [ -f "\${INSTALL_DIR}/tproxy.conf" ]; then
+		while IFS= read -r line || [ -n "\${line}" ]; do
+			case "\${line}" in
+				""|\#*) continue ;;
+			esac
+			k="\${line%%=*}"
+			v="\${line#*=}"
+			v="\${v#\"}" ; v="\${v%\"}"
+			v="\${v#\'}" ; v="\${v%\'}"
+			case "\${k}" in
+				MEM_PROFILE) [ -n "\${v}" ] && mem_profile="\${v}" ;;
+				SERVER_GOMEMLIMIT) [ -n "\${v}" ] && srv_limit="\${v}" ;;
+				CORE_GOMEMLIMIT) [ -n "\${v}" ] && core_limit="\${v}" ;;
+				GO_GC) [ -n "\${v}" ] && gc_pct="\${v}" ;;
+			esac
+		done < "\${INSTALL_DIR}/tproxy.conf"
+	fi
+
+	auto_srv="24MiB"
+	auto_core="40MiB"
+	auto_gc="45"
+	case "\${mem_profile}" in
+		low)
+			auto_srv="16MiB"; auto_core="24MiB"; auto_gc="30"
+			;;
+		balanced)
+			auto_srv="32MiB"; auto_core="64MiB"; auto_gc="60"
+			;;
+		performance)
+			auto_srv="48MiB"; auto_core="96MiB"; auto_gc="80"
+			;;
+		custom)
+			auto_srv="32MiB"; auto_core="64MiB"; auto_gc="60"
+			;;
+		*)
+			mem_kb="\$(awk '/^MemTotal:/ {print \$2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+			mem_mb="\$((mem_kb / 1024))"
+			if [ "\${mem_mb}" -lt 192 ]; then
+				auto_srv="16MiB"; auto_core="24MiB"; auto_gc="30"
+			elif [ "\${mem_mb}" -lt 384 ]; then
+				auto_srv="24MiB"; auto_core="40MiB"; auto_gc="45"
+			elif [ "\${mem_mb}" -lt 768 ]; then
+				auto_srv="32MiB"; auto_core="64MiB"; auto_gc="60"
+			else
+				auto_srv="48MiB"; auto_core="96MiB"; auto_gc="80"
+			fi
+			;;
+	esac
+
+	if [ "\${mem_profile}" != "custom" ]; then
+		EFF_SERVER_GOMEMLIMIT="\${auto_srv}"
+		EFF_CORE_GOMEMLIMIT="\${auto_core}"
+		EFF_GO_GC="\${auto_gc}"
+	else
+		EFF_SERVER_GOMEMLIMIT="\${srv_limit:-\$auto_srv}"
+		EFF_CORE_GOMEMLIMIT="\${core_limit:-\$auto_core}"
+		EFF_GO_GC="\${gc_pct:-\$auto_gc}"
+	fi
+}
+
 start_service() {
 	[ -x "\${PROG}" ] || return 1
 	mkdir -p "\${DATA_DIR}" "\${INSTALL_DIR}/backup"
@@ -213,6 +289,8 @@ start_service() {
 		done
 	done
 
+	resolve_mem_tuning
+
 	procd_open_instance "\${NAME}"
 	procd_set_param command "\${PROG}" \
 		--mode web \
@@ -220,11 +298,11 @@ start_service() {
 		--data-dir "\${DATA_DIR}" \
 		--web-dir "\${WEB_DIR}"
 	procd_set_param env \
-		GOMEMLIMIT="${SERVER_GOMEMLIMIT}" \
-		GOGC="${GO_GC}" \
+		GOMEMLIMIT="\${EFF_SERVER_GOMEMLIMIT}" \
+		GOGC="\${EFF_GO_GC}" \
 		PRISMRAY_OOM_SCORE_ADJ="${SERVER_OOM_SCORE_ADJ}" \
-		PRISMRAY_CORE_GOMEMLIMIT="${CORE_GOMEMLIMIT}" \
-		PRISMRAY_CORE_GOGC="${GO_GC}" \
+		PRISMRAY_CORE_GOMEMLIMIT="\${EFF_CORE_GOMEMLIMIT}" \
+		PRISMRAY_CORE_GOGC="\${EFF_GO_GC}" \
 		PRISMRAY_CORE_OOM_SCORE_ADJ="${CORE_OOM_SCORE_ADJ}" \
 		TZ="${ROUTER_TZ}" \
 		PRISMRAY_TZ_NAME="${ROUTER_TZ_NAME}" \
@@ -316,7 +394,7 @@ fi
 
 echo "==> [4/4] Uploading staged bundle to ${ROUTER_SSH}:${INSTALL_DIR} via tar-over-SSH..."
 if [[ "$NO_RESTART" -eq 0 ]]; then
-  ssh "${SSH_OPTS[@]}" "$ROUTER_SSH" "
+  ssh "${SSH_OPTS[@]}" -- "$ROUTER_SSH" "
     set -eu
     if [ -x /etc/init.d/prismray ]; then
       /etc/init.d/prismray stop >/dev/null 2>&1 || true
@@ -330,7 +408,7 @@ if [[ "$NO_RESTART" -eq 0 ]]; then
     mkdir -p '${INSTALL_DIR}' '${INSTALL_DIR}/data' '${INSTALL_DIR}/backup'
   "
 else
-  ssh "${SSH_OPTS[@]}" "$ROUTER_SSH" "
+  ssh "${SSH_OPTS[@]}" -- "$ROUTER_SSH" "
     set -eu
     mkdir -p '${INSTALL_DIR}' '${INSTALL_DIR}/data' '${INSTALL_DIR}/backup'
   "
@@ -344,7 +422,7 @@ tar --owner=0 --group=0 --numeric-owner -C "$STAGE_DIR" -czf - \
   tproxy.conf.default \
   settings.default.json \
   prismray.init \
-  uninstall.sh | ssh "${SSH_OPTS[@]}" "$ROUTER_SSH" "
+  uninstall.sh | ssh "${SSH_OPTS[@]}" -- "$ROUTER_SSH" "
   set -eu
   TMP_EXTRACT='${INSTALL_DIR}/.upload_tmp'
   rm -rf \"\${TMP_EXTRACT}\"
@@ -384,7 +462,7 @@ tar --owner=0 --group=0 --numeric-owner -C "$STAGE_DIR" -czf - \
 
 if [[ "$NO_RESTART" -eq 0 ]]; then
   echo "==> Installing /etc/init.d/prismray, enabling boot autostart, and starting service..."
-  ssh "${SSH_OPTS[@]}" "$ROUTER_SSH" "
+  ssh "${SSH_OPTS[@]}" -- "$ROUTER_SSH" "
     set -eu
     cp -f '${INSTALL_DIR}/prismray.init' /etc/init.d/prismray
     chmod 0755 /etc/init.d/prismray

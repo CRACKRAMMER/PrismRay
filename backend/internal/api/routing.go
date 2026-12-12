@@ -175,7 +175,70 @@ func (s *Server) handleRoutingSimulate(w http.ResponseWriter, r *http.Request) {
 		resolved := s.resolveProxyNodeDomainIPs(r.Context(), nodes, profile.LocalDNS, false)
 		bypassTargets = buildProxyNodeBypassTargets(nodes, resolved)
 	}
-	res := ruleset.SimulateWithBypassTargets(profile, in, bypassTargets)
+	simProfile := profile
+	var matchedListener *config.ListenConfig
+	if strings.HasPrefix(strings.TrimSpace(in.Inbound), "in-") && s.store != nil {
+		lisID := strings.TrimPrefix(strings.TrimSpace(in.Inbound), "in-")
+		if lis := s.store.GetListener(lisID); lis != nil && lis.Enabled {
+			matchedListener = lis
+			if pol := lis.RoutingPolicy; pol != nil && pol.IsActive() {
+				switch pol.Mode {
+				case "direct":
+					simProfile.Mode = "direct"
+				case "global":
+					simProfile.Mode = "global"
+					simProfile.BypassLAN = pol.BypassLANEnabled()
+				case "rule":
+					simProfile.Mode = "rule"
+					simProfile.RuleStrategy = pol.EffectiveRuleStrategy()
+					simProfile.BlacklistRuleSet = pol.BlacklistRuleSet
+					simProfile.CustomFinalOutbound = pol.EffectiveCustomFinalOutbound()
+					simProfile.BypassLAN = pol.BypassLANEnabled()
+					simProfile.BlockAds = pol.BlockAds
+					switch pol.EffectiveCustomRulesMode() {
+					case "inherit":
+					case "append":
+						combined := append([]ruleset.RoutingRule{}, pol.CustomRules...)
+						if profile.CustomRulesEnabledOrDefault() {
+							combined = append(combined, profile.CustomRules...)
+						}
+						simProfile.CustomRules = combined
+						simProfile.CustomRulesEnabled = ruleset.BoolPtr(true)
+					case "override":
+						simProfile.CustomRules = append([]ruleset.RoutingRule{}, pol.CustomRules...)
+						simProfile.CustomRulesEnabled = ruleset.BoolPtr(true)
+					case "off":
+						simProfile.CustomRules = nil
+						simProfile.CustomRulesEnabled = ruleset.BoolPtr(false)
+					}
+				}
+				simProfile.Normalize()
+			}
+		}
+	}
+	res := ruleset.SimulateWithBypassTargets(simProfile, in, bypassTargets)
+	if matchedListener != nil {
+		if matchedListener.RoutingPolicy == nil || !matchedListener.RoutingPolicy.IsActive() {
+			if strings.EqualFold(strings.TrimSpace(matchedListener.TargetOutbound), "direct") {
+				res = ruleset.SimulationResult{Action: "route", Outbound: "direct", MatchedRule: fmt.Sprintf("listener:%s (direct)", matchedListener.Name)}
+			} else if strings.TrimSpace(matchedListener.TargetGroupID) != "" {
+				res = ruleset.SimulationResult{Action: "route", Outbound: matchedListener.TargetGroupID, MatchedRule: fmt.Sprintf("listener:%s (group)", matchedListener.Name)}
+			} else if len(matchedListener.NodeIDs) > 0 {
+				res = ruleset.SimulationResult{Action: "route", Outbound: matchedListener.NodeIDs[0], MatchedRule: fmt.Sprintf("listener:%s (node)", matchedListener.Name)}
+			}
+		} else if res.Action == "route" && res.Outbound == "proxy" {
+			if strings.EqualFold(strings.TrimSpace(matchedListener.TargetOutbound), "direct") {
+				res.Outbound = "direct"
+			} else if strings.TrimSpace(matchedListener.TargetGroupID) != "" {
+				res.Outbound = matchedListener.TargetGroupID
+			} else if len(matchedListener.NodeIDs) == 1 {
+				res.Outbound = matchedListener.NodeIDs[0]
+			}
+			res.MatchedRule = fmt.Sprintf("listener:%s · %s", matchedListener.Name, res.MatchedRule)
+		} else {
+			res.MatchedRule = fmt.Sprintf("listener:%s · %s", matchedListener.Name, res.MatchedRule)
+		}
+	}
 	if strings.TrimSpace(in.Domain) != "" && res.Action == "route" && res.Outbound != "direct" {
 		if groups, gErr := s.store.ListGroups(); gErr == nil {
 			targetGroupID := res.Outbound

@@ -870,16 +870,6 @@ func (s *Server) handleCompiledConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleExport(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Disposition", `attachment; filename="prismray-export.json"`)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"version":   4,
-		"nodes":     s.store.List(),
-		"listeners": s.store.ListListeners(),
-	})
-}
-
 func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -893,6 +883,60 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&b); err != nil || (b.Version != 1 && b.Version != 4) {
 		http.Error(w, "invalid backup format", http.StatusBadRequest)
 		return
+	}
+	if err := sbcfg.ValidateAllDetours(b.Nodes, nil); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	seenListenerPorts := map[int]bool{}
+	liveCfg := s.configSnapshot()
+	for _, lis := range b.Listeners {
+		if lis == nil {
+			http.Error(w, "invalid null listener", http.StatusBadRequest)
+			return
+		}
+		lis.Protocol = strings.ToLower(strings.TrimSpace(lis.Protocol))
+		if lis.Protocol != "mixed" && lis.Protocol != "socks" && lis.Protocol != "http" {
+			http.Error(w, "listener protocol must be mixed, socks, or http", http.StatusBadRequest)
+			return
+		}
+		if lis.Port < 1 || lis.Port > 65535 {
+			http.Error(w, "listener port must be 1..65535", http.StatusBadRequest)
+			return
+		}
+		lis.Address = strings.Trim(strings.TrimSpace(lis.Address), "[]")
+		if lis.Address == "" {
+			if lis.AllowLAN {
+				lis.Address = "0.0.0.0"
+			} else {
+				lis.Address = "127.0.0.1"
+			}
+		} else if !isValidBindHost(lis.Address) {
+			http.Error(w, fmt.Sprintf("invalid listener address %q", lis.Address), http.StatusBadRequest)
+			return
+		}
+		if lis.Enabled {
+			if seenListenerPorts[lis.Port] {
+				http.Error(w, fmt.Sprintf("duplicate listener port %d", lis.Port), http.StatusBadRequest)
+				return
+			}
+			seenListenerPorts[lis.Port] = true
+			if liveCfg != nil && (lis.Port == liveCfg.Server.Port ||
+				lis.Port == liveCfg.SingBox.MixedPort ||
+				lis.Port == liveCfg.SingBox.ClashAPIPort ||
+				lis.Port == liveCfg.Xray.StatsPort ||
+				(liveCfg.SingBox.TProxyPort > 0 && lis.Port == liveCfg.SingBox.TProxyPort) ||
+				(liveCfg.SingBox.DNSPort > 0 && lis.Port == liveCfg.SingBox.DNSPort)) {
+				http.Error(w, fmt.Sprintf("listener port %d conflicts with core port", lis.Port), http.StatusBadRequest)
+				return
+			}
+		}
+		if lis.RoutingPolicy != nil {
+			if err := lis.RoutingPolicy.NormalizeAndValidate(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -919,12 +963,12 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, _ *http.Request) {
 	}
 	mixedPort := st.MixedPort
 	clashPort := st.ClashAPIPort
-	if s.cfg != nil {
+	if liveCfg := s.configSnapshot(); liveCfg != nil {
 		if mixedPort == 0 {
-			mixedPort = s.cfg.SingBox.MixedPort
+			mixedPort = liveCfg.SingBox.MixedPort
 		}
 		if clashPort == 0 {
-			clashPort = s.cfg.SingBox.ClashAPIPort
+			clashPort = liveCfg.SingBox.ClashAPIPort
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

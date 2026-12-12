@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -38,6 +39,7 @@ type Server struct {
 	httpMu                  sync.Mutex
 	httpServer              *http.Server
 	wantRunning             bool
+	lastHealthMu            sync.Mutex
 	lastHealth              time.Time
 	coreMu                  sync.Mutex
 	lastCoreCheck           time.Time
@@ -73,7 +75,9 @@ type Server struct {
 	cachedRoutingMode       string
 	allowLANFetch           atomic.Bool
 	desktopTProxyMounted    atomic.Bool
+	routerTProxyMounted     atomic.Bool
 	reconciling             atomic.Int32
+	outageEvalMu            sync.Mutex
 	ksMu                    sync.RWMutex
 	intendedActiveTag       string
 	killSwitchTripped       bool
@@ -351,7 +355,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/router/tproxy/toggle", s.handleRouterTProxyToggle)
 	mux.HandleFunc("POST /api/router/tproxy/reload", s.handleRouterTProxyReload)
 	mux.HandleFunc("POST /api/router/tproxy/hwnat", s.handleRouterTProxyHWNAT)
-	mux.HandleFunc("GET /api/export", s.handleExport)
 	mux.HandleFunc("POST /api/restore", s.handleRestore)
 	mux.HandleFunc("GET /api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("POST /api/diagnostics/dns", s.handleDiagnosticsDNS)
@@ -411,7 +414,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/nodes/batch", s.handleBatchNodes)
 	mux.HandleFunc("PUT /api/nodes/{id}", s.handleUpdateNode)
 	mux.HandleFunc("DELETE /api/nodes/{id}", s.handleDeleteNode)
-	mux.HandleFunc("GET /api/nodes/{id}/probe", s.handleHealth)
 	mux.HandleFunc("POST /api/nodes/probe", s.handleProbeNodes)
 	mux.HandleFunc("POST /api/nodes/{id}/probe", s.handleHealth)
 	mux.HandleFunc("POST /api/nodes/{id}/ping", s.handlePing)
@@ -850,26 +852,38 @@ func (t *ssrfGuardTransport) verifyProxiedHostnamePublic(ctx context.Context, ho
 	dohCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 	defer cancel()
 	client := &http.Client{Transport: t.base, Timeout: 3500 * time.Millisecond}
+	verifiedCount := 0
+	var lastErr error
 	for _, rrType := range []string{"A", "AAAA"} {
 		u := dohBase + "?name=" + url.QueryEscape(host) + "&type=" + rrType
 		req, err := http.NewRequestWithContext(dohCtx, http.MethodGet, u, nil)
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		req.Header.Set("Accept", "application/dns-json")
 		resp, err := client.Do(req)
 		if err != nil {
-			// If remote DoH is unreachable (e.g. offline/isolated test proxy), fail-open on DoH check only;
-			// literal/host SSRF guards have already been enforced.
-			return nil
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("DoH HTTP %d", resp.StatusCode)
+			continue
 		}
 		var body struct {
 			Answer []struct {
 				Data string `json:"data"`
 			} `json:"Answer"`
 		}
-		_ = json.NewDecoder(resp.Body).Decode(&body)
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&body)
 		_ = resp.Body.Close()
+		if decErr != nil {
+			lastErr = decErr
+			continue
+		}
+		verifiedCount++
 		for _, ans := range body.Answer {
 			if addr, parseErr := netip.ParseAddr(strings.TrimSpace(ans.Data)); parseErr == nil {
 				if isBlockedSSRFIpWithPolicy(addr, false) {
@@ -877,6 +891,12 @@ func (t *ssrfGuardTransport) verifyProxiedHostnamePublic(ctx context.Context, ho
 				}
 			}
 		}
+	}
+	if verifiedCount == 0 {
+		if lastErr == nil {
+			lastErr = errors.New("no DoH response")
+		}
+		return fmt.Errorf("%w: proxied DNS verification failed for %s: %v", errSSRFBlocked, host, lastErr)
 	}
 	return nil
 }

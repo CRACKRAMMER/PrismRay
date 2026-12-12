@@ -23,6 +23,7 @@ import (
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/orchestrator"
 	sbcfg "github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/config"
+	"github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/ruleset"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/tun"
 	"github.com/gorilla/websocket"
 )
@@ -523,24 +524,25 @@ func (s *Server) applyNode(w http.ResponseWriter, r *http.Request, connect bool)
 }
 
 func (s *Server) handleGetServerConfig(w http.ResponseWriter, _ *http.Request) {
-	if s.cfg == nil {
+	liveCfg := s.configSnapshot()
+	if liveCfg == nil {
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server": s.cfg.Server,
+		"server": liveCfg.Server,
 		"sing_box": map[string]any{
-			"mixed_port":     s.cfg.SingBox.MixedPort,
-			"clash_api_port": s.cfg.SingBox.ClashAPIPort,
-			"rule_set_dir":   s.cfg.SingBox.RuleSetDir,
-			"auto_update":    s.cfg.SingBox.AutoUpdate,
+			"mixed_port":     liveCfg.SingBox.MixedPort,
+			"clash_api_port": liveCfg.SingBox.ClashAPIPort,
+			"rule_set_dir":   liveCfg.SingBox.RuleSetDir,
+			"auto_update":    liveCfg.SingBox.AutoUpdate,
 		},
 		"xray": map[string]any{
-			"socks_port":  s.cfg.Xray.SocksPort,
-			"stats_port":  s.cfg.Xray.StatsPort,
-			"auto_update": s.cfg.Xray.AutoUpdate,
+			"socks_port":  liveCfg.Xray.SocksPort,
+			"stats_port":  liveCfg.Xray.StatsPort,
+			"auto_update": liveCfg.Xray.AutoUpdate,
 		},
-		"storage": s.cfg.Storage,
+		"storage": liveCfg.Storage,
 	})
 }
 
@@ -1060,7 +1062,32 @@ func (s *Server) validateListener(lis *config.ListenConfig, replacing string) er
 			return fmt.Errorf("node %q does not exist", nid)
 		}
 	}
+	if lis.RoutingPolicy != nil {
+		if err := lis.RoutingPolicy.NormalizeAndValidate(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (s *Server) syncMissingRuleSetsForListener(lis *config.ListenConfig) {
+	if lis == nil || !lis.Enabled || lis.RoutingPolicy == nil || !lis.RoutingPolicy.IsActive() {
+		return
+	}
+	pol := lis.RoutingPolicy
+	if pol.Mode != "rule" {
+		return
+	}
+	if pol.BlockAds {
+		s.syncMissingRuleSetByTagAsync(ruleset.TagGeoSiteAds)
+	}
+	switch pol.EffectiveRuleStrategy() {
+	case "whitelist":
+		s.syncMissingRuleSetByTagAsync(ruleset.TagGeoSiteCN)
+		s.syncMissingRuleSetByTagAsync(ruleset.TagGeoIPCN)
+	case "blacklist":
+		s.syncMissingRuleSetByTagAsync(pol.EffectiveBlacklistRuleSetTag())
+	}
 }
 
 func (s *Server) handleAddListener(w http.ResponseWriter, r *http.Request) {
@@ -1080,6 +1107,7 @@ func (s *Server) handleAddListener(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.syncMissingRuleSetsForListener(&lis)
 	writeJSON(w, http.StatusOK, &lis)
 }
 
@@ -1110,6 +1138,7 @@ func (s *Server) handleUpdateListener(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.reconcileRuntime(r.Context(), rs.activeNodeID, rs.activeGroupID, rs.tunEnabled)
 		s.opMu.Unlock()
 	}
+	s.syncMissingRuleSetsForListener(&lis)
 	writeJSON(w, http.StatusOK, &lis)
 }
 

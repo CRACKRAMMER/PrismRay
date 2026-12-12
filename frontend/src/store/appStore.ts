@@ -212,6 +212,7 @@ export interface AppStoreValue {
 
   busy: boolean;
   refreshAll: () => Promise<void>;
+  refreshStatus: () => Promise<void>;
   toggleConnect: (target?: { nodeId?: string; groupId?: string }) => Promise<void>;
   toggleTUN: (enabled: boolean) => Promise<void>;
   toggleSystemProxy: (enabled: boolean) => Promise<void>;
@@ -853,6 +854,18 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       (!authStatus.authentication || (authStatus.authenticated && authStatus.unlocked && !authStatus.ui_locked)),
   );
 
+  const refreshStatus = useCallback(async () => {
+    try {
+      const next = await api.getStatus();
+      setStatus(next);
+      if (typeof next.system_proxy_enabled === "boolean") {
+        setSystemProxyEnabled(next.system_proxy_enabled);
+      }
+    } catch {
+      // Ignore transient poll errors.
+    }
+  }, []);
+
   const syncRuntimeStatus = useCallback(async () => {
     const [stRes, tunRes, spRes] = await Promise.allSettled([
       api.getStatus(),
@@ -1355,6 +1368,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setLastImportDiagnostic,
       busy,
       refreshAll,
+      refreshStatus,
       toggleConnect,
       toggleTUN,
       toggleSystemProxy,
@@ -1418,6 +1432,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       lastImportDiagnostic,
       busy,
       refreshAll,
+      refreshStatus,
       toggleConnect,
       toggleTUN,
       toggleSystemProxy,

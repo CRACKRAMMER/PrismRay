@@ -61,7 +61,7 @@ fun resolveReleaseSigning(): Map<String, String>? {
 
 val releaseSigning = resolveReleaseSigning()
 
-val baseVersionName = tauriProperties.getProperty("tauri.android.versionName", "1.2.0").trim().ifEmpty { "1.2.0" }
+val baseVersionName = tauriProperties.getProperty("tauri.android.versionName", "1.2.1").trim().ifEmpty { "1.2.1" }
 val localBuildSeq = System.getenv("PRISMRAY_ANDROID_LOCAL_BUILD_SEQ")?.trim()?.toIntOrNull()?.takeIf { it in 1..998 }
 
 fun computeMonotonicVersionCode(verName: String, localSeq: Int?): Int {

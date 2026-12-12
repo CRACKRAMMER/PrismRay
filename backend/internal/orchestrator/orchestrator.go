@@ -143,6 +143,7 @@ type ProbeOptions struct {
 	LocalDNS     string
 	AndroidMode  bool
 	ProtectPath  string
+	DefaultMark  uint32
 	Timeout      time.Duration
 	AllNodes     []*config.Node
 	AllGroups    []storage.Group
@@ -310,6 +311,8 @@ type Orchestrator struct {
 	resolvedSB           string
 	resolvedXray         string
 	lastApplyInput       *ApplyInput
+	coreMemLimit         string
+	coreGoGC             int
 
 	// Redacted structured log ring buffer + pub/sub
 	logMu             sync.Mutex
@@ -333,6 +336,19 @@ type Orchestrator struct {
 	tsLastError  string
 	tsUpdatedAt  time.Time
 	tsStatusPath string
+}
+
+// SetCoreMemoryTuning overrides GOMEMLIMIT and GOGC for managed sing-box child processes.
+func (o *Orchestrator) SetCoreMemoryTuning(memLimit string, gcPercent int) {
+	memLimit = strings.TrimSpace(memLimit)
+	o.mu.Lock()
+	if o.coreMemLimit != memLimit || o.coreGoGC != gcPercent {
+		o.coreMemLimit = memLimit
+		o.coreGoGC = gcPercent
+		// Force next Apply/reconcile to respawn sing-box with updated GOMEMLIMIT/GOGC.
+		o.topologyHash = ""
+	}
+	o.mu.Unlock()
 }
 
 // CoreControlEndpoint returns the authenticated local control-plane address and token
@@ -858,6 +874,17 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 			}
 		}
 	}
+	o.mu.RLock()
+	coreMemLimit := o.coreMemLimit
+	coreGoGC := o.coreGoGC
+	o.mu.RUnlock()
+	if coreMemLimit != "" {
+		sbExtraEnv = append(sbExtraEnv, "GOMEMLIMIT="+coreMemLimit)
+	}
+	if coreGoGC > 0 {
+		sbExtraEnv = append(sbExtraEnv, fmt.Sprintf("GOGC=%d", coreGoGC))
+	}
+
 	var bootStderr stderrTail
 	onSingBoxLine := func(line string) {
 		bootStderr.Add(line)
@@ -904,6 +931,18 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 	}
 	if coreCtrlTokenFile != "" {
 		_ = os.Remove(coreCtrlTokenFile)
+	}
+
+	// Guard against sing-box cache.db resurrecting a stale selection (such as "block-out"
+	// from an earlier Kill Switch trip) after switching to keep_retrying or changing targets.
+	if compiled.ActiveTag != "" {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 3*time.Second)
+		if pResp, pErr := clashClient.GetProxies(syncCtx); pErr == nil && pResp != nil {
+			if proxyInfo, ok := pResp.Proxies["proxy"]; ok && proxyInfo.Now != "" && proxyInfo.Now != compiled.ActiveTag {
+				_ = clashClient.SelectProxy(syncCtx, "proxy", compiled.ActiveTag)
+			}
+		}
+		syncCancel()
 	}
 
 	selMap := make(map[string]string, len(in.Groups))
@@ -1458,16 +1497,19 @@ func isOutboundFailureLine(level, msg string) bool {
 	if strings.Contains(low, "i/o timeout") ||
 		strings.Contains(low, "context deadline exceeded") ||
 		strings.Contains(low, "connection refused") ||
-		strings.Contains(low, "connection reset by peer") ||
-		strings.Contains(low, "unexpected eof") ||
 		strings.Contains(low, "network is unreachable") ||
 		strings.Contains(low, "no route to host") ||
-		strings.Contains(low, "handshake failure") ||
-		strings.Contains(low, "broken pipe") ||
-		strings.Contains(low, "closed network connection") {
+		strings.Contains(low, "handshake failure") {
 		return true
 	}
-	return level == "error" && (strings.Contains(low, "dial ") || strings.Contains(low, "eof") || strings.Contains(low, "timeout"))
+	if strings.Contains(low, "dial ") &&
+		(strings.Contains(low, "connection reset by peer") ||
+			strings.Contains(low, "unexpected eof") ||
+			strings.Contains(low, "broken pipe") ||
+			strings.Contains(low, "closed network connection")) {
+		return true
+	}
+	return level == "error" && (strings.Contains(low, "dial ") || strings.Contains(low, "timeout"))
 }
 
 var singBoxTimestampPrefixRE = regexp.MustCompile(`^(?:[+-]\d{4}\s+)?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\s+`)
@@ -1536,6 +1578,14 @@ func (o *Orchestrator) AppendLog(core, level, msg string) {
 			o.failThrottleMu.Lock()
 			if o.lastFailEmit == nil {
 				o.lastFailEmit = make(map[string]time.Time)
+			}
+			if len(o.lastFailEmit) > 256 {
+				cutoff := now.Add(-5 * time.Minute)
+				for k, ts := range o.lastFailEmit {
+					if ts.Before(cutoff) {
+						delete(o.lastFailEmit, k)
+					}
+				}
 			}
 			allowEmit := now.Sub(o.lastFailEmit[tag]) >= 500*time.Millisecond
 			if allowEmit {
@@ -1751,7 +1801,7 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 			if end > len(filteredNodes) {
 				end = len(filteredNodes)
 			}
-			batch := o.probeSpeedBatch(ctx, sbBin, includeNaive, filteredNodes[start:end], opts.AllNodes, opts.AllGroups, mode, testURL, speedDownURL, speedUpURL, localDNS, opts.AndroidMode, opts.ProtectPath, timeout)
+			batch := o.probeSpeedBatch(ctx, sbBin, includeNaive, filteredNodes[start:end], opts.AllNodes, opts.AllGroups, mode, testURL, speedDownURL, speedUpURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeout)
 			for _, r := range batch {
 				if p, ok := pingMap[r.NodeID]; ok {
 					r.PingMS = p
@@ -1817,7 +1867,7 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			batch := o.probeInSingleSandbox(ctx, sbBin, includeNaive, sandboxNodes, opts.AllNodes, opts.AllGroups, testURL, localDNS, opts.AndroidMode, opts.ProtectPath, timeoutMS)
+			batch := o.probeInSingleSandbox(ctx, sbBin, includeNaive, sandboxNodes, opts.AllNodes, opts.AllGroups, testURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeoutMS)
 			for _, r := range batch {
 				record(r)
 			}
@@ -1852,6 +1902,7 @@ func (o *Orchestrator) probeSpeedBatch(
 	localDNS string,
 	androidMode bool,
 	protectPath string,
+	defaultMark uint32,
 	timeout time.Duration,
 ) []ProbeResult {
 	failAll := func(errMsg string) []ProbeResult {
@@ -1950,6 +2001,7 @@ func (o *Orchestrator) probeSpeedBatch(
 		EnableTUN:      false,
 		AndroidMode:    androidMode,
 		ProtectPath:    protectPath,
+		DefaultMark:    defaultMark,
 		Routing: ruleset.RoutingProfile{
 			Mode:           "rule",
 			DomainStrategy: "prefer_ipv4",
@@ -2035,7 +2087,7 @@ func (o *Orchestrator) probeSpeedBatch(
 			dlCtx, dlCancel := context.WithTimeout(ctx, max(timeout, 6*time.Second))
 			dlReq, dlReqErr := http.NewRequestWithContext(dlCtx, http.MethodGet, downURL, nil)
 			if dlReqErr == nil {
-				dlReq.Header.Set("User-Agent", "PrismRay/1.2.0")
+				dlReq.Header.Set("User-Agent", "PrismRay/1.2.1")
 				resp, dlErr := client.Do(dlReq)
 				if dlErr == nil {
 					readStart := time.Now()
@@ -2086,7 +2138,7 @@ func (o *Orchestrator) probeSpeedBatch(
 			if ulReqErr == nil {
 				ulReq.ContentLength = upLimit
 				ulReq.Header.Set("Content-Type", "application/octet-stream")
-				ulReq.Header.Set("User-Agent", "PrismRay/1.2.0")
+				ulReq.Header.Set("User-Agent", "PrismRay/1.2.1")
 				ulStart := time.Now()
 				resp, ulErr := client.Do(ulReq)
 				ulElapsed := time.Since(ulStart)
@@ -2118,6 +2170,7 @@ func (o *Orchestrator) probeInSingleSandbox(
 	localDNS string,
 	androidMode bool,
 	protectPath string,
+	defaultMark uint32,
 	timeoutMS int,
 ) []ProbeResult {
 	failAll := func(errMsg string) []ProbeResult {
@@ -2197,6 +2250,7 @@ func (o *Orchestrator) probeInSingleSandbox(
 		EnableTUN:      false,
 		AndroidMode:    androidMode,
 		ProtectPath:    protectPath,
+		DefaultMark:    defaultMark,
 		Routing: ruleset.RoutingProfile{
 			Mode:           "rule",
 			DomainStrategy: "prefer_ipv4",
@@ -2359,7 +2413,13 @@ func spawnCmdWithEnv(core, bin string, args []string, stdinData []byte, extraEnv
 		}
 	}
 	if len(extraEnv) > 0 {
-		env = append(env, extraEnv...)
+		for _, kv := range extraEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+				env = upsertEnv(env, k, v)
+			} else {
+				env = append(env, kv)
+			}
+		}
 	}
 	cmd.Env = env
 	bindParent(cmd)

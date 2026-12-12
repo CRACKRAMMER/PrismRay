@@ -595,3 +595,55 @@ export function computeIPv4RangeCIDRs(startRaw: string, endRaw: string, lanSubne
   }
   return out;
 }
+
+export interface ListenerPolicyLike {
+  routing_policy?: {
+    mode?: string;
+    rule_strategy?: string;
+    blacklist_rule_set?: string;
+    block_ads?: boolean;
+    custom_rules_mode?: string;
+    custom_rules?: Array<{ enabled?: boolean }>;
+  };
+}
+
+export function formatListenerPolicySummary(l: ListenerPolicyLike, locale: string): string | null {
+  const pol = l.routing_policy;
+  const zh = locale === "zh-CN";
+  if (!pol || !pol.mode) {
+    return null;
+  }
+  switch (pol.mode) {
+    case "inherit":
+      return zh ? "继承全局策略" : "Inherit Global";
+    case "global":
+      return zh ? "独立全局代理" : "Global Proxy";
+    case "direct":
+      return zh ? "独立全直连" : "Direct";
+    case "rule": {
+      const parts: string[] = [];
+      const strat = pol.rule_strategy || "whitelist";
+      if (strat === "blacklist") {
+        const bl = pol.blacklist_rule_set === "gfw" ? "GFW" : "!CN";
+        parts.push(zh ? `黑名单(${bl})` : `Blacklist(${bl})`);
+      } else if (strat === "custom") {
+        parts.push(zh ? "仅自定义" : "Custom");
+      } else {
+        parts.push(zh ? "绕过大陆" : "Bypass CN");
+      }
+      if (pol.block_ads) {
+        parts.push(zh ? "去广告" : "AdBlock");
+      }
+      const crMode = pol.custom_rules_mode || "inherit";
+      const crCount = (pol.custom_rules || []).filter((r) => r.enabled).length;
+      if ((crMode === "override" || crMode === "append") && crCount > 0) {
+        parts.push(zh ? `${crCount}条规则` : `${crCount} rules`);
+      } else if (crMode === "off") {
+        parts.push(zh ? "无自定义" : "No Custom");
+      }
+      return parts.join(" · ");
+    }
+    default:
+      return null;
+  }
+}

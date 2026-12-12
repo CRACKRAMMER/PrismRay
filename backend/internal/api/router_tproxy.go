@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -24,27 +25,31 @@ import (
 
 // RouterTProxyConfig models /opt/prismray/tproxy.conf for direct editing from PrismRay UI/API.
 type RouterTProxyConfig struct {
-	Enabled         bool     `json:"enabled"`
-	Mode            string   `json:"mode"` // "tproxy" | "tun-system" | "tun-gvisor" | "tun-mixed"
-	LanRelayEnabled bool     `json:"lan_relay_enabled,omitempty"`
-	BlockIPv6       *bool    `json:"block_ipv6,omitempty"`
-	LanIface        string   `json:"lan_iface"`
-	LanSubnet       string   `json:"lan_subnet"`
-	BypassStartIP   string   `json:"bypass_start_ip"`
-	BypassEndIP     string   `json:"bypass_end_ip"`
-	BypassSrcCIDRs  []string `json:"bypass_src_cidrs"`
-	ExtraBypassSrc  []string `json:"extra_bypass_src"`
-	ExtraBypassDst  []string `json:"extra_bypass_dst"`
-	TProxyListen    string   `json:"tproxy_listen"`
-	TProxyPort      int      `json:"tproxy_port"`
-	DNSEnabled      bool     `json:"dns_enabled"`
-	DNSListen       string   `json:"dns_listen"`
-	DNSPort         int      `json:"dns_port"`
-	FWMark          string   `json:"fwmark"`
-	OutboundMark    uint32   `json:"outbound_mark"`
-	RouteTable      int      `json:"route_table"`
-	RoutePref       int      `json:"route_pref"`
-	DisableHWNAT    bool     `json:"disable_hwnat"`
+	Enabled          bool     `json:"enabled"`
+	Mode             string   `json:"mode"` // "tproxy" | "tun-system" | "tun-gvisor" | "tun-mixed"
+	LanRelayEnabled  bool     `json:"lan_relay_enabled,omitempty"`
+	BlockIPv6        *bool    `json:"block_ipv6,omitempty"`
+	LanIface         string   `json:"lan_iface"`
+	LanSubnet        string   `json:"lan_subnet"`
+	BypassStartIP    string   `json:"bypass_start_ip"`
+	BypassEndIP      string   `json:"bypass_end_ip"`
+	BypassSrcCIDRs   []string `json:"bypass_src_cidrs"`
+	ExtraBypassSrc   []string `json:"extra_bypass_src"`
+	ExtraBypassDst   []string `json:"extra_bypass_dst"`
+	TProxyListen     string   `json:"tproxy_listen"`
+	TProxyPort       int      `json:"tproxy_port"`
+	DNSEnabled       bool     `json:"dns_enabled"`
+	DNSListen        string   `json:"dns_listen"`
+	DNSPort          int      `json:"dns_port"`
+	FWMark           string   `json:"fwmark"`
+	OutboundMark     uint32   `json:"outbound_mark"`
+	RouteTable       int      `json:"route_table"`
+	RoutePref        int      `json:"route_pref"`
+	DisableHWNAT     bool     `json:"disable_hwnat"`
+	MemProfile       string   `json:"mem_profile,omitempty"`       // "auto" | "low" | "balanced" | "performance" | "custom"
+	ServerGOMEMLIMIT string   `json:"server_gomemlimit,omitempty"` // e.g. "32MiB"
+	CoreGOMEMLIMIT   string   `json:"core_gomemlimit,omitempty"`   // e.g. "64MiB"
+	GoGC             int      `json:"go_gc,omitempty"`             // 0 (auto) or 20..200
 }
 
 // EffectiveBlockIPv6 resolves whether firewall-level global IPv6 blocking should be enforced.
@@ -57,28 +62,34 @@ func (c RouterTProxyConfig) EffectiveBlockIPv6(disableIPv6 bool) bool {
 
 // RouterTProxyStatus summarizes live transparent proxy (TPROXY / TUN), firewall, dnsmasq, and mtkhnat status.
 type RouterTProxyStatus struct {
-	Supported         bool   `json:"supported"`
-	BackendType       string `json:"backend_type,omitempty"` // "openwrt" | "linux-desktop"
-	PrivilegeReady    bool   `json:"privilege_ready,omitempty"`
-	UnsupportedReason string `json:"unsupported_reason,omitempty"`
-	Mode              string `json:"mode,omitempty"`
-	Active            bool   `json:"active"`
-	LanRelayActive    bool   `json:"lan_relay_active,omitempty"`
-	IPForwardEnabled  bool   `json:"ip_forward_enabled,omitempty"`
-	BlockIPv6Active   bool   `json:"block_ipv6_active,omitempty"`
-	IPTablesRules     int    `json:"iptables_rules"`
-	IPRulePresent     bool   `json:"ip_rule_present"`
-	DNSMasqActive     bool   `json:"dnsmasq_active"`
-	HWNATEnabled      bool   `json:"hwnat_enabled"`
-	HWNATPresent      bool   `json:"hwnat_present"`
-	BackupPresent     bool   `json:"backup_present"`
-	SingBoxListening  bool   `json:"singbox_listening"`
-	TunReady          bool   `json:"tun_ready"`
-	HasGvisor         bool   `json:"has_gvisor"`
-	HasTunDevice      bool   `json:"has_tun_device"`
-	DNSListening      bool   `json:"dns_listening"`
-	FakeIPDisabled    bool   `json:"fakeip_disabled"`
-	LastError         string `json:"last_error,omitempty"`
+	Supported                 bool   `json:"supported"`
+	BackendType               string `json:"backend_type,omitempty"` // "openwrt" | "linux-desktop"
+	PrivilegeReady            bool   `json:"privilege_ready,omitempty"`
+	UnsupportedReason         string `json:"unsupported_reason,omitempty"`
+	Mode                      string `json:"mode,omitempty"`
+	Active                    bool   `json:"active"`
+	LanRelayActive            bool   `json:"lan_relay_active,omitempty"`
+	IPForwardEnabled          bool   `json:"ip_forward_enabled,omitempty"`
+	BlockIPv6Active           bool   `json:"block_ipv6_active,omitempty"`
+	IPTablesRules             int    `json:"iptables_rules"`
+	IPRulePresent             bool   `json:"ip_rule_present"`
+	DNSMasqActive             bool   `json:"dnsmasq_active"`
+	DNSNATActive              bool   `json:"dns_nat_active,omitempty"`
+	HWNATEnabled              bool   `json:"hwnat_enabled"`
+	HWNATPresent              bool   `json:"hwnat_present"`
+	BackupPresent             bool   `json:"backup_present"`
+	SingBoxListening          bool   `json:"singbox_listening"`
+	TunReady                  bool   `json:"tun_ready"`
+	HasGvisor                 bool   `json:"has_gvisor"`
+	HasTunDevice              bool   `json:"has_tun_device"`
+	DNSListening              bool   `json:"dns_listening"`
+	FakeIPDisabled            bool   `json:"fakeip_disabled"`
+	MemTotalMB                int    `json:"mem_total_mb,omitempty"`
+	EffectiveMemProfile       string `json:"effective_mem_profile,omitempty"`
+	EffectiveServerGOMEMLIMIT string `json:"effective_server_gomemlimit,omitempty"`
+	EffectiveCoreGOMEMLIMIT   string `json:"effective_core_gomemlimit,omitempty"`
+	EffectiveGoGC             int    `json:"effective_go_gc,omitempty"`
+	LastError                 string `json:"last_error,omitempty"`
 }
 
 var routerTunDeviceCheckFn = func() bool {
@@ -118,8 +129,179 @@ var (
 	routerTProxyScriptOverride string
 	routerTProxyConfOverride   string
 	routerTProxyExecFn         = defaultExecRouterTProxy
+	routerMemTotalMBFn         = readHostMemTotalMB
 	fwmarkHexPattern           = regexp.MustCompile(`^0x[1-9a-fA-F][0-9a-fA-F]{0,7}$`)
+	goMemLimitPattern          = regexp.MustCompile(`^([1-9][0-9]*)(KiB|MiB|GiB|KB|MB|GB|B)$`)
 )
+
+func readHostMemTotalMB() int {
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "MemTotal:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, err := strconv.Atoi(fields[1]); err == nil && kb > 0 {
+					return kb / 1024
+				}
+			}
+			break
+		}
+	}
+	return 0
+}
+
+func normalizeRouterMemProfile(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto"
+	case "low", "balanced", "performance", "custom":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func parseGoMemLimitBytes(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	m := goMemLimitPattern.FindStringSubmatch(s)
+	if len(m) != 3 {
+		return 0, fmt.Errorf("无效的内存限制格式：%q（示例：32MiB、64MiB、128MiB）", raw)
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("无效的内存限制数值：%q", raw)
+	}
+	var mult int64
+	switch m[2] {
+	case "B":
+		mult = 1
+	case "KiB":
+		mult = 1024
+	case "KB":
+		mult = 1000
+	case "MiB":
+		mult = 1024 * 1024
+	case "MB":
+		mult = 1000 * 1000
+	case "GiB":
+		mult = 1024 * 1024 * 1024
+	case "GB":
+		mult = 1000 * 1000 * 1000
+	}
+	if n > (1<<62)/mult {
+		return 0, fmt.Errorf("内存限制过大：%q", raw)
+	}
+	total := n * mult
+	const minBytes int64 = 16 * 1024 * 1024
+	const maxBytes int64 = 2 * 1024 * 1024 * 1024
+	if total < minBytes || total > maxBytes {
+		return 0, fmt.Errorf("内存限制 %q 超出安全范围（16MiB–2GiB）", raw)
+	}
+	return total, nil
+}
+
+type resolvedRouterMemTuning struct {
+	Profile          string
+	MemTotalMB       int
+	ServerGOMEMLIMIT string
+	CoreGOMEMLIMIT   string
+	GoGC             int
+}
+
+func resolveRouterMemTuning(cfg RouterTProxyConfig) resolvedRouterMemTuning {
+	prof := normalizeRouterMemProfile(cfg.MemProfile)
+	memMB := routerMemTotalMBFn()
+	var srv, core string
+	var gc int
+	switch prof {
+	case "low":
+		srv, core, gc = "16MiB", "24MiB", 30
+	case "balanced":
+		srv, core, gc = "32MiB", "64MiB", 60
+	case "performance":
+		srv, core, gc = "48MiB", "96MiB", 80
+	case "custom":
+		srv, core, gc = "32MiB", "64MiB", 60
+		if strings.TrimSpace(cfg.ServerGOMEMLIMIT) != "" {
+			srv = strings.TrimSpace(cfg.ServerGOMEMLIMIT)
+		}
+		if strings.TrimSpace(cfg.CoreGOMEMLIMIT) != "" {
+			core = strings.TrimSpace(cfg.CoreGOMEMLIMIT)
+		}
+		if cfg.GoGC >= 20 && cfg.GoGC <= 200 {
+			gc = cfg.GoGC
+		}
+	default:
+		prof = "auto"
+		switch {
+		case memMB > 0 && memMB < 192:
+			srv, core, gc = "16MiB", "24MiB", 30
+		case memMB > 0 && memMB < 384:
+			srv, core, gc = "24MiB", "40MiB", 45
+		case memMB > 0 && memMB < 768:
+			srv, core, gc = "32MiB", "64MiB", 60
+		case memMB >= 768:
+			srv, core, gc = "48MiB", "96MiB", 80
+		default:
+			srv, core, gc = "24MiB", "40MiB", 45
+		}
+	}
+	return resolvedRouterMemTuning{
+		Profile:          prof,
+		MemTotalMB:       memMB,
+		ServerGOMEMLIMIT: srv,
+		CoreGOMEMLIMIT:   core,
+		GoGC:             gc,
+	}
+}
+
+func (s *Server) applyRouterMemTuning(cfg RouterTProxyConfig) resolvedRouterMemTuning {
+	tuned := resolveRouterMemTuning(cfg)
+	s.ensureOrchestrator().SetCoreMemoryTuning(tuned.CoreGOMEMLIMIT, tuned.GoGC)
+	// Apply live Go runtime memory/GC tuning only on real OpenWrt hosts (never mutate test process limits).
+	if isOpenWrtHostFn() && routerTProxyScriptOverride == "" {
+		if b, err := parseGoMemLimitBytes(tuned.ServerGOMEMLIMIT); err == nil && b > 0 {
+			debug.SetMemoryLimit(b)
+		}
+		if tuned.GoGC >= 20 && tuned.GoGC <= 200 {
+			debug.SetGCPercent(tuned.GoGC)
+		}
+	}
+	return tuned
+}
+
+func (s *Server) isOpenWrtRouterMode() bool {
+	if s.isLinuxDesktopTProxyMode() {
+		return false
+	}
+	return s.routerTProxyCapability().Supported
+}
+
+func (s *Server) hydrateRouterTransparentConfig() {
+	if !s.isOpenWrtRouterMode() {
+		return
+	}
+	_, confPath := s.routerTProxyPaths()
+	cfg, err := parseTProxyConfFile(confPath)
+	if err != nil {
+		return
+	}
+	s.applyRouterMemTuning(cfg)
+	if cfg.Enabled && cfg.DNSEnabled && s.cfg != nil {
+		s.cfgMu.Lock()
+		// Upgrade legacy 127.0.0.1 binding to 0.0.0.0 so per-source iptables nat REDIRECT reaches dns-in.
+		if strings.TrimSpace(s.cfg.SingBox.DNSListen) == "127.0.0.1" {
+			s.cfg.SingBox.DNSListen = "0.0.0.0"
+		}
+		s.cfgMu.Unlock()
+	}
+}
 
 func defaultExecRouterTProxy(ctx context.Context, scriptPath, action string) ([]byte, error) {
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -143,13 +325,14 @@ func defaultRouterTProxyConfig() RouterTProxyConfig {
 		TProxyListen:   "127.0.0.1",
 		TProxyPort:     12345,
 		DNSEnabled:     true,
-		DNSListen:      "127.0.0.1",
+		DNSListen:      "0.0.0.0",
 		DNSPort:        1053,
 		FWMark:         "0x1",
 		OutboundMark:   255,
 		RouteTable:     100,
 		RoutePref:      100,
 		DisableHWNAT:   true,
+		MemProfile:     "auto",
 	}
 }
 
@@ -394,6 +577,20 @@ func parseTProxyConfFile(path string) (RouterTProxyConfig, error) {
 		b := v == "1" || strings.EqualFold(v, "true")
 		cfg.BlockIPv6 = &b
 	}
+	if v := kv["MEM_PROFILE"]; v != "" {
+		cfg.MemProfile = normalizeRouterMemProfile(v)
+	}
+	if v, ok := kv["SERVER_GOMEMLIMIT"]; ok {
+		cfg.ServerGOMEMLIMIT = strings.TrimSpace(v)
+	}
+	if v, ok := kv["CORE_GOMEMLIMIT"]; ok {
+		cfg.CoreGOMEMLIMIT = strings.TrimSpace(v)
+	}
+	if v := kv["GO_GC"]; v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 20 && n <= 200 {
+			cfg.GoGC = n
+		}
+	}
 	if cfg.BypassStartIP == "" && cfg.BypassEndIP == "" {
 		if _, hadStart := kv["BYPASS_START_IP"]; hadStart {
 			if _, hadCIDRs := kv["BYPASS_SRC_CIDRS"]; !hadCIDRs {
@@ -439,6 +636,10 @@ ROUTE_PREF=%d
 DISABLE_HWNAT=%s
 BLOCK_IPV6=%s
 BUILTIN_TAILSCALE=%s
+MEM_PROFILE="%s"
+SERVER_GOMEMLIMIT="%s"
+CORE_GOMEMLIMIT="%s"
+GO_GC="%s"
 `,
 		btoi(cfg.Enabled),
 		normalizeRouterTransparentMode(cfg.Mode),
@@ -461,6 +662,15 @@ BUILTIN_TAILSCALE=%s
 		btoi(cfg.DisableHWNAT),
 		btoi(cfg.EffectiveBlockIPv6(disableIPv6)),
 		btoi(builtInTailscale),
+		normalizeRouterMemProfile(cfg.MemProfile),
+		strings.TrimSpace(cfg.ServerGOMEMLIMIT),
+		strings.TrimSpace(cfg.CoreGOMEMLIMIT),
+		func() string {
+			if cfg.GoGC >= 20 && cfg.GoGC <= 200 {
+				return strconv.Itoa(cfg.GoGC)
+			}
+			return ""
+		}(),
 	)
 }
 
@@ -538,10 +748,31 @@ func (s *Server) validateAndNormalizeTProxyConfig(cfg *RouterTProxyConfig) error
 
 	cfg.DNSListen = strings.Trim(strings.TrimSpace(cfg.DNSListen), "[]")
 	if cfg.DNSListen == "" {
-		cfg.DNSListen = "127.0.0.1"
+		cfg.DNSListen = "0.0.0.0"
 	}
-	if dnsAddr, parseErr := netip.ParseAddr(cfg.DNSListen); parseErr != nil || !dnsAddr.Is4() || dnsAddr.IsUnspecified() {
-		return fmt.Errorf("无效的 DNS 监听 IPv4 地址：%q（请使用具体 IPv4 如 127.0.0.1）", cfg.DNSListen)
+	if dnsAddr, parseErr := netip.ParseAddr(cfg.DNSListen); parseErr != nil || !dnsAddr.Is4() {
+		return fmt.Errorf("无效的 DNS 监听 IPv4 地址：%q（建议使用 0.0.0.0 或路由器 LAN IP）", cfg.DNSListen)
+	}
+	cfg.MemProfile = normalizeRouterMemProfile(cfg.MemProfile)
+	switch cfg.MemProfile {
+	case "auto", "low", "balanced", "performance", "custom":
+	default:
+		return fmt.Errorf("不支持的内存调优档位：%q（可选 auto / low / balanced / performance / custom）", cfg.MemProfile)
+	}
+	cfg.ServerGOMEMLIMIT = strings.TrimSpace(cfg.ServerGOMEMLIMIT)
+	cfg.CoreGOMEMLIMIT = strings.TrimSpace(cfg.CoreGOMEMLIMIT)
+	if cfg.ServerGOMEMLIMIT != "" {
+		if _, err := parseGoMemLimitBytes(cfg.ServerGOMEMLIMIT); err != nil {
+			return fmt.Errorf("控制面 %w", err)
+		}
+	}
+	if cfg.CoreGOMEMLIMIT != "" {
+		if _, err := parseGoMemLimitBytes(cfg.CoreGOMEMLIMIT); err != nil {
+			return fmt.Errorf("核心 %w", err)
+		}
+	}
+	if cfg.GoGC != 0 && (cfg.GoGC < 20 || cfg.GoGC > 200) {
+		return fmt.Errorf("GOGC 需为 0（自动）或 20–200 之间的整数")
 	}
 	if cfg.DNSPort == 0 {
 		cfg.DNSPort = 1053
@@ -660,6 +891,15 @@ func (s *Server) queryRouterTProxyStatus(ctx context.Context) RouterTProxyStatus
 	st.FakeIPDisabled = true
 	st.HasGvisor = hasGvisor
 	st.HasTunDevice = hasTunDev
+	_, confPath := s.routerTProxyPaths()
+	if cfg, cErr := parseTProxyConfFile(confPath); cErr == nil {
+		tuned := resolveRouterMemTuning(cfg)
+		st.MemTotalMB = tuned.MemTotalMB
+		st.EffectiveMemProfile = tuned.Profile
+		st.EffectiveServerGOMEMLIMIT = tuned.ServerGOMEMLIMIT
+		st.EffectiveCoreGOMEMLIMIT = tuned.CoreGOMEMLIMIT
+		st.EffectiveGoGC = tuned.GoGC
+	}
 	return st
 }
 
@@ -680,6 +920,7 @@ func (s *Server) syncRouterTProxyAfterStart(ctx context.Context) {
 	if out, runErr := routerTProxyExecFn(ctx, scriptPath, "start"); runErr != nil {
 		s.ensureOrchestrator().AppendLog("tproxy", "warn", "TPROXY 透明代理规则自动挂载失败: "+strings.TrimSpace(string(out))+" ("+runErr.Error()+")")
 	} else {
+		s.routerTProxyMounted.Store(true)
 		bypassNote := "全段代理"
 		if cfg.BypassStartIP != "" && cfg.BypassEndIP != "" {
 			bypassNote = fmt.Sprintf("绕过 %s–%s", cfg.BypassStartIP, cfg.BypassEndIP)
@@ -721,7 +962,8 @@ func (s *Server) routerTransparentRuntimeFlags() (disableIPv6, builtInTailscale 
 	return disableIPv6, builtInTailscale
 }
 
-// stopRouterTProxyIfActive tears down iptables/nftables TPROXY chains & /tmp/dnsmasq.d drop-in (Fail-Open).
+// stopRouterTProxyIfActive tears down iptables/nftables TPROXY chains & NAT DNS rules (Fail-Open).
+// Short-circuits without forking tproxy.sh when no transparent rules are mounted.
 func (s *Server) stopRouterTProxyIfActive() {
 	if s.isLinuxDesktopTProxyMode() {
 		s.stopDesktopTProxyIfActive(context.Background())
@@ -731,7 +973,17 @@ func (s *Server) stopRouterTProxyIfActive() {
 		return
 	}
 	scriptPath, _ := s.routerTProxyPaths()
-	_, _ = routerTProxyExecFn(context.Background(), scriptPath, "stop")
+	stateFile := filepath.Join(filepath.Dir(scriptPath), "data", "tproxy.state")
+	if !s.routerTProxyMounted.Load() {
+		_, stateErr := os.Stat(stateFile)
+		_, legacyDNSErr := os.Stat("/tmp/dnsmasq.d/99-prismray-dns.conf")
+		if os.IsNotExist(stateErr) && os.IsNotExist(legacyDNSErr) {
+			return
+		}
+	}
+	if _, err := routerTProxyExecFn(context.Background(), scriptPath, "stop"); err == nil {
+		s.routerTProxyMounted.Store(false)
+	}
 }
 
 func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyConfig) (RouterTProxyConfig, RouterTProxyStatus, error) {
@@ -789,6 +1041,7 @@ func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyC
 	if err := fileutil.WritePrivate(confPath, []byte(formatTProxyConfFileWithOptions(next, disableIPv6, builtInTS))); err != nil {
 		return next, RouterTProxyStatus{}, fmt.Errorf("写入 %s 失败: %w", confPath, err)
 	}
+	s.applyRouterMemTuning(next)
 
 	// Sync sing-box TPROXY / Router TUN / DNS / DefaultMark into live & persisted settings.json.
 	if s.cfg != nil {
@@ -804,7 +1057,12 @@ func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyC
 				s.cfg.SingBox.RouterTUNStack = ""
 			}
 			if next.DNSEnabled {
-				s.cfg.SingBox.DNSListen = next.DNSListen
+				dnsBind := next.DNSListen
+				if dnsBind == "" || dnsBind == "127.0.0.1" {
+					// iptables nat REDIRECT rewrites dst to br-lan IP; bind 0.0.0.0 so redirected LAN DNS succeeds.
+					dnsBind = "0.0.0.0"
+				}
+				s.cfg.SingBox.DNSListen = dnsBind
 				s.cfg.SingBox.DNSPort = next.DNSPort
 			} else {
 				s.cfg.SingBox.DNSListen = ""
@@ -840,6 +1098,7 @@ func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyC
 	}
 	if !next.Enabled || prevMode != next.Mode {
 		_, _ = routerTProxyExecFn(ctx, scriptPath, "stop")
+		s.routerTProxyMounted.Store(false)
 	}
 
 	// Reconcile sing-box if running (or start sing-box if enabling TPROXY with available nodes).
@@ -867,6 +1126,7 @@ func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyC
 		}
 		if out, runErr := routerTProxyExecFn(ctx, scriptPath, "start"); runErr != nil {
 			_, _ = routerTProxyExecFn(ctx, scriptPath, "stop")
+			s.routerTProxyMounted.Store(false)
 			rollbackAll()
 			if st.Running {
 				_, _ = s.reconcileRuntimeWithOptions(ctx, rs.activeNodeID, rs.activeGroupID, false, true)
@@ -879,6 +1139,7 @@ func (s *Server) applyRouterTProxyConfig(ctx context.Context, next RouterTProxyC
 			}
 			return next, RouterTProxyStatus{}, &httpError{Code: http.StatusBadGateway, Msg: "挂载 TPROXY 规则失败，已回滚为直连（Fail-Open）：" + detail}
 		}
+		s.routerTProxyMounted.Store(true)
 	}
 
 	return next, s.queryRouterTProxyStatus(ctx), nil
@@ -959,6 +1220,10 @@ func (s *Server) handleRouterTProxyToggle(w http.ResponseWriter, r *http.Request
 		http.Error(w, capInfo.Reason, http.StatusBadRequest)
 		return
 	}
+	if s.isLinuxDesktopTProxyMode() {
+		http.Error(w, "桌面端不支持路由器硬件加速 (mtkhnat) 控制", http.StatusBadRequest)
+		return
+	}
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
@@ -1009,6 +1274,10 @@ func (s *Server) handleRouterTProxyReload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.isLinuxDesktopTProxyMode() {
+		http.Error(w, "桌面端不支持路由器硬件加速 (mtkhnat) 控制", http.StatusBadRequest)
+		return
+	}
+	if s.isLinuxDesktopTProxyMode() {
 		cfg := s.loadDesktopTProxyConfig()
 		_, status, err := s.applyDesktopTransparentConfig(r.Context(), cfg)
 		if err != nil {
@@ -1047,6 +1316,10 @@ func (s *Server) handleRouterTProxyHWNAT(w http.ResponseWriter, r *http.Request)
 	capInfo := s.routerTProxyCapability()
 	if !capInfo.Supported {
 		http.Error(w, capInfo.Reason, http.StatusBadRequest)
+		return
+	}
+	if s.isLinuxDesktopTProxyMode() {
+		http.Error(w, "桌面端不支持路由器硬件加速 (mtkhnat) 控制", http.StatusBadRequest)
 		return
 	}
 	var req struct {

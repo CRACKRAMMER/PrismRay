@@ -223,6 +223,173 @@ func (s *Server) persistGroupDelayResults(delays map[string]int) (bestTag string
 	return bestTag, bestDelay
 }
 
+func computeProbeTimeoutMS(connectTimeoutSec, detourHops int) int {
+	if connectTimeoutSec < 2 || connectTimeoutSec > 15 {
+		connectTimeoutSec = defaultConnectTimeoutSec
+	}
+	// Always exceed sing-box connect_timeout by at least 2s so sing-box's URLTestOutbounds
+	// finishes deleting dead node history instead of bailing early on b.ctx.Err() != nil.
+	ms := connectTimeoutSec*1000 + 2000
+	if ms < 6500 {
+		ms = 6500
+	}
+	if detourHops > 0 {
+		ms += detourHops * 3500
+	}
+	if ms > 18000 {
+		ms = 18000
+	}
+	return ms
+}
+
+func detourChainHopsForTarget(targetID string, nodeMap map[string]*config.Node, groupMap map[string]storage.Group, visited map[string]bool, depth int) int {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" || depth > 6 || visited[targetID] {
+		return 0
+	}
+	visited[targetID] = true
+	defer delete(visited, targetID)
+
+	if g, ok := groupMap[targetID]; ok {
+		gd := strings.TrimSpace(g.DetourID)
+		groupHops := 0
+		if gd != "" {
+			groupHops = 1 + detourChainHopsForTarget(gd, nodeMap, groupMap, visited, depth+1)
+		}
+		maxSub := groupHops
+		for _, mid := range g.NodeIDs {
+			if n := nodeMap[mid]; n != nil {
+				if nd := strings.TrimSpace(n.DetourID); nd != "" {
+					memberHops := 1 + detourChainHopsForTarget(nd, nodeMap, groupMap, visited, depth+1)
+					total := memberHops
+					if gd != "" && nd != gd {
+						total = groupHops + memberHops
+					}
+					if total > maxSub {
+						maxSub = total
+					}
+				}
+			}
+		}
+		return maxSub
+	}
+	if n := nodeMap[targetID]; n != nil {
+		if nd := strings.TrimSpace(n.DetourID); nd != "" {
+			return 1 + detourChainHopsForTarget(nd, nodeMap, groupMap, visited, depth+1)
+		}
+	}
+	return 0
+}
+
+func detourChainHopsForNode(nodeID, groupID string, nodes []*config.Node, groups []storage.Group) int {
+	nodeMap := make(map[string]*config.Node, len(nodes))
+	for _, n := range nodes {
+		if n != nil && n.ID != "" {
+			nodeMap[n.ID] = n
+		}
+	}
+	groupMap := make(map[string]storage.Group, len(groups))
+	for _, g := range groups {
+		if g.ID != "" {
+			groupMap[g.ID] = g
+		}
+	}
+	hops := detourChainHopsForTarget(nodeID, nodeMap, groupMap, map[string]bool{}, 0)
+	if strings.TrimSpace(groupID) != "" {
+		if g, ok := groupMap[strings.TrimSpace(groupID)]; ok {
+			if gd := strings.TrimSpace(g.DetourID); gd != "" {
+				hops += 1 + detourChainHopsForTarget(gd, nodeMap, groupMap, map[string]bool{}, 0)
+			}
+		}
+	}
+	if hops > 6 {
+		hops = 6
+	}
+	return hops
+}
+
+func detourChainHopsForGroup(g storage.Group, nodes []*config.Node, groups []storage.Group) int {
+	nodeMap := make(map[string]*config.Node, len(nodes))
+	for _, n := range nodes {
+		if n != nil && n.ID != "" {
+			nodeMap[n.ID] = n
+		}
+	}
+	groupMap := make(map[string]storage.Group, len(groups))
+	for _, grp := range groups {
+		if grp.ID != "" {
+			groupMap[grp.ID] = grp
+		}
+	}
+	if g.ID != "" {
+		groupMap[g.ID] = g
+	}
+	hops := detourChainHopsForTarget(g.ID, nodeMap, groupMap, map[string]bool{}, 0)
+	if hops > 6 {
+		hops = 6
+	}
+	return hops
+}
+
+// collectUpstreamDetourGroups returns all upstream relay policy groups referenced via DetourID
+// by the active node or active group (and its members), ordered bottom-up (outermost direct relay first)
+// so dead relay members are evicted before probing dependent landing nodes/groups.
+func collectUpstreamDetourGroups(activeNodeID, activeGroupID string, nodes []*config.Node, groups []storage.Group) []storage.Group {
+	nodeMap := make(map[string]*config.Node, len(nodes))
+	for _, n := range nodes {
+		if n != nil && n.ID != "" {
+			nodeMap[n.ID] = n
+		}
+	}
+	groupMap := make(map[string]storage.Group, len(groups))
+	for _, g := range groups {
+		if g.ID != "" {
+			groupMap[g.ID] = g
+		}
+	}
+
+	var ordered []storage.Group
+	added := map[string]bool{}
+	visiting := map[string]bool{}
+	var walkTarget func(id string, includeGroup bool, depth int)
+	walkTarget = func(id string, includeGroup bool, depth int) {
+		id = strings.TrimSpace(id)
+		if id == "" || depth > 6 || visiting[id] {
+			return
+		}
+		visiting[id] = true
+		defer delete(visiting, id)
+
+		if g, ok := groupMap[id]; ok {
+			if gd := strings.TrimSpace(g.DetourID); gd != "" {
+				walkTarget(gd, true, depth+1)
+			}
+			for _, mid := range g.NodeIDs {
+				if m := nodeMap[mid]; m != nil && strings.TrimSpace(m.DetourID) != "" {
+					walkTarget(m.DetourID, true, depth+1)
+				}
+			}
+			if includeGroup && !added[g.ID] {
+				added[g.ID] = true
+				ordered = append(ordered, g)
+			}
+			return
+		}
+		if n := nodeMap[id]; n != nil {
+			if nd := strings.TrimSpace(n.DetourID); nd != "" {
+				walkTarget(nd, true, depth+1)
+			}
+		}
+	}
+
+	if strings.TrimSpace(activeGroupID) != "" {
+		walkTarget(activeGroupID, false, 0)
+	} else if strings.TrimSpace(activeNodeID) != "" {
+		walkTarget(activeNodeID, false, 0)
+	}
+	return ordered
+}
+
 func (s *Server) maintainHealth(ctx context.Context) {
 	v, err := s.healthSettings()
 	if err != nil {
@@ -231,10 +398,13 @@ func (s *Server) maintainHealth(ctx context.Context) {
 	if v.IntervalSeconds < 15 {
 		v.IntervalSeconds = 120
 	}
+	s.lastHealthMu.Lock()
 	if !s.lastHealth.IsZero() && time.Since(s.lastHealth) < time.Duration(v.IntervalSeconds)*time.Second {
+		s.lastHealthMu.Unlock()
 		return
 	}
 	s.lastHealth = time.Now()
+	s.lastHealthMu.Unlock()
 	if err := s.refreshListenerHealth(ctx, v); err != nil {
 		s.setListenerHealthState(err.Error())
 	} else {
@@ -330,14 +500,15 @@ func (s *Server) maintainHealth(ctx context.Context) {
 	}
 	allNodes := s.store.List()
 	allGroups, _ := s.store.ListGroups()
-	localDNS, androidMode, protectPath := s.probeEnvOptions()
+	localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
 	results := s.ensureOrchestrator().ProbeNodesWithOptions(ctx, candidates, orchestrator.ProbeOptions{
 		Mode:        "urltest",
 		TestURL:     v.URL,
 		LocalDNS:    localDNS,
 		AndroidMode: androidMode,
 		ProtectPath: protectPath,
-		Timeout:     8 * time.Second,
+		DefaultMark: defaultMark,
+		Timeout:     time.Duration(computeProbeTimeoutMS(v.ConnectTimeoutSeconds, 1)) * time.Millisecond,
 		AllNodes:    allNodes,
 		AllGroups:   allGroups,
 	})
@@ -371,7 +542,12 @@ func (s *Server) probeGroupMemberSmart(ctx context.Context, g storage.Group, nod
 		}
 	}
 	if orch.HasLoadedTag(tag) {
-		d, err := orch.ProbeProxyDelay(ctx, tag, testURL, 5000)
+		hs, _ := s.healthSettings()
+		allNodes := s.store.List()
+		allGroups, _ := s.store.ListGroups()
+		hops := detourChainHopsForNode(node.ID, g.ID, allNodes, allGroups)
+		timeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, hops)
+		d, err := orch.ProbeProxyDelay(ctx, tag, testURL, timeoutMS)
 		if err == nil && d > 0 {
 			_ = s.store.UpdateLatency(node.ID, d)
 			return int64(d), nil
@@ -407,14 +583,15 @@ func (s *Server) refreshListenerHealth(ctx context.Context, v HealthSettings) er
 	}
 	allNodes := s.store.List()
 	allGroups, _ := s.store.ListGroups()
-	localDNS, androidMode, protectPath := s.probeEnvOptions()
+	localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
 	results := s.ensureOrchestrator().ProbeNodesWithOptions(ctx, needed, orchestrator.ProbeOptions{
 		Mode:        "urltest",
 		TestURL:     v.URL,
 		LocalDNS:    localDNS,
 		AndroidMode: androidMode,
 		ProtectPath: protectPath,
-		Timeout:     8 * time.Second,
+		DefaultMark: defaultMark,
+		Timeout:     time.Duration(computeProbeTimeoutMS(v.ConnectTimeoutSeconds, 1)) * time.Millisecond,
 		AllNodes:    allNodes,
 		AllGroups:   allGroups,
 	})
@@ -567,7 +744,11 @@ func (s *Server) maintainKillSwitch(ctx context.Context) {
 			s.ksMu.Unlock()
 			return
 		}
-		if st.Running && !s.lastKillSwitchCheck.IsZero() && now.Sub(s.lastKillSwitchCheck) < 60*time.Second {
+		healthyInterval := 60 * time.Second
+		if s.isOpenWrtRouterMode() {
+			healthyInterval = 180 * time.Second
+		}
+		if st.Running && !s.lastKillSwitchCheck.IsZero() && now.Sub(s.lastKillSwitchCheck) < healthyInterval {
 			s.ksMu.Unlock()
 			return
 		}
@@ -594,7 +775,205 @@ func (s *Server) evaluateKillSwitchOnce(ctx context.Context, probeDelay func(con
 	s.evaluateOutageOnce(ctx, probeDelay, groupProbeFn)
 }
 
+func (s *Server) tryEvaluateOutageOnce(
+	ctx context.Context,
+	probeDelay func(context.Context, string, string, int) (int, error),
+	probeGroupDelay func(context.Context, string, string, int) (map[string]int, error),
+) {
+	if !s.outageEvalMu.TryLock() {
+		return
+	}
+	defer s.outageEvalMu.Unlock()
+
+	// Respect backoff schedule when an outage is already active so rapid log bursts
+	// cannot repeatedly escalate recoveryAttempt within seconds.
+	s.ksMu.RLock()
+	inOutage := s.outageActive || s.killSwitchTripped
+	nextAt := s.nextRecoveryProbeAt
+	s.ksMu.RUnlock()
+	if inOutage && !nextAt.IsZero() && time.Now().Before(nextAt) {
+		return
+	}
+	s.evaluateOutageOnceLocked(ctx, probeDelay, probeGroupDelay)
+}
+
 func (s *Server) evaluateOutageOnce(
+	ctx context.Context,
+	probeDelay func(context.Context, string, string, int) (int, error),
+	probeGroupDelay func(context.Context, string, string, int) (map[string]int, error),
+) {
+	s.outageEvalMu.Lock()
+	defer s.outageEvalMu.Unlock()
+	s.evaluateOutageOnceLocked(ctx, probeDelay, probeGroupDelay)
+}
+
+func (s *Server) probeGroupWithFallback(
+	ctx context.Context,
+	g storage.Group,
+	groupTag string,
+	testURL string,
+	timeoutMS int,
+	probeDelay func(context.Context, string, string, int) (int, error),
+	probeGroupDelay func(context.Context, string, string, int) (map[string]int, error),
+) (bestTag string, bestDelay int) {
+	if probeGroupDelay != nil && groupTag != "" && s.ensureOrchestrator().HasLoadedTag(groupTag) {
+		groupCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS+2500)*time.Millisecond)
+		delays, gErr := probeGroupDelay(groupCtx, groupTag, testURL, timeoutMS)
+		cancel()
+		if gErr == nil && len(delays) > 0 {
+			if bt, bd := s.persistGroupDelayResults(delays); bd > 0 {
+				return bt, bd
+			}
+		}
+	}
+	// Fallback to concurrent per-member /proxies/{tag}/delay probes whenever ProbeGroupDelay
+	// returns an empty map (sing-box g.checking.Swap(true) busy race) or times out.
+	// Per-member Clash probes bypass g.checking, honor the full timeoutMS, update urlTestHistory,
+	// and trigger urlTestGroup.PerformUpdateCheck() to immediately unstick dead selectedOutboundTCP.
+	if probeDelay != nil && len(g.NodeIDs) > 0 {
+		memberCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS+2500)*time.Millisecond)
+		_, bt, bd := s.findHealthySelectorPeerWithTimeout(memberCtx, g, testURL, timeoutMS, probeDelay)
+		cancel()
+		if bd > 0 {
+			return bt, bd
+		}
+	}
+	return "", 0
+}
+
+func (s *Server) probeUpstreamDetourGroups(
+	ctx context.Context,
+	activeNodeID, activeGroupID, testURL string,
+	hs HealthSettings,
+	probeDelay func(context.Context, string, string, int) (int, error),
+	probeGroupDelay func(context.Context, string, string, int) (map[string]int, error),
+) {
+	if s.store == nil || (probeDelay == nil && probeGroupDelay == nil) {
+		return
+	}
+	allNodes := s.store.List()
+	allGroups, err := s.store.ListGroups()
+	if err != nil {
+		return
+	}
+	upstreamGroups := collectUpstreamDetourGroups(activeNodeID, activeGroupID, allNodes, allGroups)
+	if len(upstreamGroups) == 0 {
+		return
+	}
+	orch := s.ensureOrchestrator()
+	for _, ug := range upstreamGroups {
+		hops := detourChainHopsForGroup(ug, allNodes, allGroups)
+		timeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, hops)
+		strat := storage.CanonicalGroupStrategy(ug.Strategy)
+		switch strat {
+		case "urltest", "failover":
+			if ug.ManualPin && strings.TrimSpace(ug.SelectedNodeID) != "" && probeDelay != nil {
+				pinTag := sbcfg.GroupTag(ug.ID)
+				if d, pErr := probeDelay(ctx, pinTag, testURL, timeoutMS); pErr == nil && d > 0 {
+					continue
+				}
+				_ = s.revertPinnedGroupToAuto(ctx, ug.ID, "前置中转手动锁定节点不可达")
+			}
+			_, _ = s.probeGroupWithFallback(ctx, ug, sbcfg.GroupAutoTag(ug.ID), testURL, timeoutMS, probeDelay, probeGroupDelay)
+		case "selector":
+			if probeDelay != nil && effectiveGroupAutoFailover(ug, hs.Failover) && len(ug.NodeIDs) > 1 {
+				if d, pErr := probeDelay(ctx, sbcfg.GroupTag(ug.ID), testURL, timeoutMS); pErr == nil && d > 0 {
+					continue
+				}
+				if bestNodeID, bestTag, bestDelay := s.findHealthySelectorPeerWithTimeout(ctx, ug, testURL, timeoutMS, probeDelay); bestDelay > 0 {
+					_ = s.store.SetGroupSelection(ug.ID, bestNodeID, false)
+					_ = orch.HotSwitch(ctx, sbcfg.GroupTag(ug.ID), bestTag)
+					orch.AppendLog("system", "warn", fmt.Sprintf("前置中转组「%s」主节点不可达，已自动切换至 %s (%dms)", ug.Name, bestTag, bestDelay))
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) maybeRecoverOutageFromManualProbe(ctx context.Context, results map[string]orchestrator.ProbeResult) {
+	if len(results) == 0 || s.store == nil {
+		return
+	}
+	tripped, outageActive, _, _, intended, _, _ := s.outageSnapshot()
+	if !tripped && !outageActive {
+		return
+	}
+	orch := s.ensureOrchestrator()
+	st := orch.Status()
+	if !st.Running {
+		return
+	}
+	rs := s.runtimeState()
+	targetTag := intended
+	if targetTag == "" && st.ActiveTag != sbcfg.BlockOutboundTag && st.ActiveTag != "direct" {
+		targetTag = st.ActiveTag
+	}
+	if targetTag == "" || targetTag == sbcfg.BlockOutboundTag || targetTag == "direct" {
+		return
+	}
+
+	healthyActive := false
+	healthyNodeID := ""
+	var healthyDelay int64
+	if rs.activeGroupID != "" {
+		if groups, err := s.store.ListGroups(); err == nil {
+			for _, g := range groups {
+				if g.ID != rs.activeGroupID {
+					continue
+				}
+				for _, nid := range g.NodeIDs {
+					if res, ok := results[nid]; ok && res.Error == "" && res.LatencyMS > 0 {
+						if !healthyActive || res.LatencyMS < healthyDelay {
+							healthyActive = true
+							healthyNodeID = nid
+							healthyDelay = res.LatencyMS
+						}
+					}
+				}
+				break
+			}
+		}
+	} else if rs.activeNodeID != "" {
+		if res, ok := results[rs.activeNodeID]; ok && res.Error == "" && res.LatencyMS > 0 {
+			healthyActive = true
+			healthyNodeID = rs.activeNodeID
+			healthyDelay = res.LatencyMS
+		}
+	}
+
+	if healthyActive {
+		wasOutage := s.resetKillSwitchFailures()
+		needSwitch := wasOutage || st.ActiveTag == sbcfg.BlockOutboundTag || (st.ActiveTag == "direct" && targetTag != "direct")
+		if needSwitch {
+			if err := orch.HotSwitch(ctx, "proxy", targetTag); err == nil {
+				orch.RestoreAllLBShards(ctx)
+				s.setKillSwitchBaseline(targetTag)
+				orch.AppendLog("system", "info", fmt.Sprintf("手动测速确认可用节点 %s (%dms)，已自动清除异常态并恢复 %s", sbcfg.NodeTag(healthyNodeID), healthyDelay, targetTag))
+			}
+		}
+		return
+	}
+
+	// If manual probe recovered an upstream relay member, immediately re-verify the active target in background.
+	allNodes := s.store.List()
+	allGroups, _ := s.store.ListGroups()
+	for _, ug := range collectUpstreamDetourGroups(rs.activeNodeID, rs.activeGroupID, allNodes, allGroups) {
+		for _, nid := range ug.NodeIDs {
+			if res, ok := results[nid]; ok && res.Error == "" && res.LatencyMS > 0 {
+				if clash := orch.ClashClient(); clash != nil {
+					go func() {
+						recCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+						defer cancel()
+						s.evaluateOutageOnce(recCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+					}()
+				}
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) evaluateOutageOnceLocked(
 	ctx context.Context,
 	probeDelay func(context.Context, string, string, int) (int, error),
 	probeGroupDelay func(context.Context, string, string, int) (map[string]int, error),
@@ -672,27 +1051,39 @@ func (s *Server) evaluateOutageOnce(
 		}
 	}
 
-	// Stage 1: Full-group aware probe BEFORE tripping any outage policy (eliminates urltest/Kill Switch deadlock).
+	// Stage 1: Full-group & relay-chain aware probe BEFORE tripping any outage policy (eliminates urltest/Kill Switch deadlock).
+	var allNodes []*config.Node
+	var allGroups []storage.Group
 	var activeGroup *storage.Group
-	if activeGroupID != "" && s.store != nil {
+	if s.store != nil {
+		allNodes = s.store.List()
 		if groups, gErr := s.store.ListGroups(); gErr == nil {
-			for i := range groups {
-				if groups[i].ID == activeGroupID {
-					cp := groups[i]
-					activeGroup = &cp
-					break
+			allGroups = groups
+			if activeGroupID != "" {
+				for i := range groups {
+					if groups[i].ID == activeGroupID {
+						cp := groups[i]
+						activeGroup = &cp
+						break
+					}
 				}
 			}
 		}
 	}
 
+	// Refresh any upstream DetourID relay groups FIRST so a dead relay member is evicted
+	// before measuring the dependent landing node or policy group.
+	s.probeUpstreamDetourGroups(ctx, activeNodeID, activeGroupID, testURL, hs, probeDelay, probeGroupDelay)
+
 	allGroupTimedOut := false
 	if activeGroup != nil {
+		groupHops := detourChainHopsForGroup(*activeGroup, allNodes, allGroups)
+		timeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, groupHops)
 		strat := storage.CanonicalGroupStrategy(activeGroup.Strategy)
 		switch strat {
 		case "urltest", "failover":
 			if activeGroup.ManualPin && strings.TrimSpace(activeGroup.SelectedNodeID) != "" && probeDelay != nil {
-				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+				if delay, pErr := probeDelay(ctx, probeTag, testURL, timeoutMS); pErr == nil && delay > 0 {
 					restoreHealthy(probeTag, delay)
 					return
 				}
@@ -700,30 +1091,19 @@ func (s *Server) evaluateOutageOnce(
 				_ = s.revertPinnedGroupToAuto(ctx, activeGroup.ID, "探测到手动锁定节点不可达")
 			}
 			autoTag := sbcfg.GroupAutoTag(activeGroup.ID)
-			if probeGroupDelay != nil && orch.HasLoadedTag(autoTag) {
-				delays, gErr := probeGroupDelay(ctx, autoTag, testURL, 5000)
-				if gErr == nil {
-					if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
-						restoreHealthy(bestTag, bestDelay)
-						return
-					}
-				}
-				allGroupTimedOut = true
-			} else if probeDelay != nil {
-				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
-					restoreHealthy(probeTag, delay)
-					return
-				}
-				allGroupTimedOut = true
+			if bestTag, bestDelay := s.probeGroupWithFallback(ctx, *activeGroup, autoTag, testURL, timeoutMS, probeDelay, probeGroupDelay); bestDelay > 0 {
+				restoreHealthy(bestTag, bestDelay)
+				return
 			}
+			allGroupTimedOut = true
 		case "selector":
 			if probeDelay != nil {
-				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+				if delay, pErr := probeDelay(ctx, probeTag, testURL, timeoutMS); pErr == nil && delay > 0 {
 					restoreHealthy(probeTag, delay)
 					return
 				}
 				if effectiveGroupAutoFailover(*activeGroup, hs.Failover) && len(activeGroup.NodeIDs) > 1 {
-					if bestNodeID, bestTag, bestDelay := s.findHealthySelectorPeer(ctx, *activeGroup, testURL, probeDelay); bestDelay > 0 {
+					if bestNodeID, bestTag, bestDelay := s.findHealthySelectorPeerWithTimeout(ctx, *activeGroup, testURL, timeoutMS, probeDelay); bestDelay > 0 {
 						_ = s.store.SetGroupSelection(activeGroup.ID, bestNodeID, false)
 						_ = orch.HotSwitch(ctx, sbcfg.GroupTag(activeGroup.ID), bestTag)
 						orch.AppendLog("system", "warn", fmt.Sprintf("策略组「%s」主节点不可达，已自动故障切换至 %s (%dms)", activeGroup.Name, bestTag, bestDelay))
@@ -734,25 +1114,16 @@ func (s *Server) evaluateOutageOnce(
 				}
 			}
 		default: // loadbalance
-			if probeGroupDelay != nil && orch.HasLoadedTag(sbcfg.GroupTag(activeGroup.ID)) {
-				delays, gErr := probeGroupDelay(ctx, sbcfg.GroupTag(activeGroup.ID), testURL, 5000)
-				if gErr == nil {
-					if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
-						restoreHealthy(bestTag, bestDelay)
-						return
-					}
-				}
-				allGroupTimedOut = true
-			} else if probeDelay != nil {
-				if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
-					restoreHealthy(probeTag, delay)
-					return
-				}
-				allGroupTimedOut = true
+			if bestTag, bestDelay := s.probeGroupWithFallback(ctx, *activeGroup, sbcfg.GroupTag(activeGroup.ID), testURL, timeoutMS, probeDelay, probeGroupDelay); bestDelay > 0 {
+				restoreHealthy(bestTag, bestDelay)
+				return
 			}
+			allGroupTimedOut = true
 		}
 	} else if probeDelay != nil {
-		if delay, pErr := probeDelay(ctx, probeTag, testURL, 5000); pErr == nil && delay > 0 {
+		nodeHops := detourChainHopsForNode(activeNodeID, "", allNodes, allGroups)
+		timeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, nodeHops)
+		if delay, pErr := probeDelay(ctx, probeTag, testURL, timeoutMS); pErr == nil && delay > 0 {
 			restoreHealthy(probeTag, delay)
 			return
 		}
@@ -816,8 +1187,29 @@ func (s *Server) findHealthySelectorPeer(
 	testURL string,
 	probeDelay func(context.Context, string, string, int) (int, error),
 ) (bestNodeID, bestTag string, bestDelay int) {
+	hs, _ := s.healthSettings()
+	var allNodes []*config.Node
+	var allGroups []storage.Group
+	if s.store != nil {
+		allNodes = s.store.List()
+		allGroups, _ = s.store.ListGroups()
+	}
+	timeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, detourChainHopsForGroup(g, allNodes, allGroups))
+	return s.findHealthySelectorPeerWithTimeout(ctx, g, testURL, timeoutMS, probeDelay)
+}
+
+func (s *Server) findHealthySelectorPeerWithTimeout(
+	ctx context.Context,
+	g storage.Group,
+	testURL string,
+	timeoutMS int,
+	probeDelay func(context.Context, string, string, int) (int, error),
+) (bestNodeID, bestTag string, bestDelay int) {
 	if probeDelay == nil || len(g.NodeIDs) == 0 {
 		return "", "", 0
+	}
+	if timeoutMS <= 0 {
+		timeoutMS = computeProbeTimeoutMS(defaultConnectTimeoutSec, 0)
 	}
 	orch := s.ensureOrchestrator()
 	type candidate struct {
@@ -851,7 +1243,7 @@ func (s *Server) findHealthySelectorPeer(
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			d, err := probeDelay(ctx, cand.tag, testURL, 4500)
+			d, err := probeDelay(ctx, cand.tag, testURL, timeoutMS)
 			if err == nil && d > 0 {
 				if s.store != nil {
 					_ = s.store.UpdateLatency(cand.nodeID, d)
@@ -944,19 +1336,52 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 	// Fast path 1: sing-box logged a direct urltest group failure (e.g. outbound/urltest[group-xxx-auto]: context deadline exceeded).
 	if strings.HasPrefix(rawTag, "group-") && strings.HasSuffix(rawTag, "-auto") {
 		groupID := strings.TrimSuffix(strings.TrimPrefix(rawTag, "group-"), "-auto")
-		if groupID == "" || !s.tryClaimGroupFastProbe(groupID, 10*time.Second) {
+		if groupID == "" || !s.tryClaimGroupFastProbe(groupID, 12*time.Second) {
 			return
 		}
-		probeCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
-		defer cancel()
-		if delays, err := orch.ProbeGroupDelay(probeCtx, rawTag, testURL, 4500); err == nil {
+		allNodes := s.store.List()
+		allGroups, _ := s.store.ListGroups()
+		var targetGrp *storage.Group
+		for i := range allGroups {
+			if allGroups[i].ID == groupID {
+				cp := allGroups[i]
+				targetGrp = &cp
+				break
+			}
+		}
+		hops := 0
+		if targetGrp != nil {
+			hops = detourChainHopsForGroup(*targetGrp, allNodes, allGroups)
+		}
+		timeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, hops)
+		clash := orch.ClashClient()
+		var probeDelayFn func(context.Context, string, string, int) (int, error)
+		var probeGroupDelayFn func(context.Context, string, string, int) (map[string]int, error)
+		if clash != nil {
+			probeDelayFn = clash.ProbeDelay
+			probeGroupDelayFn = clash.ProbeGroupDelay
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMS+5000)*time.Millisecond)
+		if targetGrp != nil {
+			s.probeUpstreamDetourGroups(probeCtx, "", targetGrp.ID, testURL, hs, probeDelayFn, probeGroupDelayFn)
+			if bestTag, bestDelay := s.probeGroupWithFallback(probeCtx, *targetGrp, rawTag, testURL, timeoutMS, probeDelayFn, probeGroupDelayFn); bestDelay > 0 {
+				cancel()
+				orch.AppendLog("system", "info", fmt.Sprintf("检测到策略组超时，已立即并发快测切换至可用节点 %s (%dms)", bestTag, bestDelay))
+				return
+			}
+		} else if delays, err := orch.ProbeGroupDelay(probeCtx, rawTag, testURL, timeoutMS); err == nil && len(delays) > 0 {
 			if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
+				cancel()
 				orch.AppendLog("system", "info", fmt.Sprintf("检测到策略组超时，已立即并发快测切换至可用节点 %s (%dms)", bestTag, bestDelay))
 				return
 			}
 		}
-		if clash := orch.ClashClient(); clash != nil {
-			s.evaluateOutageOnce(probeCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+		cancel()
+		// Always pass a fresh context to tryEvaluateOutageOnce (never reuse an exhausted probeCtx).
+		if clash != nil {
+			outageCtx, outageCancel := context.WithTimeout(context.Background(), time.Duration(timeoutMS+6000)*time.Millisecond)
+			s.tryEvaluateOutageOnce(outageCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+			outageCancel()
 		}
 		return
 	}
@@ -1055,22 +1480,36 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		return
 	}
 
-	// Fast path 2: unpinned urltest/failover groups immediately re-probe ALL peers via Clash API /group/<autoTag>/delay.
+	allNodes := s.store.List()
+	clash := orch.ClashClient()
+	var probeDelayFn func(context.Context, string, string, int) (int, error)
+	var probeGroupDelayFn func(context.Context, string, string, int) (map[string]int, error)
+	if clash != nil {
+		probeDelayFn = clash.ProbeDelay
+		probeGroupDelayFn = clash.ProbeGroupDelay
+	}
+
+	// Fast path 2: unpinned urltest/failover groups probe upstream detour relays first, then re-probe ALL peers with fallback.
 	allTimedOutTriggered := false
 	for _, g := range unpinnedAutoGroups {
-		if !s.tryClaimGroupFastProbe(g.ID, 10*time.Second) {
+		if !s.tryClaimGroupFastProbe(g.ID, 12*time.Second) {
 			continue
 		}
 		autoTag := sbcfg.GroupAutoTag(g.ID)
 		if orch.HasLoadedTag(autoTag) {
-			groupCtx, groupCancel := context.WithTimeout(context.Background(), 7*time.Second)
-			delays, gErr := orch.ProbeGroupDelay(groupCtx, autoTag, testURL, 4500)
+			hops := detourChainHopsForGroup(g, allNodes, groups)
+			timeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, hops)
+			groupCtx, groupCancel := context.WithTimeout(context.Background(), time.Duration(timeoutMS+5000)*time.Millisecond)
+			s.probeUpstreamDetourGroups(groupCtx, "", g.ID, testURL, hs, probeDelayFn, probeGroupDelayFn)
+			bestTag, bestDelay := s.probeGroupWithFallback(groupCtx, g, autoTag, testURL, timeoutMS, probeDelayFn, probeGroupDelayFn)
 			groupCancel()
-			if gErr == nil {
-				if bestTag, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
+			if bestDelay > 0 {
+				if bestTag == rawTag {
+					orch.AppendLog("system", "info", fmt.Sprintf("节点 %s 拨号超时，策略组「%s」复测确认其已恢复可用 (%dms)", rawTag, g.Name, bestDelay))
+				} else {
 					orch.AppendLog("system", "info", fmt.Sprintf("节点 %s 拨号超时，策略组「%s」已自动快测切换至 %s (%dms)", rawTag, g.Name, bestTag, bestDelay))
-					continue
 				}
+				continue
 			}
 			_ = s.store.UpdateLatency(nodeID, -1)
 			if g.ID == rs.activeGroupID {
@@ -1079,9 +1518,9 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		}
 	}
 	if allTimedOutTriggered {
-		if clash := orch.ClashClient(); clash != nil {
-			outageCtx, outageCancel := context.WithTimeout(context.Background(), 7*time.Second)
-			s.evaluateOutageOnce(outageCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+		if clash != nil {
+			outageCtx, outageCancel := context.WithTimeout(context.Background(), 22*time.Second)
+			s.tryEvaluateOutageOnce(outageCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
 			outageCancel()
 		}
 		return
@@ -1091,13 +1530,22 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		return
 	}
 
+	// Probe upstream detour groups before testing the failing node tag itself (breaks relay urltest deadlock).
+	nodeHops := detourChainHopsForNode(nodeID, rs.activeGroupID, allNodes, groups)
+	nodeTimeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, nodeHops)
+	if clash != nil && nodeHops > 0 {
+		upCtx, upCancel := context.WithTimeout(context.Background(), time.Duration(nodeTimeoutMS+4000)*time.Millisecond)
+		s.probeUpstreamDetourGroups(upCtx, nodeID, "", testURL, hs, clash.ProbeDelay, clash.ProbeGroupDelay)
+		upCancel()
+	}
+
 	// Probe the exact failing outbound tag via live Clash API first (preserves --via-<groupID> detour chains!);
 	// fall back to ephemeral ProbeNodesWithOptions when core is not running or tag isn't loaded.
-	probeCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	probeCtx, cancel := context.WithTimeout(context.Background(), time.Duration(nodeTimeoutMS+3000)*time.Millisecond)
 	unreachable := true
 	var measuredMS int64
 	if orch.HasLoadedTag(rawTag) {
-		if d, pErr := orch.ProbeProxyDelay(probeCtx, rawTag, testURL, 5000); pErr == nil && d > 0 {
+		if d, pErr := orch.ProbeProxyDelay(probeCtx, rawTag, testURL, nodeTimeoutMS); pErr == nil && d > 0 {
 			unreachable = false
 			measuredMS = int64(d)
 			_ = s.store.UpdateLatency(nodeID, d)
@@ -1105,15 +1553,15 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 			_ = s.store.UpdateLatency(nodeID, -1)
 		}
 	} else if node := s.store.Get(nodeID); node != nil {
-		localDNS, androidMode, protectPath := s.probeEnvOptions()
-		allNodes := s.store.List()
+		localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
 		results := orch.ProbeNodesWithOptions(probeCtx, []*config.Node{node}, orchestrator.ProbeOptions{
 			Mode:        "urltest",
 			TestURL:     testURL,
 			LocalDNS:    localDNS,
 			AndroidMode: androidMode,
 			ProtectPath: protectPath,
-			Timeout:     5 * time.Second,
+			DefaultMark: defaultMark,
+			Timeout:     time.Duration(nodeTimeoutMS) * time.Millisecond,
 			AllNodes:    allNodes,
 			AllGroups:   groups,
 		})
@@ -1138,14 +1586,11 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		if !unreachable {
 			reason = fmt.Sprintf("连续报错且延迟过高 (%dms ≥ %dms)", measuredMS, highLatMS)
 		}
-		stepCtx, stepCancel := context.WithTimeout(context.Background(), 7*time.Second)
+		gTimeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, detourChainHopsForGroup(g, allNodes, groups))
+		stepCtx, stepCancel := context.WithTimeout(context.Background(), time.Duration(gTimeoutMS+5000)*time.Millisecond)
 		if s.revertPinnedGroupToAuto(stepCtx, g.ID, reason) {
 			reverted = true
-			if autoTag := sbcfg.GroupAutoTag(g.ID); orch.HasLoadedTag(autoTag) {
-				if delays, gErr := orch.ProbeGroupDelay(stepCtx, autoTag, testURL, 4500); gErr == nil {
-					_, _ = s.persistGroupDelayResults(delays)
-				}
-			}
+			_, _ = s.probeGroupWithFallback(stepCtx, g, sbcfg.GroupAutoTag(g.ID), testURL, gTimeoutMS, probeDelayFn, probeGroupDelayFn)
 		}
 		stepCancel()
 	}
@@ -1155,7 +1600,8 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 		if !unreachable && (trigger == "unavailable_only" || measuredMS < highLatMS) {
 			continue
 		}
-		stepCtx, stepCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		gTimeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, detourChainHopsForGroup(g, allNodes, groups))
+		stepCtx, stepCancel := context.WithTimeout(context.Background(), time.Duration(gTimeoutMS+6000)*time.Millisecond)
 		_, _, sw, _ := s.probeAndReorderGroup(stepCtx, g.ID, "urltest", "", hs, false)
 		stepCancel()
 		if sw {
@@ -1167,25 +1613,25 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 			if !s.tryClaimGroupFastProbe(g.ID, 15*time.Second) {
 				continue
 			}
-			// Re-probe the shard urltest group so sing-box immediately evicts the dead member.
-			shardPrefix := sbcfg.GroupTag(g.ID) + "-s"
-			for _, tag := range orch.LoadedTags() {
-				if strings.HasPrefix(tag, shardPrefix) {
-					shardCtx, shardCancel := context.WithTimeout(context.Background(), 6*time.Second)
-					if delays, gErr := orch.ProbeGroupDelay(shardCtx, tag, testURL, 4500); gErr == nil {
-						if _, bestDelay := s.persistGroupDelayResults(delays); bestDelay > 0 {
-							reverted = true
-						}
+			// Re-probe and re-shard loadbalance group so dead lb-shard-<groupID>-<idx> members are replaced.
+			gTimeoutMS := computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, detourChainHopsForGroup(g, allNodes, groups))
+			lbCtx, lbCancel := context.WithTimeout(context.Background(), time.Duration(gTimeoutMS+6000)*time.Millisecond)
+			_, lbResults, _, lbErr := s.probeAndReorderGroup(lbCtx, g.ID, "urltest", "", hs, false)
+			lbCancel()
+			if lbErr == nil {
+				for _, res := range lbResults {
+					if res.Error == "" && res.LatencyMS > 0 {
+						reverted = true
+						break
 					}
-					shardCancel()
 				}
 			}
 		}
 	}
 	if unreachable && !reverted {
-		if clash := orch.ClashClient(); clash != nil {
-			outageCtx, outageCancel := context.WithTimeout(context.Background(), 7*time.Second)
-			s.evaluateOutageOnce(outageCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
+		if clash != nil {
+			outageCtx, outageCancel := context.WithTimeout(context.Background(), 22*time.Second)
+			s.tryEvaluateOutageOnce(outageCtx, clash.ProbeDelay, clash.ProbeGroupDelay)
 			outageCancel()
 		}
 	}

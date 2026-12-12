@@ -22,6 +22,7 @@ import {
   QrCode,
   RefreshCw,
   RotateCcw,
+  Route,
   Save,
   ScrollText,
   Server,
@@ -40,6 +41,7 @@ import {
   type GpuStatus,
   type HealthSettings,
   type ListenConfig,
+  type ListenerRoutingPolicy,
   type NetworkInterfaceInfo,
   type RouterTProxyConfig,
   type RouterTProxyStatus,
@@ -78,6 +80,7 @@ import { computeIPv4RangeCIDRs, formatBytes } from "../lib/helpers.ts";
 import { type TranslationKey } from "../lib/i18n.ts";
 import { RULE_SET_CATALOG, type RuleSetCatalogEntry } from "../lib/ruleSetCatalog.ts";
 import { ALL_CONNECTION_COLUMNS, type ConnectionColumnId, useAppStore, useLogsTelemetry } from "../store/appStore.ts";
+import { ListenerRoutingModal, formatListenerPolicySummary } from "../components/ListenerRoutingModal.tsx";
 import { ColorWheelPicker } from "../components/ColorWheelPicker.tsx";
 import { DurationInput } from "../components/DurationInput.tsx";
 import { AppUpdateCard } from "../components/AppUpdateCard.tsx";
@@ -138,6 +141,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const [lisUsername, setLisUsername] = useState("");
   const [lisPassword, setLisPassword] = useState("");
   const [lisExit, setLisExit] = useState<ListenerExitValue>({ kind: "default" });
+  const [editingPolicyListener, setEditingPolicyListener] = useState<ListenConfig | null>(null);
 
   const [gpuStatus, setGpuStatus] = useState<GpuStatus | null>(null);
   const [savingGpu, setSavingGpu] = useState(false);
@@ -586,6 +590,21 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       notify(locale === "zh-CN" ? "入站绑定出口已更新" : "Listener exit target updated");
     } catch (err) {
       notify(formatApiError(err), "error");
+    }
+  };
+
+  const handleSaveListenerPolicy = async (policy: ListenerRoutingPolicy | undefined) => {
+    if (!editingPolicyListener) return;
+    try {
+      await api.updateListener(editingPolicyListener.id, {
+        ...editingPolicyListener,
+        routing_policy: policy,
+      });
+      await refreshAll();
+      notify(tr("settings.listenerPolicySaved"));
+    } catch (err) {
+      notify(formatApiError(err), "error");
+      throw err;
     }
   };
 
@@ -2836,6 +2855,109 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       />
                     </div>
 
+                    {!isDesktopLinuxTProxy ? (
+                      <div className="space-y-2.5 rounded-[8px] border border-border/70 bg-muted/20 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <label htmlFor={`${idPrefix}-tproxy-mem-profile`} className="font-medium text-foreground">
+                              {tr("settings.tproxyMemProfile")}
+                            </label>
+                            <HelpTip
+                              ariaLabel={tr("settings.tproxyMemProfile")}
+                              text={tr("settings.tproxyMemProfileHint")}
+                            />
+                          </div>
+                          {tproxyStatus?.effective_core_gomemlimit ? (
+                            <span className="badge-radius border border-border bg-background px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              {tproxyStatus.mem_total_mb ? `${tproxyStatus.mem_total_mb}MiB · ` : ""}
+                              {tproxyStatus.effective_server_gomemlimit || "-"}/{tproxyStatus.effective_core_gomemlimit} · GC={tproxyStatus.effective_go_gc || "-"}
+                            </span>
+                          ) : null}
+                        </div>
+                        <Select
+                          id={`${idPrefix}-tproxy-mem-profile`}
+                          size="sm"
+                          value={tproxyDraft.mem_profile || "auto"}
+                          onChange={(e) => {
+                            const next = e.target.value as "auto" | "low" | "balanced" | "performance" | "custom";
+                            setTproxyDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    mem_profile: next,
+                                    ...(next === "custom"
+                                      ? {
+                                          server_gomemlimit:
+                                            prev.server_gomemlimit || tproxyStatus?.effective_server_gomemlimit || "32MiB",
+                                          core_gomemlimit:
+                                            prev.core_gomemlimit || tproxyStatus?.effective_core_gomemlimit || "64MiB",
+                                          go_gc: prev.go_gc || tproxyStatus?.effective_go_gc || 60,
+                                        }
+                                      : {}),
+                                  }
+                                : prev,
+                            );
+                          }}
+                        >
+                          <option value="auto">{tr("settings.tproxyMemAuto")}</option>
+                          <option value="low">{tr("settings.tproxyMemLow")}</option>
+                          <option value="balanced">{tr("settings.tproxyMemBalanced")}</option>
+                          <option value="performance">{tr("settings.tproxyMemPerformance")}</option>
+                          <option value="custom">{tr("settings.tproxyMemCustom")}</option>
+                        </Select>
+                        {(tproxyDraft.mem_profile || "auto") === "custom" ? (
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                            <div className="space-y-1">
+                              <label htmlFor={`${idPrefix}-tproxy-srv-mem`} className="block text-[11px] font-medium text-muted-foreground">
+                                {tr("settings.tproxyServerMem")}
+                              </label>
+                              <Input
+                                id={`${idPrefix}-tproxy-srv-mem`}
+                                className="font-mono text-xs"
+                                placeholder="32MiB"
+                                value={tproxyDraft.server_gomemlimit || ""}
+                                onChange={(e) =>
+                                  setTproxyDraft((prev) => (prev ? { ...prev, server_gomemlimit: e.target.value } : prev))
+                                }
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label htmlFor={`${idPrefix}-tproxy-core-mem`} className="block text-[11px] font-medium text-muted-foreground">
+                                {tr("settings.tproxyCoreMem")}
+                              </label>
+                              <Input
+                                id={`${idPrefix}-tproxy-core-mem`}
+                                className="font-mono text-xs"
+                                placeholder="64MiB"
+                                value={tproxyDraft.core_gomemlimit || ""}
+                                onChange={(e) =>
+                                  setTproxyDraft((prev) => (prev ? { ...prev, core_gomemlimit: e.target.value } : prev))
+                                }
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label htmlFor={`${idPrefix}-tproxy-gogc`} className="block text-[11px] font-medium text-muted-foreground">
+                                {tr("settings.tproxyGoGC")}
+                              </label>
+                              <Input
+                                id={`${idPrefix}-tproxy-gogc`}
+                                type="number"
+                                min={20}
+                                max={200}
+                                className="font-mono text-xs"
+                                value={tproxyDraft.go_gc ?? 60}
+                                onChange={(e) =>
+                                  setTproxyDraft((prev) =>
+                                    prev ? { ...prev, go_gc: Number(e.target.value) || 0 } : prev,
+                                  )
+                                }
+                              />
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
                     <div className="flex flex-wrap items-center gap-2">
                       <Button type="submit" size="sm" disabled={savingTProxy}>
                         <Save className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
@@ -2942,6 +3064,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
               const exitVal = decodeListenerExit(l);
               const isLan = Boolean(l.allow_lan) || l.address === "0.0.0.0";
               const hasAuth = Boolean((l.username && l.username.trim()) || (l.password && l.password.trim()));
+              const policySummary = formatListenerPolicySummary(l, locale);
               return (
                 <div key={l.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
                   <div className="flex min-w-44 flex-wrap items-center gap-1.5">
@@ -2960,8 +3083,13 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         AUTH
                       </span>
                     ) : null}
+                    {policySummary ? (
+                      <span className="badge-radius border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                        {policySummary}
+                      </span>
+                    ) : null}
                   </div>
-                  <div className="flex flex-1 items-center justify-end gap-2">
+                  <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
                     <NodeMultiSelectDropdown
                       mode="listener-exit"
                       className="w-64 max-w-full"
@@ -2972,6 +3100,16 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       value={exitVal}
                       onChange={(next) => void handleUpdateListenerTarget(l, next)}
                     />
+                    <Button
+                      type="button"
+                      variant={policySummary ? "secondary" : "outline"}
+                      size="sm"
+                      onClick={() => setEditingPolicyListener(l)}
+                      className="h-8 shrink-0 gap-1 px-2.5 text-xs"
+                    >
+                      <Route className="h-3.5 w-3.5" aria-hidden="true" />
+                      {tr("settings.listenerPolicyBtn")}
+                    </Button>
                     <button
                       type="button"
                       onClick={() => void handleDeleteListener(l.id)}
@@ -4674,6 +4812,16 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
           </div>
         </div>
       </ModalDialog>
+      <ListenerRoutingModal
+        open={Boolean(editingPolicyListener)}
+        listener={editingPolicyListener}
+        isAndroid={isAndroid}
+        nodes={nodes}
+        groups={groups}
+        listeners={listeners}
+        onClose={() => setEditingPolicyListener(null)}
+        onSave={handleSaveListenerPolicy}
+      />
       <SudoPasswordModal
         open={sudoModalOpen}
         onClose={() => setSudoModalOpen(false)}

@@ -162,7 +162,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	passwordLocked := s.auth.PasswordLocked()
 	biometricEnabled := s.auth.BiometricEnabled()
 	pol := s.auth.SessionPolicy()
-	isLocalIPC := s.token != ""
+	isLocalIPC := s.desktopTrusted(r)
 	payload := map[string]any{
 		"mode":                         mode,
 		"initialized":                  initialized,
@@ -173,10 +173,10 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"password_lock_enabled":        passwordLocked,
 		"bootstrap_token_required":     !s.desktop && !initialized,
 		"auto_start_proxy_when_locked": pol.AutoStartProxyWhenLocked,
-		"proxy_running":                s.effectiveProxyRunning(),
-		"tailscale_running":            s.effectiveTailscaleRunning(),
 	}
 	if isLocalIPC || authenticated {
+		payload["proxy_running"] = s.effectiveProxyRunning()
+		payload["tailscale_running"] = s.effectiveTailscaleRunning()
 		payload["biometric_enabled"] = biometricEnabled
 		payload["biometric_auto_prompt"] = pol.BiometricAutoPrompt
 	}

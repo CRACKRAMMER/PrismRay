@@ -20,7 +20,7 @@ import (
 
 // AppVersion and AppRepository identify the running PrismRay release for update checks.
 var (
-	AppVersion    = "1.2.0"
+	AppVersion    = "1.2.1"
 	AppRepository = "CRACKRAMMER/PrismRay"
 	githubAPIBase = "https://api.github.com"
 )

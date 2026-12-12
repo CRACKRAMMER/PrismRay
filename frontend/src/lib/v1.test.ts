@@ -42,6 +42,7 @@ import {
   formatExpiryDays,
   formatHostPort,
   formatLatency,
+  formatListenerPolicySummary,
   formatRate,
   formatSpeedMbps,
   getNodeHealthState,
@@ -487,5 +488,42 @@ describe("v1.0.0 frontend modules", () => {
     ]);
     assert.deepEqual(computeIPv4RangeCIDRs("192.168.8.10", "192.168.8.10", "192.168.8.0/24"), ["192.168.8.10/32"]);
     assert.deepEqual(computeIPv4RangeCIDRs("192.168.8.100", "192.168.8.50", "192.168.8.0/24"), []);
+  });
+
+  it("formats per-listener independent routing policy summaries in zh-CN and en-US", () => {
+    assert.equal(formatListenerPolicySummary({}, "zh-CN"), null);
+    assert.equal(formatListenerPolicySummary({ routing_policy: { mode: "" } }, "en-US"), null);
+    assert.equal(formatListenerPolicySummary({ routing_policy: { mode: "inherit" } }, "zh-CN"), "继承全局策略");
+    assert.equal(formatListenerPolicySummary({ routing_policy: { mode: "global" } }, "en-US"), "Global Proxy");
+    assert.equal(formatListenerPolicySummary({ routing_policy: { mode: "direct" } }, "zh-CN"), "独立全直连");
+    assert.equal(
+      formatListenerPolicySummary(
+        {
+          routing_policy: {
+            mode: "rule",
+            rule_strategy: "blacklist",
+            blacklist_rule_set: "gfw",
+            block_ads: true,
+            custom_rules_mode: "override",
+            custom_rules: [{ enabled: true }, { enabled: false }, { enabled: true }],
+          },
+        },
+        "zh-CN",
+      ),
+      "黑名单(GFW) · 去广告 · 2条规则",
+    );
+    assert.equal(
+      formatListenerPolicySummary(
+        {
+          routing_policy: {
+            mode: "rule",
+            rule_strategy: "whitelist",
+            custom_rules_mode: "off",
+          },
+        },
+        "en-US",
+      ),
+      "Bypass CN · No Custom",
+    );
   });
 });

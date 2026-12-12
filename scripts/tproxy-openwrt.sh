@@ -12,8 +12,8 @@
 #
 # Subcommands:
 #   backup         Back up pristine /etc/config/{firewall,dhcp,network,mtkhnat} & /etc/firewall.user
-#   start          Verify sing-box listener/TUN, mount iptables + ip rule + dnsmasq drop-in
-#   stop           Idempotently clear chains, policy route, and dnsmasq drop-in (Fail-Open)
+#   start          Verify sing-box listener/TUN, mount iptables + ip rule + per-source NAT DNS
+#   stop           Idempotently clear chains, policy route, and NAT DNS rules (Fail-Open)
 #   reload         Cleanly re-apply rules after tproxy.conf changes
 #   fw-reload      Safe /etc/firewall.user hook (re-mounts if enabled & ready, else Fail-Open stop)
 #   hwnat-off      Back up & disable closed-source mtkhnat hardware offload
@@ -46,7 +46,7 @@ EXTRA_BYPASS_DST=""
 TPROXY_LISTEN="127.0.0.1"
 TPROXY_PORT="12345"
 DNS_ENABLED="1"
-DNS_LISTEN="127.0.0.1"
+DNS_LISTEN="0.0.0.0"
 DNS_PORT="1053"
 FWMARK="0x1"
 OUTBOUND_MARK="0xff"
@@ -55,6 +55,10 @@ ROUTE_PREF="100"
 DISABLE_HWNAT="1"
 BLOCK_IPV6="0"
 BUILTIN_TAILSCALE="0"
+MEM_PROFILE="auto"
+SERVER_GOMEMLIMIT=""
+CORE_GOMEMLIMIT=""
+GO_GC=""
 CONF_HAS_BYPASS_START="0"
 CONF_HAS_BYPASS_CIDRS="0"
 
@@ -100,6 +104,10 @@ load_conf() {
 			DISABLE_HWNAT) DISABLE_HWNAT="$val" ;;
 			BLOCK_IPV6) BLOCK_IPV6="$val" ;;
 			BUILTIN_TAILSCALE) BUILTIN_TAILSCALE="$val" ;;
+			MEM_PROFILE) [ -n "$val" ] && MEM_PROFILE="$val" ;;
+			SERVER_GOMEMLIMIT) SERVER_GOMEMLIMIT="$val" ;;
+			CORE_GOMEMLIMIT) CORE_GOMEMLIMIT="$val" ;;
+			GO_GC) GO_GC="$val" ;;
 		esac
 	done < "$CONF_FILE"
 
@@ -286,6 +294,26 @@ delete_prerouting_jumps() {
 	done
 }
 
+delete_dns_redirect_rules() {
+	while true; do
+		rule="$(iptables -t nat -S PREROUTING 2>/dev/null | grep -E ' -j PRISMRAY_DNS$' | head -n 1 || true)"
+		[ -n "$rule" ] || break
+		# shellcheck disable=SC2086
+		iptables -t nat -D ${rule#-A } 2>/dev/null || break
+	done
+	iptables -t nat -F PRISMRAY_DNS 2>/dev/null || true
+	iptables -t nat -X PRISMRAY_DNS 2>/dev/null || true
+
+	while true; do
+		rule="$(iptables -t filter -S INPUT 2>/dev/null | grep -E ' -j PRISMRAY_DNS_IN$' | head -n 1 || true)"
+		[ -n "$rule" ] || break
+		# shellcheck disable=SC2086
+		iptables -t filter -D ${rule#-A } 2>/dev/null || break
+	done
+	iptables -t filter -F PRISMRAY_DNS_IN 2>/dev/null || true
+	iptables -t filter -X PRISMRAY_DNS_IN 2>/dev/null || true
+}
+
 delete_forward_jumps() {
 	while true; do
 		rule="$(iptables -t filter -S FORWARD 2>/dev/null | grep -E ' -j PRISMRAY_FORWARD$' | head -n 1 || true)"
@@ -337,6 +365,10 @@ sync_vpn_mixed_guard() {
 		for vpn_if in tailscale0 "zt+"; do
 			"$ipt" -t filter -A PRISMRAY_VPN_GUARD -i "$vpn_if" -p tcp --dport "$mixed_port" -j DROP
 			"$ipt" -t filter -A PRISMRAY_VPN_GUARD -i "$vpn_if" -p udp --dport "$mixed_port" -j DROP
+			if [ "$DNS_ENABLED" = "1" ] && [ -n "$DNS_PORT" ] && [ "$DNS_PORT" != "53" ]; then
+				"$ipt" -t filter -A PRISMRAY_VPN_GUARD -i "$vpn_if" -p tcp --dport "$DNS_PORT" -j DROP
+				"$ipt" -t filter -A PRISMRAY_VPN_GUARD -i "$vpn_if" -p udp --dport "$DNS_PORT" -j DROP
+			fi
 		done
 		"$ipt" -t filter -I INPUT 1 -j PRISMRAY_VPN_GUARD
 	done
@@ -394,46 +426,50 @@ validate_dnsmasq_config() {
 	return 0
 }
 
-sync_dnsmasq_dropin() {
+# Per-source NAT DNS redirection:
+# Bypassed LAN IPs (.1-.99 / EXTRA_BYPASS_SRC) return untouched to stock dnsmasq / external DNS,
+# while proxied LAN clients (.100+) transparently redirect UDP/TCP 53 to sing-box dns-in ($DNS_PORT).
+# Stock dnsmasq is never rewritten or restarted (eliminates DHCP/DNS disruptions & bypass DNS pollution).
+sync_dns_redirect() {
+	# Clean up any legacy global dnsmasq drop-in left from older versions.
+	remove_dnsmasq_dropin
+	delete_dns_redirect_rules
+
 	if [ "$DNS_ENABLED" != "1" ]; then
-		remove_dnsmasq_dropin
+		protect_dhcp_oom
 		return 0
 	fi
 	if ! wait_for_dns_port 4; then
-		remove_dnsmasq_dropin
+		protect_dhcp_oom
 		return 0
 	fi
-	mkdir -p "$DNSMASQ_DIR"
-	tmp="${DNSMASQ_DROPIN}.tmp"
-	# Never emit single-instance directives like cache-size here: OpenWrt UCI already writes
-	# cache-size into /var/etc/dnsmasq.conf.*, and repeating it causes dnsmasq (and DHCP) to abort.
-	cat > "$tmp" <<EOF
-# Managed by PrismRay Router Transparent Proxy (Fail-Open drop-in)
-no-resolv
-no-negcache
-server=${DNS_LISTEN}#${DNS_PORT}
-EOF
-	if [ ! -f "$DNSMASQ_DROPIN" ] || ! cmp -s "$tmp" "$DNSMASQ_DROPIN"; then
-		mv -f "$tmp" "$DNSMASQ_DROPIN"
-		if ! validate_dnsmasq_config; then
-			echo "WARN: dnsmasq syntax check rejected ${DNSMASQ_DROPIN}; rolling back to preserve DHCP/DNS" >&2
-			rm -f "$DNSMASQ_DROPIN"
-			return 0
-		fi
-		if [ -x /etc/init.d/dnsmasq ]; then
-			/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
-			sleep 1
-			if command -v pidof >/dev/null 2>&1 && ! pidof dnsmasq >/dev/null 2>&1; then
-				echo "WARN: dnsmasq failed to start with ${DNSMASQ_DROPIN}; rolling back to preserve DHCP/DNS" >&2
-				rm -f "$DNSMASQ_DROPIN"
-				/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
-			fi
-			protect_dhcp_oom
-		fi
-	else
-		rm -f "$tmp"
-		protect_dhcp_oom
-	fi
+
+	iptables -t nat -N PRISMRAY_DNS 2>/dev/null || true
+	iptables -t nat -F PRISMRAY_DNS
+
+	# [TOP PRIORITY 1] Bypassed LAN sources (.1-.99 & custom) keep direct stock dnsmasq / client DNS.
+	set -f
+	for cidr in $BYPASS_SRC_CIDRS $EXTRA_BYPASS_SRC; do
+		iptables -t nat -A PRISMRAY_DNS -s "$cidr" -j RETURN
+	done
+	set +f
+
+	# [TOP PRIORITY 2] Bypass sing-box's own marked outbound packets.
+	iptables -t nat -A PRISMRAY_DNS -m mark --mark "$OUTBOUND_MARK" -j RETURN
+
+	# [TOP PRIORITY 3] Redirect non-bypassed LAN port-53 queries to local sing-box dns-in.
+	iptables -t nat -A PRISMRAY_DNS -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+	iptables -t nat -A PRISMRAY_DNS -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+	iptables -t nat -I PREROUTING 1 -i "$LAN_IFACE" -j PRISMRAY_DNS
+
+	# Permit LAN-only redirected DNS traffic into sing-box dns-in even on hardened INPUT policies.
+	iptables -t filter -N PRISMRAY_DNS_IN 2>/dev/null || true
+	iptables -t filter -F PRISMRAY_DNS_IN
+	iptables -t filter -A PRISMRAY_DNS_IN -i "$LAN_IFACE" -p udp --dport "$DNS_PORT" -j ACCEPT
+	iptables -t filter -A PRISMRAY_DNS_IN -i "$LAN_IFACE" -p tcp --dport "$DNS_PORT" -j ACCEPT
+	iptables -t filter -I INPUT 1 -j PRISMRAY_DNS_IN
+
+	protect_dhcp_oom
 }
 
 stop_tproxy() {
@@ -452,6 +488,7 @@ stop_tproxy() {
 
 	delete_prerouting_jumps
 	delete_forward_jumps
+	delete_dns_redirect_rules
 	if command -v ip6tables >/dev/null 2>&1; then
 		while true; do
 			rule="$(ip6tables -t filter -S FORWARD 2>/dev/null | grep -E ' -j PRISMRAY_V6_BLOCK$' | head -n 1 || true)"
@@ -476,9 +513,17 @@ stop_tproxy() {
 
 	remove_dnsmasq_dropin
 	rm -f "$STATE_FILE"
+
+	# Restore hardware NAT automatically when transparent proxy is disabled and backup had mtkhnat enabled.
+	if [ "$ENABLED" != "1" ] && is_hwnat_present && ! is_hwnat_enabled; then
+		if [ -f "${BACKUP_DIR}/mtkhnat" ] && grep -Eq "option[[:space:]]+enable[[:space:]]+'?1'?" "${BACKUP_DIR}/mtkhnat" 2>/dev/null; then
+			hwnat_restore
+		fi
+	fi
 }
 
 build_common_bypass_rules() {
+	with_divert="${1:-0}"
 	iptables -t mangle -N PRISMRAY_TPROXY 2>/dev/null || true
 	iptables -t mangle -F PRISMRAY_TPROXY
 
@@ -492,8 +537,19 @@ build_common_bypass_rules() {
 	# [TOP PRIORITY 2] Bypass sing-box's own outbound traffic (anti-loop mark)
 	iptables -t mangle -A PRISMRAY_TPROXY -m mark --mark "$OUTBOUND_MARK" -j RETURN
 
+	# [TOP PRIORITY 2b] Fast-path established transparent TCP sockets BEFORE linear dst-CIDR walk
+	if [ "$with_divert" = "1" ]; then
+		iptables -t mangle -A PRISMRAY_TPROXY -p tcp -m socket --transparent -j PRISMRAY_DIVERT
+	fi
+
 	# [TOP PRIORITY 3] Bypass router-local traffic (Web UI, SSH, dnsmasq, Mixed proxy)
 	iptables -t mangle -A PRISMRAY_TPROXY -m addrtype --dst-type LOCAL -j RETURN
+
+	# [TOP PRIORITY 3b] Hand port-53 LAN DNS queries to nat PREROUTING (PRISMRAY_DNS) when DNS split is enabled
+	if [ "$DNS_ENABLED" = "1" ]; then
+		iptables -t mangle -A PRISMRAY_TPROXY -p udp --dport 53 -j RETURN
+		iptables -t mangle -A PRISMRAY_TPROXY -p tcp --dport 53 -j RETURN
+	fi
 
 	# [TOP PRIORITY 4] Bypass private / reserved / CGNAT / multicast / broadcast + custom dst
 	# Skip 100.64.0.0/10 bypass when built-in PrismRay Tailscale endpoint is enabled so LAN clients reach Tailnet.
@@ -576,9 +632,8 @@ start_tproxy() {
 		iptables -t mangle -A PRISMRAY_DIVERT -j MARK --set-mark "$FWMARK"
 		iptables -t mangle -A PRISMRAY_DIVERT -j ACCEPT
 
-		# 3. Main PRISMRAY_TPROXY chain (strict top-down bypass + TPROXY)
-		build_common_bypass_rules
-		iptables -t mangle -A PRISMRAY_TPROXY -p tcp -m socket --transparent -j PRISMRAY_DIVERT
+		# 3. Main PRISMRAY_TPROXY chain (strict top-down bypass + fast DIVERT + TPROXY)
+		build_common_bypass_rules 1
 		iptables -t mangle -A PRISMRAY_TPROXY -p tcp -j TPROXY --on-ip "$TPROXY_LISTEN" --on-port "$TPROXY_PORT" --tproxy-mark "${FWMARK}/${FWMARK}"
 		iptables -t mangle -A PRISMRAY_TPROXY -p udp -j TPROXY --on-ip "$TPROXY_LISTEN" --on-port "$TPROXY_PORT" --tproxy-mark "${FWMARK}/${FWMARK}"
 	else
@@ -594,7 +649,7 @@ start_tproxy() {
 		# 2. Main PRISMRAY_TPROXY chain (identical .1-.99 top bypass + fwmark steer to TUN)
 		iptables -t mangle -F PRISMRAY_DIVERT 2>/dev/null || true
 		iptables -t mangle -X PRISMRAY_DIVERT 2>/dev/null || true
-		build_common_bypass_rules
+		build_common_bypass_rules 0
 		iptables -t mangle -A PRISMRAY_TPROXY -j MARK --set-mark "$FWMARK"
 
 		# 3. Clamp TCP MSS before permitting forwarding between LAN and prismray0
@@ -637,9 +692,9 @@ ROUTE_TABLE="${ROUTE_TABLE}"
 ROUTE_PREF="${ROUTE_PREF}"
 EOF
 
-	# 6. Install firewall reload hook & sync Fail-Open dnsmasq drop-in
+	# 6. Install firewall reload hook & sync Fail-Open per-source NAT DNS redirection
 	install_fw_hook
-	sync_dnsmasq_dropin
+	sync_dns_redirect
 }
 
 print_status() {
@@ -669,7 +724,12 @@ print_status() {
 	if ip rule list 2>/dev/null | grep -Eiq "fwmark ${FWMARK}([ /]|$).*lookup ${ROUTE_TABLE}([[:space:]]|$)"; then
 		ip_rule_ok="true"
 	fi
-	if [ -f "$DNSMASQ_DROPIN" ]; then
+	dns_nat_ok="false"
+	if iptables -t nat -C PREROUTING -i "$LAN_IFACE" -j PRISMRAY_DNS 2>/dev/null \
+		&& iptables -t nat -S PRISMRAY_DNS 2>/dev/null | grep -q ' -j REDIRECT '; then
+		dns_nat_ok="true"
+		dnsmasq_ok="true"
+	elif [ -f "$DNSMASQ_DROPIN" ]; then
 		dnsmasq_ok="true"
 	fi
 	if is_hwnat_present; then
@@ -697,8 +757,8 @@ print_status() {
 		block_v6_ok="true"
 	fi
 
-	printf '{"mode":"%s","active":%s,"block_ipv6_active":%s,"iptables_rules":%s,"ip_rule_present":%s,"dnsmasq_active":%s,"hwnat_enabled":%s,"hwnat_present":%s,"backup_present":%s,"singbox_listening":%s,"tun_ready":%s,"dns_listening":%s}\n' \
-		"$MODE" "$active" "$block_v6_ok" "$rules_cnt" "$ip_rule_ok" "$dnsmasq_ok" "$hwnat_enabled" "$hwnat_present" "$backup_ok" "$sb_ok" "$tun_ok" "$dns_ok"
+	printf '{"mode":"%s","active":%s,"block_ipv6_active":%s,"iptables_rules":%s,"ip_rule_present":%s,"dnsmasq_active":%s,"dns_nat_active":%s,"hwnat_enabled":%s,"hwnat_present":%s,"backup_present":%s,"singbox_listening":%s,"tun_ready":%s,"dns_listening":%s}\n' \
+		"$MODE" "$active" "$block_v6_ok" "$rules_cnt" "$ip_rule_ok" "$dnsmasq_ok" "$dns_nat_ok" "$hwnat_enabled" "$hwnat_present" "$backup_ok" "$sb_ok" "$tun_ok" "$dns_ok"
 }
 
 load_conf

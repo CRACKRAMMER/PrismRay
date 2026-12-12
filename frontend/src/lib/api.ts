@@ -146,6 +146,20 @@ export interface GroupConfig {
   node_ids: string[];
 }
 
+export type ListenerRoutingMode = "" | "inherit" | "rule" | "global" | "direct";
+export type ListenerCustomRulesMode = "inherit" | "append" | "override" | "off";
+
+export interface ListenerRoutingPolicy {
+  mode?: ListenerRoutingMode;
+  rule_strategy?: "whitelist" | "blacklist" | "custom";
+  blacklist_rule_set?: "not_cn" | "gfw";
+  custom_final_outbound?: "direct" | "proxy";
+  bypass_lan?: boolean;
+  block_ads?: boolean;
+  custom_rules_mode?: ListenerCustomRulesMode;
+  custom_rules?: RoutingRule[];
+}
+
 export interface ListenConfig {
   id: string;
   name: string;
@@ -158,6 +172,7 @@ export interface ListenConfig {
   target_outbound?: string;
   target_group_id?: string;
   node_ids: string[];
+  routing_policy?: ListenerRoutingPolicy;
   enabled: boolean;
 }
 
@@ -565,6 +580,10 @@ export interface RouterTProxyConfig {
   route_table: number;
   route_pref: number;
   disable_hwnat: boolean;
+  mem_profile?: "auto" | "low" | "balanced" | "performance" | "custom" | string;
+  server_gomemlimit?: string;
+  core_gomemlimit?: string;
+  go_gc?: number;
 }
 
 export interface RouterTProxyStatus {
@@ -580,6 +599,7 @@ export interface RouterTProxyStatus {
   iptables_rules: number;
   ip_rule_present: boolean;
   dnsmasq_active: boolean;
+  dns_nat_active?: boolean;
   hwnat_enabled: boolean;
   hwnat_present: boolean;
   backup_present: boolean;
@@ -589,6 +609,11 @@ export interface RouterTProxyStatus {
   has_tun_device?: boolean;
   dns_listening: boolean;
   fakeip_disabled: boolean;
+  mem_total_mb?: number;
+  effective_mem_profile?: string;
+  effective_server_gomemlimit?: string;
+  effective_core_gomemlimit?: string;
+  effective_go_gc?: number;
   last_error?: string;
 }
 

@@ -41,6 +41,7 @@ import { formatBytes, formatHostPort, formatRate } from "../lib/helpers.ts";
 import { useAppStore, useTrafficTelemetry } from "../store/appStore.ts";
 import { ProfileSwitcher } from "../components/ProfileSwitcher.tsx";
 import { SudoPasswordModal } from "../components/SudoPasswordModal.tsx";
+import { formatListenerPolicySummary } from "../components/ListenerRoutingModal.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card.tsx";
 import { Select } from "../components/ui/select.tsx";
@@ -105,6 +106,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     toggleTUN,
     toggleSystemProxy,
     refreshAll,
+    refreshStatus,
     notify,
     navigateTo,
   } = useAppStore();
@@ -136,6 +138,29 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
   const [trafficRange, setTrafficRange] = useState<"live" | "24h" | "7d" | "30d">("live");
   const [historyData, setHistoryData] = useState<TrafficHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [outageNowMs, setOutageNowMs] = useState(() => Date.now());
+
+  const outageInProgress = Boolean(status?.outage_active || status?.kill_switch_tripped);
+
+  useEffect(() => {
+    if (!isActive || (!isProxyRunning && !outageInProgress)) return;
+    const intervalMs = outageInProgress ? 5000 : 15000;
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshStatus();
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [isActive, isProxyRunning, outageInProgress, refreshStatus]);
+
+  useEffect(() => {
+    if (!isActive || !outageInProgress) return;
+    setOutageNowMs(Date.now());
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      setOutageNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isActive, outageInProgress]);
 
   useEffect(() => {
     if (!isActive || trafficRange === "live") return;
@@ -561,11 +586,14 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     }
   };
 
-  const killSwitchEnabled = routing
-    ? (routing.outage_policy ? routing.outage_policy === "kill_switch" : routing.kill_switch !== false)
-    : status?.outage_policy
-      ? status.outage_policy === "kill_switch"
-      : status?.kill_switch_enabled !== false;
+  const currentOutagePolicy: "kill_switch" | "keep_retrying" | "direct_fallback" = (() => {
+    const raw = (routing?.outage_policy || status?.outage_policy || "").trim().toLowerCase();
+    if (raw === "keep_retrying" || raw === "direct_fallback" || raw === "kill_switch") {
+      return raw;
+    }
+    const ks = routing ? routing.kill_switch !== false : status?.kill_switch_enabled !== false;
+    return ks ? "kill_switch" : "keep_retrying";
+  })();
 
   const updateRoutingPatch = async (patch: Partial<RoutingProfile>, successMessage: string) => {
     try {
@@ -578,16 +606,10 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     }
   };
 
-  const handleToggleKillSwitch = async (enabled: boolean) => {
+  const handleChangeOutagePolicy = async (policy: "kill_switch" | "keep_retrying" | "direct_fallback") => {
     await updateRoutingPatch(
-      { kill_switch: enabled, outage_policy: enabled ? "kill_switch" : "keep_retrying" },
-      enabled
-        ? locale === "zh-CN"
-          ? "已开启节点异常自动断网保护"
-          : "Kill Switch enabled"
-        : locale === "zh-CN"
-          ? "已关闭节点异常自动断网保护"
-          : "Kill Switch disabled",
+      { outage_policy: policy, kill_switch: policy === "kill_switch" },
+      tr("overview.outagePolicyUpdated"),
     );
   };
 
@@ -774,7 +796,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
           if (!status.next_recovery_probe_at) return "--";
           const ts = Date.parse(status.next_recovery_probe_at);
           if (!Number.isFinite(ts)) return "--";
-          const sec = Math.max(0, Math.ceil((ts - Date.now()) / 1000));
+          const sec = Math.max(0, Math.ceil((ts - outageNowMs) / 1000));
           return sec <= 0 ? (locale === "zh-CN" ? "即将探测" : "now") : `${sec}s`;
         })();
         const isTripped = Boolean(status.kill_switch_tripped);
@@ -1285,27 +1307,64 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
           </Card>
         );
 
+        const outagePolicyDesc =
+          currentOutagePolicy === "keep_retrying"
+            ? tr("overview.outageDescKeepRetrying")
+            : currentOutagePolicy === "direct_fallback"
+              ? tr("overview.outageDescDirectFallback")
+              : tr("overview.outageDescKillSwitch");
+
         const killSwitchCard = (
-          <Card className={`prism-surface h-full ${status?.kill_switch_tripped ? "border-destructive/50" : ""}`}>
-            <CardHeader className="pb-3">
+          <Card
+            className={`prism-surface h-full ${
+              status?.kill_switch_tripped
+                ? "border-destructive/50"
+                : status?.outage_active
+                  ? "border-amber-500/45"
+                  : ""
+            }`}
+          >
+            <CardHeader className="space-y-2.5 pb-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <ShieldAlert
-                    className={`h-5 w-5 shrink-0 ${status?.kill_switch_tripped ? "text-destructive" : "text-primary"}`}
+                    className={`h-5 w-5 shrink-0 ${
+                      status?.kill_switch_tripped
+                        ? "text-destructive"
+                        : status?.outage_active
+                          ? "text-amber-500"
+                          : "text-primary"
+                    }`}
                     aria-hidden="true"
                   />
-                  <div className="min-w-0">
-                    <CardTitle className="text-sm font-semibold">{tr("overview.killSwitch")}</CardTitle>
-                    <CardDescription className="text-xs">{tr("overview.killSwitchDesc")}</CardDescription>
-                  </div>
+                  <CardTitle className="truncate text-sm font-semibold">{tr("overview.killSwitch")}</CardTitle>
                 </div>
-                <Switch
-                  aria-label={tr("overview.killSwitch")}
-                  checked={killSwitchEnabled}
-                  disabled={busy}
-                  onCheckedChange={(checked) => void handleToggleKillSwitch(checked)}
-                />
+                <div className="w-44 shrink-0">
+                  <Select
+                    aria-label={tr("overview.killSwitch")}
+                    size="sm"
+                    value={currentOutagePolicy}
+                    disabled={busy}
+                    onChange={(e) =>
+                      void handleChangeOutagePolicy(
+                        e.target.value as "kill_switch" | "keep_retrying" | "direct_fallback",
+                      )
+                    }
+                  >
+                    <option value="kill_switch">{tr("routing.outagePolicyKillSwitch")}</option>
+                    <option value="keep_retrying">{tr("routing.outagePolicyKeepRetrying")}</option>
+                    <option value="direct_fallback">{tr("routing.outagePolicyDirectFallback")}</option>
+                  </Select>
+                </div>
               </div>
+              {currentOutagePolicy === "direct_fallback" ? (
+                <div className="flex items-start gap-2 rounded-[8px] border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] leading-snug text-destructive">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{tr("routing.outageDirectWarning")}</span>
+                </div>
+              ) : (
+                <CardDescription className="text-xs">{outagePolicyDesc}</CardDescription>
+              )}
             </CardHeader>
           </Card>
         );
@@ -1944,14 +2003,21 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
               </div>
             </div>
 
-            {listeners.map((l) => (
+            {listeners.map((l) => {
+              const policySummary = formatListenerPolicySummary(l, locale);
+              return (
               <div key={l.id} className="space-y-2 rounded-[10px] border border-border bg-card p-3 text-xs">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <span className="truncate font-semibold text-foreground">{l.name || l.id}</span>
                     {l.allow_lan ? (
                       <span className="shrink-0 badge-radius border border-border px-1 py-0.2 text-[10px] text-muted-foreground mono-num">
                         LAN
+                      </span>
+                    ) : null}
+                    {policySummary ? (
+                      <span className="shrink-0 badge-radius border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.2 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                        {policySummary}
                       </span>
                     ) : null}
                   </div>
@@ -1977,7 +2043,8 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                   </span>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Desktop Horizontal Table (>=768px) */}
@@ -2015,14 +2082,21 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     </span>
                   </td>
                 </tr>
-                {listeners.map((l) => (
+                {listeners.map((l) => {
+                  const policySummary = formatListenerPolicySummary(l, locale);
+                  return (
                   <tr key={l.id} className="hover:bg-muted/30">
                     <td className="px-3 py-2 font-medium text-foreground">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span>{l.name || l.id}</span>
                         {l.allow_lan ? (
                           <span className="badge-radius border border-border px-1 py-0.2 text-[10px] text-muted-foreground mono-num">
                             LAN
+                          </span>
+                        ) : null}
+                        {policySummary ? (
+                          <span className="badge-radius border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.2 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                            {policySummary}
                           </span>
                         ) : null}
                       </div>
@@ -2046,7 +2120,8 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       </span>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

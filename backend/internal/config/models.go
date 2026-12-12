@@ -5,6 +5,8 @@ package config
 import (
 	"fmt"
 	"strings"
+
+	"github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/ruleset"
 )
 
 // ProtocolEnum represents supported proxy protocols in v1.0.0.
@@ -109,20 +111,157 @@ type Node struct {
 	UpSpeedMbps   float64 `json:"up_speed_mbps,omitempty"`
 }
 
+// ListenerRoutingPolicy configures an independent per-inbound routing policy for a ListenConfig.
+// When nil or Mode == "", the listener preserves legacy behavior (direct to bound exit, or fallthrough to global rules).
+type ListenerRoutingPolicy struct {
+	Mode                string                `json:"mode,omitempty"`                  // "" | "inherit" | "rule" | "global" | "direct"
+	RuleStrategy        string                `json:"rule_strategy,omitempty"`         // "whitelist" | "blacklist" | "custom"
+	BlacklistRuleSet    string                `json:"blacklist_rule_set,omitempty"`    // "not_cn" | "gfw"
+	CustomFinalOutbound string                `json:"custom_final_outbound,omitempty"` // "direct" | "proxy"
+	BypassLAN           *bool                 `json:"bypass_lan,omitempty"`            // default true
+	BlockAds            bool                  `json:"block_ads,omitempty"`
+	CustomRulesMode     string                `json:"custom_rules_mode,omitempty"` // "inherit" | "append" | "override" | "off"
+	CustomRules         []ruleset.RoutingRule `json:"custom_rules,omitempty"`
+}
+
+// IsActive reports whether this listener declares an explicit routing policy overriding default pass-through.
+func (p *ListenerRoutingPolicy) IsActive() bool {
+	if p == nil {
+		return false
+	}
+	return strings.TrimSpace(p.Mode) != ""
+}
+
+// BypassLANEnabled returns whether LAN / private IPs bypass proxy for this listener (default true).
+func (p *ListenerRoutingPolicy) BypassLANEnabled() bool {
+	if p == nil || p.BypassLAN == nil {
+		return true
+	}
+	return *p.BypassLAN
+}
+
+// EffectiveRuleStrategy returns the canonical rule strategy ("whitelist" | "blacklist" | "custom").
+func (p *ListenerRoutingPolicy) EffectiveRuleStrategy() string {
+	if p == nil {
+		return "whitelist"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.RuleStrategy)) {
+	case "blacklist":
+		return "blacklist"
+	case "custom":
+		return "custom"
+	default:
+		return "whitelist"
+	}
+}
+
+// EffectiveBlacklistRuleSetTag returns the canonical sing-box rule_set tag for blacklist mode.
+func (p *ListenerRoutingPolicy) EffectiveBlacklistRuleSetTag() string {
+	if p != nil && strings.EqualFold(strings.TrimSpace(p.BlacklistRuleSet), "gfw") {
+		return ruleset.TagGeoSiteGFW
+	}
+	return ruleset.TagGeoSiteNotCN
+}
+
+// EffectiveCustomFinalOutbound returns the fallback outbound when RuleStrategy is "custom".
+func (p *ListenerRoutingPolicy) EffectiveCustomFinalOutbound() string {
+	if p != nil && strings.EqualFold(strings.TrimSpace(p.CustomFinalOutbound), "proxy") {
+		return "proxy"
+	}
+	return "direct"
+}
+
+// EffectiveCustomRulesMode returns how custom rules are evaluated ("inherit" | "append" | "override" | "off").
+func (p *ListenerRoutingPolicy) EffectiveCustomRulesMode() string {
+	if p == nil {
+		return "inherit"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.CustomRulesMode)) {
+	case "append", "override", "off":
+		return strings.ToLower(strings.TrimSpace(p.CustomRulesMode))
+	default:
+		return "inherit"
+	}
+}
+
+// NormalizeAndValidate sanitizes and validates a per-listener routing policy.
+func (p *ListenerRoutingPolicy) NormalizeAndValidate() error {
+	if p == nil {
+		return nil
+	}
+	p.Mode = strings.ToLower(strings.TrimSpace(p.Mode))
+	switch p.Mode {
+	case "", "inherit", "rule", "global", "direct":
+	default:
+		return fmt.Errorf("监听路由模式无效：%q（仅支持空、inherit、rule、global 或 direct）", p.Mode)
+	}
+	p.RuleStrategy = strings.ToLower(strings.TrimSpace(p.RuleStrategy))
+	switch p.RuleStrategy {
+	case "", "whitelist", "blacklist", "custom":
+	default:
+		return fmt.Errorf("监听分流策略无效：%q（仅支持 whitelist、blacklist 或 custom）", p.RuleStrategy)
+	}
+	p.BlacklistRuleSet = strings.ToLower(strings.TrimSpace(p.BlacklistRuleSet))
+	switch p.BlacklistRuleSet {
+	case "", "not_cn", "gfw":
+	default:
+		return fmt.Errorf("监听黑名单规则集无效：%q（仅支持 not_cn 或 gfw）", p.BlacklistRuleSet)
+	}
+	p.CustomFinalOutbound = strings.ToLower(strings.TrimSpace(p.CustomFinalOutbound))
+	switch p.CustomFinalOutbound {
+	case "", "direct", "proxy":
+	default:
+		return fmt.Errorf("监听自定义模式默认兜底无效：%q（仅支持 direct 或 proxy）", p.CustomFinalOutbound)
+	}
+	p.CustomRulesMode = strings.ToLower(strings.TrimSpace(p.CustomRulesMode))
+	switch p.CustomRulesMode {
+	case "", "inherit", "append", "override", "off":
+	default:
+		return fmt.Errorf("监听自定义规则模式无效：%q（仅支持 inherit、append、override 或 off）", p.CustomRulesMode)
+	}
+	if len(p.CustomRules) > 256 {
+		return fmt.Errorf("单条监听最多支持 256 条独立自定义规则")
+	}
+	for i := range p.CustomRules {
+		if len(p.CustomRules[i].Network) > 0 {
+			nets := make([]string, 0, len(p.CustomRules[i].Network))
+			for _, netName := range p.CustomRules[i].Network {
+				n := strings.ToLower(strings.TrimSpace(netName))
+				if n == "tcp" || n == "udp" {
+					nets = append(nets, n)
+				}
+			}
+			p.CustomRules[i].Network = nets
+		}
+		if len(p.CustomRules[i].PortRange) > 0 {
+			ranges := make([]string, 0, len(p.CustomRules[i].PortRange))
+			for _, pr := range p.CustomRules[i].PortRange {
+				clean := strings.ReplaceAll(strings.TrimSpace(pr), "-", ":")
+				if clean != "" {
+					ranges = append(ranges, clean)
+				}
+			}
+			p.CustomRules[i].PortRange = ranges
+		}
+	}
+	return nil
+}
+
 // ListenConfig defines a local inbound listener (mixed/socks/http) mapped to targets.
 type ListenConfig struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Protocol       string   `json:"protocol"` // "mixed" | "socks" | "http"
-	Address        string   `json:"address"`
-	Port           int      `json:"port"`
-	AllowLAN       bool     `json:"allow_lan,omitempty"`
-	Username       string   `json:"username,omitempty"`
-	Password       string   `json:"password,omitempty"`
-	TargetOutbound string   `json:"target_outbound,omitempty"` // "" | "proxy" | "direct"
-	TargetGroupID  string   `json:"target_group_id,omitempty"`
-	NodeIDs        []string `json:"node_ids"`
-	Enabled        bool     `json:"enabled"`
+	ID             string                 `json:"id"`
+	Name           string                 `json:"name"`
+	Protocol       string                 `json:"protocol"` // "mixed" | "socks" | "http"
+	Address        string                 `json:"address"`
+	Port           int                    `json:"port"`
+	AllowLAN       bool                   `json:"allow_lan,omitempty"`
+	Username       string                 `json:"username,omitempty"`
+	Password       string                 `json:"password,omitempty"`
+	TargetOutbound string                 `json:"target_outbound,omitempty"` // "" | "proxy" | "direct"
+	TargetGroupID  string                 `json:"target_group_id,omitempty"`
+	NodeIDs        []string               `json:"node_ids"`
+	RoutingPolicy  *ListenerRoutingPolicy `json:"routing_policy,omitempty"`
+	Enabled        bool                   `json:"enabled"`
 }
 
 // DisplayName returns the user's custom alias if present, otherwise the node name.

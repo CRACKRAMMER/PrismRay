@@ -239,7 +239,11 @@ func (h *connectionsHub) runLoop(ctx context.Context, gen uint64) {
 		st := orch.Status()
 		if client != nil && st.Running {
 			streamCtx, streamCancel := context.WithCancel(ctx)
-			ch, errCh := client.StreamConnections(streamCtx, 1000)
+			streamIntervalMS := 1000
+			if h.server != nil && h.server.isOpenWrtRouterMode() {
+				streamIntervalMS = 2000
+			}
+			ch, errCh := client.StreamConnections(streamCtx, streamIntervalMS)
 			closed := false
 			for !closed {
 				select {
