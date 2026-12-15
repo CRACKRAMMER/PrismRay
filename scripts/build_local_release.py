@@ -220,6 +220,40 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
                 cargo_path.write_text(head + sep + pkg_block + next_sep + rest, encoding='utf-8')
                 updated.append('frontend/src-tauri/Cargo.toml')
 
+    cargo_lock_path = root / 'frontend/src-tauri/Cargo.lock'
+    if cargo_lock_path.is_file():
+        text = cargo_lock_path.read_text(encoding='utf-8')
+        next_text, n = re.subn(
+            r'(name\s*=\s*"prismray"\r?\nversion\s*=\s*")[^"]+(")',
+            rf'\g<1>{clean}\2',
+            text,
+            count=1,
+        )
+        if n:
+            cargo_lock_path.write_text(next_text, encoding='utf-8')
+            updated.append('frontend/src-tauri/Cargo.lock')
+
+    android_props_path = root / 'frontend/src-tauri/gen/android/app/tauri.properties'
+    if android_props_path.is_file():
+        text = android_props_path.read_text(encoding='utf-8')
+        next_text, n = re.subn(r'^(tauri\.android\.versionName=).*$', rf'\g<1>{clean}', text, count=1, flags=re.M)
+        if n:
+            android_props_path.write_text(next_text, encoding='utf-8')
+            updated.append('frontend/src-tauri/gen/android/app/tauri.properties')
+
+    gradle_path = root / 'frontend/src-tauri/gen/android/app/build.gradle.kts'
+    if gradle_path.is_file():
+        text = gradle_path.read_text(encoding='utf-8')
+        next_text, n = re.subn(
+            r'(tauriProperties\.getProperty\("tauri\.android\.versionName",\s*")[^"]+("\)\.trim\(\)\.ifEmpty\s*\{\s*")[^"]+("\s*\})',
+            rf'\g<1>{clean}\g<2>{clean}\g<3>',
+            text,
+            count=1,
+        )
+        if n:
+            gradle_path.write_text(next_text, encoding='utf-8')
+            updated.append('frontend/src-tauri/gen/android/app/build.gradle.kts')
+
     i18n_path = root / 'frontend/src/lib/i18n.ts'
     if i18n_path.is_file():
         text = i18n_path.read_text(encoding='utf-8')

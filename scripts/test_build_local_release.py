@@ -48,6 +48,10 @@ class BuildLocalReleaseVersioningTests(unittest.TestCase):
                 '[package]\nname = "prismray"\nversion = "1.0.1"\n[dependencies]\nfoo = { version = "0.1.0" }\n',
                 encoding='utf-8',
             )
+            (root / 'frontend/src-tauri/Cargo.lock').write_text(
+                '[[package]]\nname = "prismray"\nversion = "1.0.1"\n',
+                encoding='utf-8',
+            )
             (root / 'frontend/src/lib/i18n.ts').write_text(
                 '"app.version": "v1.0.1",\n"app.version": "v1.0.1",\n',
                 encoding='utf-8',
@@ -55,9 +59,10 @@ class BuildLocalReleaseVersioningTests(unittest.TestCase):
             (root / 'backend/internal/api/app_update.go').write_text('const AppVersion = "1.0.1"\n', encoding='utf-8')
 
             updated = blr.bump_repo_version(root, 'v1.0.2')
-            self.assertEqual(len(updated), 6)
+            self.assertEqual(len(updated), 7)
             self.assertIn('"1.0.2"', (root / 'frontend/package.json').read_text(encoding='utf-8'))
             self.assertIn('version = "1.0.2"', (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
+            self.assertIn('version = "1.0.2"', (root / 'frontend/src-tauri/Cargo.lock').read_text(encoding='utf-8'))
             self.assertIn('foo = { version = "0.1.0" }', (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('"v1.0.2"', (root / 'frontend/src/lib/i18n.ts').read_text(encoding='utf-8'))
             self.assertIn('AppVersion = "1.0.2"', (root / 'backend/internal/api/app_update.go').read_text(encoding='utf-8'))
