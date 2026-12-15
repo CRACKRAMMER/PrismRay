@@ -102,9 +102,23 @@ func New(addrOrURL, secret string) *Client {
 		wsBaseURL: wsBase,
 		secret:    secret,
 		httpClient: &http.Client{
-			Timeout:   15 * time.Second,
-			Transport: &http.Transport{Proxy: nil},
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     30 * time.Second,
+			},
 		},
+	}
+}
+
+// CloseIdleConnections releases any idle keep-alive loopback connections held by this client.
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.httpClient == nil {
+		return
+	}
+	if tr, ok := c.httpClient.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
 	}
 }
 
@@ -355,6 +369,11 @@ func (c *Client) dialWS(ctx context.Context, path string) (*websocket.Conn, erro
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)

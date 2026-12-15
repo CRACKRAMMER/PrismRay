@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CRACKRAMMER/PrismRay/backend/internal/auth"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/orchestrator"
 	sbcfg "github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/config"
@@ -420,6 +421,12 @@ func (s *Server) maintainHealth(ctx context.Context) {
 	}
 
 	if v.Recover && !running && (activeID != "" || activeGroupID != "") {
+		// On Android, sing-box must never be resurrected headless after ProxyVpnService has exited
+		// (protect.sock is gone, so a headless core would leak unprotected traffic or wedge dials).
+		if s.mode == auth.ModeAndroid && s.effectiveProtectPath() == "" {
+			s.setWantRunningState(false)
+			return
+		}
 		if activeGroupID != "" {
 			s.opMu.Lock()
 			_, _ = s.reconcileRuntime(context.Background(), "", activeGroupID, s.runtimeState().tunEnabled)
@@ -437,8 +444,8 @@ func (s *Server) maintainHealth(ctx context.Context) {
 				}
 				strat := storage.CanonicalGroupStrategy(g.Strategy)
 				if strat == "urltest" || strat == "failover" {
-					if !g.ManualPin || strings.TrimSpace(g.SelectedNodeID) == "" {
-						// When unpinned on desktop, periodically sync urltest group health via Clash API
+					if strings.TrimSpace(g.SelectedNodeID) == "" {
+						// When in auto mode, periodically sync urltest group health via Clash API
 						// if any outage/failure state is present; otherwise let sing-box urltest + reactive handler manage it.
 						if tripped, outageActive, _, _, _, _, _ := s.outageSnapshot(); tripped || outageActive {
 							if clash := s.ensureOrchestrator().ClashClient(); clash != nil {
@@ -447,10 +454,10 @@ func (s *Server) maintainHealth(ctx context.Context) {
 						}
 						return
 					}
-					// When manually pinned, probe the pinned member (prefer live scoped Clash API tag when DetourID is set).
+					// When manually pinned or speed_first-selected, probe the selected member and revert to auto on failure.
 					pinned := s.store.Get(g.SelectedNodeID)
 					if pinned == nil {
-						_ = s.revertPinnedGroupToAuto(ctx, g.ID, "手动锁定节点已不存在")
+						_ = s.revertPinnedGroupToAuto(ctx, g.ID, "当前选定节点已不存在")
 						return
 					}
 					trigger := effectiveGroupFailoverTrigger(g)
@@ -500,17 +507,18 @@ func (s *Server) maintainHealth(ctx context.Context) {
 	}
 	allNodes := s.store.List()
 	allGroups, _ := s.store.ListGroups()
-	localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
+	localDNS, androidMode, protectPath, androidNetIfPath, defaultMark := s.probeEnvOptions()
 	results := s.ensureOrchestrator().ProbeNodesWithOptions(ctx, candidates, orchestrator.ProbeOptions{
-		Mode:        "urltest",
-		TestURL:     v.URL,
-		LocalDNS:    localDNS,
-		AndroidMode: androidMode,
-		ProtectPath: protectPath,
-		DefaultMark: defaultMark,
-		Timeout:     time.Duration(computeProbeTimeoutMS(v.ConnectTimeoutSeconds, 1)) * time.Millisecond,
-		AllNodes:    allNodes,
-		AllGroups:   allGroups,
+		Mode:             "urltest",
+		TestURL:          v.URL,
+		LocalDNS:         localDNS,
+		AndroidMode:      androidMode,
+		ProtectPath:      protectPath,
+		AndroidNetIfPath: androidNetIfPath,
+		DefaultMark:      defaultMark,
+		Timeout:          time.Duration(computeProbeTimeoutMS(v.ConnectTimeoutSeconds, 1)) * time.Millisecond,
+		AllNodes:         allNodes,
+		AllGroups:        allGroups,
 	})
 	var best *config.Node
 	var bestMS int64 = 1<<62 - 1
@@ -583,17 +591,18 @@ func (s *Server) refreshListenerHealth(ctx context.Context, v HealthSettings) er
 	}
 	allNodes := s.store.List()
 	allGroups, _ := s.store.ListGroups()
-	localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
+	localDNS, androidMode, protectPath, androidNetIfPath, defaultMark := s.probeEnvOptions()
 	results := s.ensureOrchestrator().ProbeNodesWithOptions(ctx, needed, orchestrator.ProbeOptions{
-		Mode:        "urltest",
-		TestURL:     v.URL,
-		LocalDNS:    localDNS,
-		AndroidMode: androidMode,
-		ProtectPath: protectPath,
-		DefaultMark: defaultMark,
-		Timeout:     time.Duration(computeProbeTimeoutMS(v.ConnectTimeoutSeconds, 1)) * time.Millisecond,
-		AllNodes:    allNodes,
-		AllGroups:   allGroups,
+		Mode:             "urltest",
+		TestURL:          v.URL,
+		LocalDNS:         localDNS,
+		AndroidMode:      androidMode,
+		ProtectPath:      protectPath,
+		AndroidNetIfPath: androidNetIfPath,
+		DefaultMark:      defaultMark,
+		Timeout:          time.Duration(computeProbeTimeoutMS(v.ConnectTimeoutSeconds, 1)) * time.Millisecond,
+		AllNodes:         allNodes,
+		AllGroups:        allGroups,
 	})
 	for _, n := range needed {
 		if res, ok := results[n.ID]; ok && res.Error == "" && res.LatencyMS >= 0 {
@@ -1005,6 +1014,10 @@ func (s *Server) evaluateOutageOnceLocked(
 	}
 
 	if !st.Running {
+		if s.mode == auth.ModeAndroid && s.effectiveProtectPath() == "" {
+			s.setWantRunningState(false)
+			return
+		}
 		var recErr error
 		s.opMu.Lock()
 		if s.runtimeState().wantRunning && !orch.Status().Running {
@@ -1082,13 +1095,13 @@ func (s *Server) evaluateOutageOnceLocked(
 		strat := storage.CanonicalGroupStrategy(activeGroup.Strategy)
 		switch strat {
 		case "urltest", "failover":
-			if activeGroup.ManualPin && strings.TrimSpace(activeGroup.SelectedNodeID) != "" && probeDelay != nil {
+			if (activeGroup.ManualPin || strings.TrimSpace(activeGroup.SelectedNodeID) != "") && probeDelay != nil {
 				if delay, pErr := probeDelay(ctx, probeTag, testURL, timeoutMS); pErr == nil && delay > 0 {
 					restoreHealthy(probeTag, delay)
 					return
 				}
-				// Pinned node failed: immediately revert to auto group and test ALL peers in the same pass.
-				_ = s.revertPinnedGroupToAuto(ctx, activeGroup.ID, "探测到手动锁定节点不可达")
+				// Pinned or speed_first-selected node failed: immediately revert to auto group and test ALL peers.
+				_ = s.revertPinnedGroupToAuto(ctx, activeGroup.ID, "探测到当前选定节点不可达")
 			}
 			autoTag := sbcfg.GroupAutoTag(activeGroup.ID)
 			if bestTag, bestDelay := s.probeGroupWithFallback(ctx, *activeGroup, autoTag, testURL, timeoutMS, probeDelay, probeGroupDelay); bestDelay > 0 {
@@ -1277,7 +1290,7 @@ func (s *Server) revertPinnedGroupToAuto(ctx context.Context, groupID, reason st
 			continue
 		}
 		strat := storage.CanonicalGroupStrategy(g.Strategy)
-		if (strat != "urltest" && strat != "failover") || !g.ManualPin {
+		if (strat != "urltest" && strat != "failover") || (!g.ManualPin && strings.TrimSpace(g.SelectedNodeID) == "") {
 			return false
 		}
 		if err := s.store.SetGroupSelection(g.ID, "", false); err != nil {
@@ -1454,9 +1467,9 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 	var loadBalanceGroups []storage.Group
 	for _, g := range groups {
 		strat := storage.CanonicalGroupStrategy(g.Strategy)
-		if (strat == "urltest" || strat == "failover") && g.ManualPin && g.SelectedNodeID == nodeID {
+		if (strat == "urltest" || strat == "failover") && (g.ManualPin || strings.TrimSpace(g.SelectedNodeID) != "") && g.SelectedNodeID == nodeID {
 			pinnedAutoGroups = append(pinnedAutoGroups, g)
-		} else if (strat == "urltest" || strat == "failover") && !g.ManualPin {
+		} else if (strat == "urltest" || strat == "failover") && !g.ManualPin && strings.TrimSpace(g.SelectedNodeID) == "" {
 			for _, mid := range g.NodeIDs {
 				if mid == nodeID {
 					unpinnedAutoGroups = append(unpinnedAutoGroups, g)
@@ -1553,17 +1566,18 @@ func (s *Server) handleOutboundFailureEvent(outboundTag, errLine string) {
 			_ = s.store.UpdateLatency(nodeID, -1)
 		}
 	} else if node := s.store.Get(nodeID); node != nil {
-		localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
+		localDNS, androidMode, protectPath, androidNetIfPath, defaultMark := s.probeEnvOptions()
 		results := orch.ProbeNodesWithOptions(probeCtx, []*config.Node{node}, orchestrator.ProbeOptions{
-			Mode:        "urltest",
-			TestURL:     testURL,
-			LocalDNS:    localDNS,
-			AndroidMode: androidMode,
-			ProtectPath: protectPath,
-			DefaultMark: defaultMark,
-			Timeout:     time.Duration(nodeTimeoutMS) * time.Millisecond,
-			AllNodes:    allNodes,
-			AllGroups:   groups,
+			Mode:             "urltest",
+			TestURL:          testURL,
+			LocalDNS:         localDNS,
+			AndroidMode:      androidMode,
+			ProtectPath:      protectPath,
+			AndroidNetIfPath: androidNetIfPath,
+			DefaultMark:      defaultMark,
+			Timeout:          time.Duration(nodeTimeoutMS) * time.Millisecond,
+			AllNodes:         allNodes,
+			AllGroups:        groups,
 		})
 		if res, ok := results[nodeID]; ok && res.Error == "" && res.LatencyMS > 0 {
 			unreachable = false

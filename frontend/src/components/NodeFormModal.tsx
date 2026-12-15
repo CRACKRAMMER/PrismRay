@@ -537,7 +537,8 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
               <div className="space-y-1">
                 <label className={labelClass}>Hop Interval</label>
                 <Input
-                  value={form.hop_interval || "30s"}
+                  placeholder="30s"
+                  value={form.hop_interval ?? "30s"}
                   onChange={(e) => setField("hop_interval", e.target.value)}
                 />
               </div>
@@ -589,14 +590,16 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
               <div className="space-y-1">
                 <label className={labelClass}>Check Interval</label>
                 <Input
-                  value={form.idle_session_check_interval || "30s"}
+                  placeholder="30s"
+                  value={form.idle_session_check_interval ?? "30s"}
                   onChange={(e) => setField("idle_session_check_interval", e.target.value)}
                 />
               </div>
               <div className="space-y-1">
                 <label className={labelClass}>Idle Timeout</label>
                 <Input
-                  value={form.idle_session_timeout || "30s"}
+                  placeholder="30s"
+                  value={form.idle_session_timeout ?? "30s"}
                   onChange={(e) => setField("idle_session_timeout", e.target.value)}
                 />
               </div>
@@ -855,6 +858,11 @@ export function NodeFormModal({ open, initialNode, onClose, onSaved }: NodeFormM
       onCancel={(e) => {
         e.preventDefault();
         e.stopPropagation();
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         onClose();
       }}
       onClose={(e) => {
@@ -1006,6 +1014,11 @@ export function QRShareModal({ open, nodeName, uri, onClose }: QRShareModalProps
       onCancel={(e) => {
         e.preventDefault();
         e.stopPropagation();
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         onClose();
       }}
       onClose={(e) => {

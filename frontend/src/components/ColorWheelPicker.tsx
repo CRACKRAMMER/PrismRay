@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Pipette, X } from "lucide-react";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 import {
   clampNumber,
   contrastRatioForHex,
@@ -203,6 +204,9 @@ export function ColorWheelPicker({
     const onDocDown = (e: PointerEvent) => {
       const t = e.target as Node | null;
       if (t && (triggerRef.current?.contains(t) || popRef.current?.contains(t))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      swallowNextClickAfterDismiss(e.clientX, e.clientY);
       hidePicker();
     };
     window.addEventListener("scroll", onReposition, true);

@@ -160,6 +160,11 @@ export function ContextInspector({
       {...({ closedby: "any" } as Record<string, string>)}
       onCancel={(e) => {
         e.stopPropagation();
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
       }}
       onClose={(e) => {
         e.stopPropagation();
@@ -319,6 +324,11 @@ export function BottomSheetDialog({
       {...({ closedby: "any" } as Record<string, string>)}
       onCancel={(e) => {
         e.stopPropagation();
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
       }}
       onClose={(e) => {
         e.stopPropagation();

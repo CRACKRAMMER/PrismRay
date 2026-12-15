@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CRACKRAMMER/PrismRay/backend/internal/androiddns"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/config"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/singbox/ruleset"
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/storage"
@@ -631,7 +632,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			selMembers = append(selMembers, autoTag)
 			selMembers = append(selMembers, members...)
 			selDef := autoTag
-			if g.ManualPin && defTag != "" {
+			if (g.ManualPin || strings.EqualFold(strings.TrimSpace(g.PriorityRule), "speed_first")) && defTag != "" {
 				for _, m := range members {
 					if m == defTag {
 						selDef = defTag
@@ -851,7 +852,7 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			selMembers = append(selMembers, autoTag)
 			selMembers = append(selMembers, scopedMembers...)
 			gob["outbounds"] = selMembers
-			if g.ManualPin && g.SelectedNodeID != "" {
+			if (g.ManualPin || strings.EqualFold(strings.TrimSpace(g.PriorityRule), "speed_first")) && g.SelectedNodeID != "" {
 				if defScoped := scopedByMemberID[g.SelectedNodeID]; defScoped != "" {
 					gob["default"] = defScoped
 				} else {
@@ -1871,8 +1872,39 @@ func buildCustomRuleDNSCondition(cr ruleset.RoutingRule, ruleSetTags map[string]
 	return cond
 }
 
+func androidFallbackUDPServer(tag, protectPath string) map[string]any {
+	host := "223.5.5.5"
+	port := 53
+	for _, raw := range androiddns.ActiveServers() {
+		h, p := splitDNSHostPort(raw, 53)
+		if h != "" {
+			host = h
+			if p > 0 {
+				port = p
+			}
+			break
+		}
+	}
+	srv := map[string]any{
+		"tag":         tag,
+		"type":        "udp",
+		"server":      host,
+		"server_port": port,
+	}
+	if protectPath != "" {
+		srv["protect_path"] = protectPath
+	}
+	return srv
+}
+
 func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags map[string]bool, protectPath string, tailscale *ruleset.TailscaleConfig, androidMode, routerDNSActive bool, sysTS SystemTailscaleInfo) map[string]any {
 	localSrv, localBootstrap := parseDNSServer("local-dns", routing.LocalDNS, true, protectPath)
+	if androidMode && (localSrv["type"] == "local" || localSrv["type"] == "dhcp") {
+		// On Android with CGO_ENABLED=0, /etc/resolv.conf does not exist so sing-box type:"local"
+		// cannot resolve domains; substitute the live ConnectivityManager/fallback UDP resolver.
+		localSrv = androidFallbackUDPServer("local-dns", protectPath)
+		localBootstrap = ""
+	}
 	if routerDNSActive {
 		// Router split DNS receives dnsmasq queries (127.0.0.1:53 -> 127.0.0.1:1053).
 		// Never resolve local-dns back through host /etc/resolv.conf (type:"local"), dhcp,
@@ -1914,6 +1946,8 @@ func buildDNS(routing ruleset.RoutingProfile, nodes []*config.Node, ruleSetTags 
 				"server":      "223.5.5.5",
 				"server_port": 53,
 			}
+		} else if androidMode {
+			sysLocalBoot = androidFallbackUDPServer("system-local-bootstrap", protectPath)
 		} else {
 			sysLocalBoot = map[string]any{
 				"tag":  "system-local-bootstrap",

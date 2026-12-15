@@ -477,11 +477,15 @@ func resolveEffectiveGroupProbeMode(rawMode, effectiveRule string, forceSwitch b
 // probeUpstreamDetourGroupsFull recursively probes and applies strategy switches for every
 // upstream detour policy group (bottom-up, outermost relay first) and waits for each upstream
 // group's selection/runtime update to settle before probing the dependent group or node.
+// When lightweightOnly is true (e.g. single-node probe), upstream groups only run lightweight
+// urltest delay probes without triggering heavy speed_down downloads or overwriting healthy
+// speed_first selections.
 func (s *Server) probeUpstreamDetourGroupsFull(
 	ctx context.Context,
 	activeNodeID, activeGroupID string,
 	hs HealthSettings,
 	forceSwitch bool,
+	lightweightOnly bool,
 	visited map[string]bool,
 ) {
 	if s.store == nil {
@@ -501,8 +505,14 @@ func (s *Server) probeUpstreamDetourGroupsFull(
 		if strings.TrimSpace(ug.PriorityRule) != "" {
 			ugRule = normalizePriorityRule(ug.PriorityRule)
 		}
-		ugMode := resolveEffectiveGroupProbeMode("auto", ugRule, forceSwitch)
-		_, _, _, _ = s.probeAndReorderGroupWithVisited(ctx, ug.ID, ugMode, ugRule, hs, forceSwitch, visited)
+		ugMode := "urltest"
+		ugForce := forceSwitch
+		if lightweightOnly {
+			ugForce = false
+		} else {
+			ugMode = resolveEffectiveGroupProbeMode("auto", ugRule, forceSwitch)
+		}
+		_, _, _, _ = s.probeAndReorderGroupWithVisited(ctx, ug.ID, ugMode, ugRule, hs, ugForce, visited)
 	}
 }
 
@@ -566,7 +576,7 @@ func (s *Server) probeAndReorderGroupWithVisited(
 	// Pre-probe all upstream detour relay groups first (bottom-up), waiting for each upstream
 	// group's strategy selection / HotSwitch / runtime update to finish before probing this group.
 	if normMode != "ping" {
-		s.probeUpstreamDetourGroupsFull(ctx, "", target.ID, hs, forceSwitch, visited)
+		s.probeUpstreamDetourGroupsFull(ctx, "", target.ID, hs, forceSwitch, false, visited)
 		// Reload groups & target after upstream detour groups finish updating store/runtime.
 		if refreshedGroups, gErr := s.store.ListGroups(); gErr == nil {
 			groups = refreshedGroups
@@ -694,10 +704,12 @@ func (s *Server) probeAndReorderGroupWithVisited(
 
 	switched := false
 	revertedToAuto := false
+	speedSelected := false
 	bestID := rankedIDs[0]
 	bestRes, hasBestRes := rawResults[bestID]
 	bestReachable := isProbeReachable(normMode, nodeByID[bestID], bestRes, hasBestRes)
 	bestLat := effectiveProbeLatency(nodeByID[bestID], bestRes, hasBestRes)
+	isSpeedMode := normMode == "speed_down" || normMode == "speed" || normMode == "full"
 
 	strat := storage.CanonicalGroupStrategy(target.Strategy)
 	trigger := effectiveGroupFailoverTrigger(*target)
@@ -713,8 +725,8 @@ func (s *Server) probeAndReorderGroupWithVisited(
 		// When user manually pinned a node inside urltest/failover, keep it pinned until either:
 		// 1. Pinned node becomes unreachable (timeout/error), OR
 		// 2. trigger is high_latency_or_unavailable AND pinned node exceeds effective highLatMS while a faster healthy member exists.
-		if target.ManualPin && target.SelectedNodeID != "" {
-			prevSelected := target.SelectedNodeID
+		prevSelected := target.SelectedNodeID
+		if target.ManualPin && prevSelected != "" {
 			prevRes, hasPrevRes := rawResults[prevSelected]
 			prevReachable := isProbeReachable(normMode, nodeByID[prevSelected], prevRes, hasPrevRes)
 			prevLat := effectiveProbeLatency(nodeByID[prevSelected], prevRes, hasPrevRes)
@@ -725,14 +737,43 @@ func (s *Server) probeAndReorderGroupWithVisited(
 					reason = fmt.Sprintf("延迟过高 (%dms ≥ %dms)", prevLat, highLatMS)
 				}
 				target.ManualPin = false
-				target.SelectedNodeID = ""
+				if isSpeedMode && bestReachable && bestID != "" {
+					target.SelectedNodeID = bestID
+					speedSelected = true
+				} else {
+					target.SelectedNodeID = ""
+					revertedToAuto = true
+				}
 				switched = true
-				revertedToAuto = true
 				s.ensureOrchestrator().AppendLog("system", "warn", fmt.Sprintf("策略组「%s」手动锁定节点%s，已自动切回优选模式", target.Name, reason))
+			}
+		} else if isSpeedMode && bestReachable && bestID != "" {
+			// Speed-prioritized probe on urltest/failover selects and hot-switches the bandwidth winner
+			// directly (keeping ManualPin=false so failure recovery still reverts to auto urltest).
+			target.ManualPin = false
+			target.SelectedNodeID = bestID
+			speedSelected = true
+			switched = target.SelectedNodeID != prevSelected
+		} else if !forceSwitch && rule == "speed_first" && prevSelected != "" {
+			// Lightweight urltest check (e.g. upstream detour health verify): keep an existing
+			// speed_first selection if it is still reachable; revert to auto only if unreachable.
+			prevRes, hasPrevRes := rawResults[prevSelected]
+			if isProbeReachable(normMode, nodeByID[prevSelected], prevRes, hasPrevRes) {
+				target.ManualPin = false
+				speedSelected = true
+			} else {
+				target.ManualPin = false
+				target.SelectedNodeID = ""
+				revertedToAuto = true
+				switched = true
 			}
 		} else {
 			target.ManualPin = false
 			target.SelectedNodeID = ""
+			if prevSelected != "" {
+				revertedToAuto = true
+				switched = true
+			}
 		}
 
 	default:
@@ -771,7 +812,7 @@ func (s *Server) probeAndReorderGroupWithVisited(
 	if s.ensureOrchestrator().Status().Running {
 		s.opMu.Lock()
 		orch := s.ensureOrchestrator()
-		if strat == "selector" && target.SelectedNodeID != "" {
+		if (strat == "selector" || ((strat == "urltest" || strat == "failover") && speedSelected)) && target.SelectedNodeID != "" {
 			memberTag := sbcfg.NodeTag(target.SelectedNodeID)
 			if strings.TrimSpace(target.DetourID) != "" {
 				if n := nodeByID[target.SelectedNodeID]; n != nil && !n.RequiresXray() {
@@ -799,10 +840,10 @@ func (s *Server) probeAndReorderGroupWithVisited(
 		}
 		s.opMu.Unlock()
 
-		// For running unpinned urltest/failover groups, ensure sing-box's live URLTestGroup
-		// evicts any failed member or reflects sandbox probe changes before returning (especially
-		// when this group acts as an upstream detour relay for a downstream group).
-		if (strat == "urltest" || strat == "failover") && !target.ManualPin && normMode != "ping" {
+		// For running unpinned urltest/failover groups without a speed_first winner, ensure sing-box's
+		// live URLTestGroup evicts any failed member or reflects sandbox probe changes before returning.
+		// Never overwrite a speed_first bandwidth winner with a latency-only urltest selection.
+		if (strat == "urltest" || strat == "failover") && !target.ManualPin && !speedSelected && normMode != "ping" {
 			anyFailed := false
 			for _, res := range rawResults {
 				if res.Error != "" || res.LatencyMS < 0 {

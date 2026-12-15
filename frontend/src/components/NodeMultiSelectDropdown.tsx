@@ -359,15 +359,16 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
           <button
             type="button"
             tabIndex={-1}
+            onPointerDown={(e) => e.preventDefault()}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               setSearch("");
               searchInputRef.current?.focus({ preventScroll: true });
             }}
-            aria-label="Clear search"
-            className="shrink-0 rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            aria-label={locale === "zh-CN" ? "清除搜索" : "Clear search"}
+            className="keep-icon-size inline-flex h-6 w-6 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
+            <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </button>
         ) : null}
       </div>

@@ -3538,3 +3538,56 @@ func TestDarwinZeroTierFethDetectionAndXrayLoopbackBind(t *testing.T) {
 		}
 	}
 }
+
+func TestAndroidDNSNeverEmitsLocalAndSpeedFirstURLTestPreservesSelection(t *testing.T) {
+	n1 := &config.Node{ID: "n1", Name: "N1", Protocol: config.ProtocolSocks, Address: "198.51.100.1", Port: 1080}
+	n2 := &config.Node{ID: "n2", Name: "N2", Protocol: config.ProtocolSocks, Address: "198.51.100.2", Port: 1080}
+	grp := storage.Group{
+		ID:             "g-spd",
+		Name:           "SpeedGroup",
+		Strategy:       "urltest",
+		PriorityRule:   "speed_first",
+		NodeIDs:        []string{"n1", "n2"},
+		SelectedNodeID: "n2",
+		ManualPin:      false,
+	}
+	prof := ruleset.DefaultRoutingProfile()
+	prof.LocalDNS = "local"
+	out, err := Compile(CompileInput{
+		Nodes:         []*config.Node{n1, n2},
+		Groups:        []storage.Group{grp},
+		Routing:       prof,
+		ActiveGroupID: grp.ID,
+		AndroidMode:   true,
+		ProtectPath:   "/tmp/test-protect.sock",
+	})
+	if err != nil {
+		t.Fatalf("Compile(android local-dns + speed_first) failed: %v", err)
+	}
+	var doc struct {
+		DNS struct {
+			Servers []map[string]any `json:"servers"`
+		} `json:"dns"`
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(out.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, srv := range doc.DNS.Servers {
+		if srv["type"] == "local" {
+			t.Fatalf("Android DNS must never emit type:\"local\", got %+v", srv)
+		}
+	}
+	foundGroupSel := false
+	for _, ob := range doc.Outbounds {
+		if ob["tag"] == GroupTag(grp.ID) {
+			foundGroupSel = true
+			if ob["default"] != NodeTag("n2") {
+				t.Fatalf("expected speed_first urltest selector default=%q, got %+v", NodeTag("n2"), ob)
+			}
+		}
+	}
+	if !foundGroupSel {
+		t.Fatal("expected group-g-spd selector outbound")
+	}
+}

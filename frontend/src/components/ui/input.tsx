@@ -35,7 +35,7 @@ export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> 
 }
 
 const BASE_INPUT_CLASS =
-  "flex min-h-8 w-full rounded-[6px] border border-input bg-background px-2.5 py-1.5 text-[13px] max-md:min-h-[var(--m-input-h)] max-md:text-[13px] ring-offset-background file:border-0 file:bg-transparent file:text-xs file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 transition-[border-color,box-shadow] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] [&::-webkit-search-cancel-button]:hidden";
+  "flex min-h-8 w-full rounded-[6px] border border-input bg-background px-2.5 py-1.5 text-[13px] max-md:min-h-[var(--m-input-h)] max-md:text-[13px] ring-offset-background file:border-0 file:bg-transparent file:text-xs file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 transition-[border-color,box-shadow] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] [&::-webkit-search-cancel-button]:hidden [&::-ms-clear]:hidden [&::-ms-reveal]:hidden";
 
 const Input = React.forwardRef<HTMLInputElement, InputProps>(
   (
@@ -178,11 +178,12 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
             tabIndex={-1}
             aria-label={resolvedClearLabel}
             title={resolvedClearLabel}
+            onPointerDown={(e) => e.preventDefault()}
             onMouseDown={(e) => e.preventDefault()}
             onClick={handleClear}
-            className="absolute right-1 top-1/2 inline-flex h-6 w-6 max-md:h-8 max-md:w-8 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="keep-icon-size absolute inset-y-0 right-1 z-10 my-auto inline-flex h-6 w-6 min-h-0 min-w-0 max-md:h-7 max-md:w-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
+            <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </button>
         ) : null}
       </div>

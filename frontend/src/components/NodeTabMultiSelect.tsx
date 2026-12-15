@@ -559,49 +559,53 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
       ? filterSelectedSet.size
       : props.customTags.filter((tag) => props.tagStates[tag] === "all").length + props.lockedSources.length;
 
+  const showInlineFilterClear = props.mode === "filter" && filterSelectedSet.size > 0;
+
   return (
     <div ref={containerRef} className={`relative ${props.className || ""}`}>
-      <button
-        ref={triggerRef}
-        type="button"
-        disabled={isDisabled}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="flex h-8 w-full items-center justify-between gap-2 rounded-[6px] border border-input bg-card px-2.5 text-left text-xs text-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 max-md:min-h-[var(--m-input-h)] max-md:text-[13px]"
-      >
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <Tag className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-          <span className="truncate font-medium">{renderTriggerLabel()}</span>
-        </span>
-        <span className="flex shrink-0 items-center gap-1">
-          {badgeCount > 0 ? (
-            <span className="mono-num rounded-[4px] bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-              {badgeCount}
-            </span>
-          ) : null}
-          {props.mode === "filter" && filterSelectedSet.size > 0 ? (
-            <span
-              role="button"
-              tabIndex={-1}
-              aria-label={tr("proxies.clearSelectedNodes")}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onChangeTabIds([]);
-              }}
-              className="inline-flex h-4 w-4 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              <X className="h-3 w-3" aria-hidden="true" />
-            </span>
-          ) : null}
-          <ChevronDown
-            className={`h-3.5 w-3.5 text-muted-foreground transition-transform duration-150 ${
-              open ? "rotate-180" : ""
-            }`}
-            aria-hidden="true"
-          />
-        </span>
-      </button>
+      <div className="relative flex w-full items-center">
+        <button
+          ref={triggerRef}
+          type="button"
+          disabled={isDisabled}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className={`flex h-8 w-full items-center justify-between gap-2 rounded-[6px] border border-input bg-card px-2.5 text-left text-xs text-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 max-md:min-h-[var(--m-input-h)] max-md:text-[13px] ${showInlineFilterClear ? "pr-8" : ""}`}
+        >
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <Tag className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate font-medium">{renderTriggerLabel()}</span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1">
+            {badgeCount > 0 ? (
+              <span className="mono-num rounded-[4px] bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                {badgeCount}
+              </span>
+            ) : null}
+            <ChevronDown
+              className={`h-3.5 w-3.5 text-muted-foreground transition-transform duration-150 ${
+                open ? "rotate-180" : ""
+              }`}
+              aria-hidden="true"
+            />
+          </span>
+        </button>
+        {showInlineFilterClear ? (
+          <button
+            type="button"
+            aria-label={tr("proxies.clearSelectedNodes")}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onChangeTabIds([]);
+            }}
+            className="keep-icon-size absolute inset-y-0 right-1 z-10 my-auto inline-flex h-6 w-6 min-h-0 min-w-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <X className="h-3 w-3 shrink-0" aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
 
       {open && !isMobile && typeof document !== "undefined"
         ? createPortal(

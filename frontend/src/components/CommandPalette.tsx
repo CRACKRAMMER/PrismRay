@@ -422,6 +422,11 @@ export function CommandPalette() {
       onCancel={(e) => {
         e.preventDefault();
         e.stopPropagation();
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         setCommandPaletteOpen(false);
       }}
       onPointerDown={(e) => {
@@ -478,6 +483,7 @@ export function CommandPalette() {
             <button
               type="button"
               tabIndex={-1}
+              onPointerDown={(e) => e.preventDefault()}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 setQuery("");
@@ -485,11 +491,20 @@ export function CommandPalette() {
                 inputRef.current?.focus({ preventScroll: true });
               }}
               aria-label={locale === "zh-CN" ? "清除" : "Clear"}
-              className="inline-flex h-6 w-6 max-md:h-8 max-md:w-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="keep-icon-size inline-flex h-6 w-6 min-h-0 min-w-0 max-md:h-7 max-md:w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             </button>
-          ) : null}
+          ) : (
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(false)}
+              aria-label={tr("action.close")}
+              className="keep-icon-size inline-flex sm:hidden h-7 w-7 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="h-4 w-4 shrink-0" aria-hidden="true" />
+            </button>
+          )}
           <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[11px] mono-num rounded-[4px] border border-border bg-muted text-muted-foreground">
             ESC
           </kbd>

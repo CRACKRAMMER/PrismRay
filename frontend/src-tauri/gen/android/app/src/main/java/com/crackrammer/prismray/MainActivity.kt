@@ -15,6 +15,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -50,6 +53,10 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -96,6 +103,64 @@ class MainActivity : TauriActivity() {
 
     @Volatile
     private var lastInsetsJs: String = ""
+
+    private val dnsSyncExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "prismray-main-dns-sync").apply { isDaemon = true }
+    }
+    private val dnsSyncLock = Any()
+    @Volatile
+    private var pendingDnsSync: ScheduledFuture<*>? = null
+    @Volatile
+    private var lastSyncedDnsSignature: String = ""
+    @Volatile
+    private var mainNetworkCallbackRegistered = false
+
+    private val mainNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = scheduleMainDnsSync(600L)
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleMainDnsSync(600L)
+        override fun onLost(network: Network) = scheduleMainDnsSync(600L)
+    }
+
+    private fun scheduleMainDnsSync(delayMs: Long, force: Boolean = false) {
+        synchronized(dnsSyncLock) {
+            pendingDnsSync?.cancel(false)
+            try {
+                pendingDnsSync = dnsSyncExecutor.schedule({
+                    try {
+                        val prevSig = if (force) null else lastSyncedDnsSignature.ifEmpty { null }
+                        val (ok, sig) = RuntimeIpc.syncSystemDns(applicationContext, prevSig)
+                        if (ok && sig.isNotEmpty()) {
+                            lastSyncedDnsSignature = sig
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }, delayMs, TimeUnit.MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+            }
+        }
+    }
+
+    private fun registerMainNetworkCallback() {
+        if (mainNetworkCallbackRegistered) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            cm.registerDefaultNetworkCallback(mainNetworkCallback)
+            mainNetworkCallbackRegistered = true
+        } catch (err: Throwable) {
+            Log.w(TAG, "Failed to register default network callback: ${err.message}")
+        }
+    }
+
+    private fun unregisterMainNetworkCallback() {
+        if (!mainNetworkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java)
+        try {
+            cm?.unregisterNetworkCallback(mainNetworkCallback)
+        } catch (_: Throwable) {
+        }
+        mainNetworkCallbackRegistered = false
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -167,10 +232,18 @@ class MainActivity : TauriActivity() {
             }
         }
 
-        // Sync active Android network DNS servers once the local Go backend finishes booting.
+        // Sync active Android network DNS servers once the local Go backend finishes booting,
+        // and observe default network changes even while VPN is off so Go DNS never wedges on stale Wi-Fi/5G resolvers.
+        registerMainNetworkCallback()
         Thread({
             for (attempt in 0 until 15) {
-                if (RuntimeIpc.syncSystemDns(this)) break
+                val (ok, sig) = RuntimeIpc.syncSystemDns(applicationContext, null)
+                if (ok) {
+                    if (sig.isNotEmpty()) {
+                        lastSyncedDnsSignature = sig
+                    }
+                    break
+                }
                 try {
                     Thread.sleep(600)
                 } catch (_: InterruptedException) {
@@ -192,6 +265,7 @@ class MainActivity : TauriActivity() {
     override fun onStart() {
         super.onStart()
         dispatchAppLifecycleEvent(foreground = true)
+        scheduleMainDnsSync(250L, force = true)
     }
 
     override fun onStop() {
@@ -211,6 +285,12 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        unregisterMainNetworkCallback()
+        synchronized(dnsSyncLock) {
+            pendingDnsSync?.cancel(false)
+            pendingDnsSync = null
+        }
+        dnsSyncExecutor.shutdownNow()
         ProxyVpnService.stateListener = null
         super.onDestroy()
     }

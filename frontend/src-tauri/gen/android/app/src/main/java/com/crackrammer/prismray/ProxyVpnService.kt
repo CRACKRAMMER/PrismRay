@@ -91,7 +91,7 @@ class ProxyVpnService : VpnService() {
     }
 
     // Dedicated worker pools so persistent owner.sock readers can never starve VpnService.protect().
-    private val socketWorkerPool: ExecutorService = Executors.newFixedThreadPool(4) { r ->
+    private val socketWorkerPool: ExecutorService = Executors.newFixedThreadPool(8) { r ->
         Thread(r, "prismray-vpn-protect").apply { isDaemon = true }
     }
     private val ownerSocketPool: ExecutorService = Executors.newFixedThreadPool(4) { r ->
@@ -189,16 +189,16 @@ class ProxyVpnService : VpnService() {
     private var hevConfigFile: File? = null
 
     @Volatile
-    private var boundProtectSocket: LocalSocket? = null
-
-    @Volatile
     private var protectServerSocket: LocalServerSocket? = null
 
     @Volatile
-    private var boundOwnerSocket: LocalSocket? = null
+    private var protectServerActive: AtomicBoolean? = null
 
     @Volatile
     private var ownerServerSocket: LocalServerSocket? = null
+
+    @Volatile
+    private var ownerServerActive: AtomicBoolean? = null
 
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -421,23 +421,47 @@ class ProxyVpnService : VpnService() {
             socketFile.delete()
         }
         val bound = LocalSocket(LocalSocket.SOCKET_STREAM)
-        bound.bind(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
-        try {
-            Os.chmod(socketFile.absolutePath, 0b110_000_000) // 0600
-        } catch (_: Throwable) {
+        val server = try {
+            bound.bind(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            try {
+                Os.chmod(socketFile.absolutePath, 0b110_000_000) // 0600
+            } catch (_: Throwable) {
+            }
+            // Duplicate the bound fd before closing `bound` so LocalServerSocket holds sole ownership
+            // of an independent OS fd — preventing double-close and GC finalizer fd-stealing.
+            val dupFd = Os.dup(bound.fileDescriptor)
+            try {
+                LocalServerSocket(dupFd)
+            } catch (err: Throwable) {
+                try {
+                    Os.close(dupFd)
+                } catch (_: Throwable) {
+                }
+                throw err
+            }
+        } finally {
+            try {
+                bound.close()
+            } catch (_: Throwable) {
+            }
         }
-        val server = LocalServerSocket(bound.fileDescriptor)
+        val active = AtomicBoolean(true)
         ownerFile = socketFile
-        boundOwnerSocket = bound
+        ownerServerActive = active
         ownerServerSocket = server
 
         ownerThread = Thread({
             val cm = getSystemService(ConnectivityManager::class.java)
-            while (running.get()) {
+            while (active.get() && running.get()) {
                 val client = try {
                     server.accept()
                 } catch (_: Throwable) {
-                    if (!running.get()) break
+                    if (!active.get() || !running.get()) break
+                    try {
+                        Thread.sleep(50)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     continue
                 } ?: continue
                 val peerUid = try {
@@ -460,7 +484,7 @@ class ProxyVpnService : VpnService() {
                             val out = client.outputStream
                             // Support persistent multiplexed line-by-line queries on a single Unix socket
                             // (while staying backward-compatible with legacy single-shot callers).
-                            while (running.get()) {
+                            while (active.get() && running.get()) {
                                 val req = reader.readLine()?.trim() ?: break
                                 if (req.isEmpty()) continue
                                 val pkg = resolveConnectionOwnerPackage(cm, req)
@@ -600,22 +624,46 @@ class ProxyVpnService : VpnService() {
             socketFile.delete()
         }
         val bound = LocalSocket(LocalSocket.SOCKET_STREAM)
-        bound.bind(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
-        try {
-            Os.chmod(socketFile.absolutePath, 0b110_000_000) // 0600
-        } catch (_: Throwable) {
+        val server = try {
+            bound.bind(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            try {
+                Os.chmod(socketFile.absolutePath, 0b110_000_000) // 0600
+            } catch (_: Throwable) {
+            }
+            // Duplicate the bound fd before closing `bound` so LocalServerSocket holds sole ownership
+            // of an independent OS fd — preventing double-close and GC finalizer fd-stealing.
+            val dupFd = Os.dup(bound.fileDescriptor)
+            try {
+                LocalServerSocket(dupFd)
+            } catch (err: Throwable) {
+                try {
+                    Os.close(dupFd)
+                } catch (_: Throwable) {
+                }
+                throw err
+            }
+        } finally {
+            try {
+                bound.close()
+            } catch (_: Throwable) {
+            }
         }
-        val server = LocalServerSocket(bound.fileDescriptor)
+        val active = AtomicBoolean(true)
         protectFile = socketFile
-        boundProtectSocket = bound
+        protectServerActive = active
         protectServerSocket = server
 
         protectThread = Thread({
-            while (running.get()) {
+            while (active.get() && running.get()) {
                 val client = try {
                     server.accept()
                 } catch (_: Throwable) {
-                    if (!running.get()) break
+                    if (!active.get() || !running.get()) break
+                    try {
+                        Thread.sleep(50)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     continue
                 } ?: continue
                 val peerUid = try {
@@ -1302,17 +1350,23 @@ class ProxyVpnService : VpnService() {
         }
         vpnInterface = null
 
+        protectServerActive?.set(false)
+        protectServerActive = null
         try {
             protectServerSocket?.close()
         } catch (_: Throwable) {
         }
         protectServerSocket = null
-
-        try {
-            boundProtectSocket?.close()
-        } catch (_: Throwable) {
+        protectThread?.let { t ->
+            t.interrupt()
+            if (t != Thread.currentThread()) {
+                try {
+                    t.join(300)
+                } catch (_: InterruptedException) {
+                }
+            }
         }
-        boundProtectSocket = null
+        protectThread = null
 
         try {
             protectFile?.delete()
@@ -1320,17 +1374,23 @@ class ProxyVpnService : VpnService() {
         }
         protectFile = null
 
+        ownerServerActive?.set(false)
+        ownerServerActive = null
         try {
             ownerServerSocket?.close()
         } catch (_: Throwable) {
         }
         ownerServerSocket = null
-
-        try {
-            boundOwnerSocket?.close()
-        } catch (_: Throwable) {
+        ownerThread?.let { t ->
+            t.interrupt()
+            if (t != Thread.currentThread()) {
+                try {
+                    t.join(300)
+                } catch (_: InterruptedException) {
+                }
+            }
         }
-        boundOwnerSocket = null
+        ownerThread = null
 
         try {
             ownerFile?.delete()

@@ -536,8 +536,8 @@ func TestSudoKillScriptPOSIXTreeAndOrphanMatch(t *testing.T) {
 	if !strings.Contains(script, `kill -s TERM "$p"`) {
 		t.Fatalf("expected POSIX `kill -s TERM \"$p\"` in script: %s", script)
 	}
-	if !strings.Contains(script, "PRISMRAY_KILL_CFG=") {
-		t.Fatalf("expected PRISMRAY_KILL_CFG env injection in script: %s", script)
+	if !strings.Contains(script, "| PRISMRAY_KILL_CFG=") {
+		t.Fatalf("expected PRISMRAY_KILL_CFG env scoped to awk (not ps) in script: %s", script)
 	}
 
 	psSample := strings.Join([]string{
@@ -555,6 +555,24 @@ func TestSudoKillScriptPOSIXTreeAndOrphanMatch(t *testing.T) {
 
 	if runtime.GOOS == "windows" {
 		return
+	}
+	// Verify POSIX /bin/sh delivers PRISMRAY_KILL_CFG into awk's ENVIRON when pid=0 (orphan sweep).
+	orphanCfg := "/tmp/prismray orphan test/sing-box.json"
+	orphanScript := buildSudoKillScript("TERM", 0, orphanCfg)
+	// Replace ps and kill with deterministic test probes while keeping exact piping and awk block intact.
+	dryRunScript := strings.Replace(
+		orphanScript,
+		"ps -eo pid=,ppid=,pgid=,args= 2>/dev/null",
+		`printf '99991 1 99991 /opt/prismray/sing-box run -c /tmp/prismray orphan test/sing-box.json\n99992 1 99992 /opt/prismray/sing-box run -c /other/sing-box.json\n'`,
+		1,
+	)
+	dryRunScript = strings.Replace(dryRunScript, `kill -s TERM "$p" 2>/dev/null || true`, `printf '%s\n' "$p"`, 1)
+	dryOut, err := exec.Command("/bin/sh", "-c", dryRunScript).CombinedOutput()
+	if err != nil {
+		t.Fatalf("orphan dry-run script failed: %v (%s)", err, string(dryOut))
+	}
+	if strings.TrimSpace(string(dryOut)) != "99991" {
+		t.Fatalf("expected awk ENVIRON[PRISMRAY_KILL_CFG] to match only PID 99991, got %q", string(dryOut))
 	}
 	// Verify buildSudoKillScript actually terminates a 2-level child process tree on POSIX /bin/sh.
 	child := exec.Command("/bin/sh", "-c", "sh -c 'sleep 30' & wait")

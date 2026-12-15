@@ -17,16 +17,19 @@ import (
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/storage"
 )
 
-func (s *Server) probeEnvOptions() (localDNS string, androidMode bool, protectPath string, defaultMark uint32) {
+func (s *Server) probeEnvOptions() (localDNS string, androidMode bool, protectPath string, androidNetIfPath string, defaultMark uint32) {
 	if profile, err := s.routingProfile(); err == nil && strings.TrimSpace(profile.LocalDNS) != "" {
 		localDNS = strings.TrimSpace(profile.LocalDNS)
 	}
 	androidMode = s.mode == auth.ModeAndroid
 	protectPath = s.effectiveProtectPath()
+	if androidMode {
+		androidNetIfPath = s.androidNetIfPath()
+	}
 	if cfg := s.configSnapshot(); cfg != nil {
 		defaultMark = cfg.SingBox.DefaultMark
 	}
-	return localDNS, androidMode, protectPath, defaultMark
+	return localDNS, androidMode, protectPath, androidNetIfPath, defaultMark
 }
 
 const defaultProbeURL = "https://www.gstatic.com/generate_204"
@@ -99,20 +102,21 @@ func (s *Server) probeNodesAndPersistWithGroupDetour(
 		allNodes = s.store.List()
 		allGroups, _ = s.store.ListGroups()
 	}
-	localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
+	localDNS, androidMode, protectPath, androidNetIfPath, defaultMark := s.probeEnvOptions()
 	rawResults := s.ensureOrchestrator().ProbeNodesWithOptions(ctx, targets, orchestrator.ProbeOptions{
-		Mode:          normMode,
-		TestURL:       testURL,
-		SpeedDownURL:  speedDownURL,
-		SpeedUpURL:    speedUpURL,
-		LocalDNS:      localDNS,
-		AndroidMode:   androidMode,
-		ProtectPath:   protectPath,
-		DefaultMark:   defaultMark,
-		Timeout:       timeout,
-		AllNodes:      allNodes,
-		AllGroups:     allGroups,
-		GroupDetourID: strings.TrimSpace(groupDetourID),
+		Mode:             normMode,
+		TestURL:          testURL,
+		SpeedDownURL:     speedDownURL,
+		SpeedUpURL:       speedUpURL,
+		LocalDNS:         localDNS,
+		AndroidMode:      androidMode,
+		ProtectPath:      protectPath,
+		AndroidNetIfPath: androidNetIfPath,
+		DefaultMark:      defaultMark,
+		Timeout:          timeout,
+		AllNodes:         allNodes,
+		AllGroups:        allGroups,
+		GroupDetourID:    strings.TrimSpace(groupDetourID),
 	})
 	ordered := make([]orchestrator.ProbeResult, 0, len(targets))
 	batchUpdates := make([]storage.NodeProbeMetricUpdate, 0, len(targets))
@@ -260,7 +264,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		probeHS.URL = cleanURL
 		probeHS.SpeedDownURL = downURL
 		probeHS.SpeedUpURL = upURL
-		s.probeUpstreamDetourGroupsFull(r.Context(), n.ID, "", probeHS, true, map[string]bool{})
+		s.probeUpstreamDetourGroupsFull(r.Context(), n.ID, "", probeHS, false, true, map[string]bool{})
 	}
 	allNodes := s.store.List()
 	allGroups, _ := s.store.ListGroups()

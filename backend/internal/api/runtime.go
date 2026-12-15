@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/CRACKRAMMER/PrismRay/backend/internal/androidvpn"
 	authservice "github.com/CRACKRAMMER/PrismRay/backend/internal/auth"
@@ -487,14 +489,26 @@ func (s *Server) setAndroidSocketPaths(protectPath, ownerPath string) {
 	s.stateMu.Unlock()
 }
 
+func isUnixSocketListening(p string) bool {
+	if p == "" {
+		return false
+	}
+	if _, err := os.Stat(p); err != nil {
+		return false
+	}
+	conn, err := net.DialTimeout("unix", p, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func (s *Server) effectiveProtectPath() string {
 	s.stateMu.RLock()
 	p := strings.TrimSpace(s.protectPath)
 	s.stateMu.RUnlock()
-	if p == "" {
-		return ""
-	}
-	if _, err := os.Stat(p); err != nil {
+	if !isUnixSocketListening(p) {
 		return ""
 	}
 	return p
@@ -504,10 +518,7 @@ func (s *Server) effectiveOwnerPath() string {
 	s.stateMu.RLock()
 	p := strings.TrimSpace(s.ownerPath)
 	s.stateMu.RUnlock()
-	if p == "" {
-		return ""
-	}
-	if _, err := os.Stat(p); err != nil {
+	if !isUnixSocketListening(p) {
 		return ""
 	}
 	return p

@@ -533,6 +533,11 @@ export function RuleEditorModal({
       onCancel={(e) => {
         e.preventDefault();
         e.stopPropagation();
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         onClose();
       }}
       onClose={(e) => {

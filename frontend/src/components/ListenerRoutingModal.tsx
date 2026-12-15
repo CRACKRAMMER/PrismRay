@@ -161,6 +161,12 @@ export function ListenerRoutingModal({
         role="dialog"
         aria-modal="true"
         aria-label={tr("settings.listenerPolicyTitle")}
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
         onClick={(e) => {
           if (e.target === e.currentTarget) {
             e.preventDefault();

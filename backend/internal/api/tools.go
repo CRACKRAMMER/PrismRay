@@ -884,7 +884,8 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid backup format", http.StatusBadRequest)
 		return
 	}
-	if err := sbcfg.ValidateAllDetours(b.Nodes, nil); err != nil {
+	existingGroups, _ := s.store.ListGroups()
+	if err := sbcfg.ValidateAllDetours(b.Nodes, existingGroups); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

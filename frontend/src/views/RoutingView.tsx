@@ -28,7 +28,7 @@ import {
 import { isRoutingProfileEqual, isRuleSetReady } from "../lib/helpers.ts";
 import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 import { useAppStore } from "../store/appStore.ts";
-import { BottomSheetDialog, ContextInspector } from "../components/ContextInspector.tsx";
+import { BottomSheetDialog, ContextInspector, useIsMobile } from "../components/ContextInspector.tsx";
 import { DnsDiagnosticsCard } from "../components/DnsDiagnosticsCard.tsx";
 import { HelpTip } from "../components/HelpTip.tsx";
 import { PerAppProxyCard } from "../components/PerAppProxyCard.tsx";
@@ -251,8 +251,10 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   }, []);
 
   const isAndroid = androidBridge.available() || Boolean(status?.android_mode);
+  const isMobile = useIsMobile();
   const [presetsOpen, setPresetsOpen] = useState(false);
   const presetsMenuRef = useRef<HTMLDivElement>(null);
+  const holdOriginRef = useRef<{ x: number; y: number } | null>(null);
 
   const baselineProfile = useMemo<RoutingProfile>(() => {
     if (!routing) return DEFAULT_PROFILE;
@@ -309,7 +311,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   }, [routing, baselineProfile]);
 
   useEffect(() => {
-    if (!presetsOpen) return;
+    if (!presetsOpen || isMobile) return;
     const onPointerDown = (e: PointerEvent) => {
       if (presetsMenuRef.current && !presetsMenuRef.current.contains(e.target as Node)) {
         e.preventDefault();
@@ -327,7 +329,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [presetsOpen]);
+  }, [presetsOpen, isMobile]);
 
   const reorderRule = (fromIndex: number, toIndex: number) => {
     if (fromIndex === toIndex || toIndex < 0 || toIndex >= draft.custom_rules.length) return;
@@ -346,6 +348,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   reorderRuleRef.current = reorderRule;
 
   const clearHoldTimer = () => {
+    holdOriginRef.current = null;
     if (holdTimerRef.current !== null) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
@@ -402,9 +405,19 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     const target = e.target as HTMLElement;
     if (target.closest("button, input, select, [role='switch']")) return;
     if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+    holdOriginRef.current = { x: e.clientX, y: e.clientY };
     holdTimerRef.current = window.setTimeout(() => {
+      holdOriginRef.current = null;
       startDrag(idx);
     }, 200);
+  };
+
+  const handleRowPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const origin = holdOriginRef.current;
+    if (!origin || holdTimerRef.current === null) return;
+    if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) {
+      clearHoldTimer();
+    }
   };
 
   const updateRule = (index: number, patch: Partial<RoutingRule>) => {
@@ -1507,7 +1520,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                               id={`${idPrefix}-fakeip-v4`}
                               className="font-mono text-xs"
                               placeholder="198.18.0.0/15"
-                              value={draft.fake_ip_v4_range || "198.18.0.0/15"}
+                              value={draft.fake_ip_v4_range ?? "198.18.0.0/15"}
                               onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_v4_range: e.target.value }))}
                             />
                           </div>
@@ -1519,7 +1532,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                               id={`${idPrefix}-fakeip-v6`}
                               className="font-mono text-xs"
                               placeholder="fc00::/18"
-                              value={draft.fake_ip_v6_range || "fc00::/18"}
+                              value={draft.fake_ip_v6_range ?? "fc00::/18"}
                               onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_v6_range: e.target.value }))}
                             />
                           </div>
@@ -1681,7 +1694,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                 </div>
               ) : null}
               <BottomSheetDialog
-                open={presetsOpen && typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches}
+                open={presetsOpen && isMobile}
                 title={tr("routing.presetsBtn")}
                 onClose={() => setPresetsOpen(false)}
               >
@@ -1787,6 +1800,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                   <div
                     data-rule-row={idx}
                     onPointerDown={(e) => handleRowPointerDown(idx, e)}
+                    onPointerMove={handleRowPointerMove}
                     onPointerUp={clearHoldTimer}
                     onPointerCancel={clearHoldTimer}
                     onPointerLeave={clearHoldTimer}
@@ -1800,7 +1814,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                       }}
                       aria-label={`${tr("routing.dragHandle")} ${ruleLabel}`}
                       title={tr("routing.dragHandle")}
-                      className="inline-flex h-7 w-7 shrink-0 cursor-grab items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
+                      className="inline-flex h-7 w-7 shrink-0 touch-none cursor-grab items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
                     >
                       <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>

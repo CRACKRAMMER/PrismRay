@@ -136,18 +136,19 @@ const (
 
 // ProbeOptions configures node probing across TCP ping, real-connection URL delay, and throughput tests.
 type ProbeOptions struct {
-	Mode          string // "urltest" (default) | "ping" | "speed_down" | "speed" | "full"
-	TestURL       string
-	SpeedDownURL  string
-	SpeedUpURL    string
-	LocalDNS      string
-	AndroidMode   bool
-	ProtectPath   string
-	DefaultMark   uint32
-	Timeout       time.Duration
-	AllNodes      []*config.Node
-	AllGroups     []storage.Group
-	GroupDetourID string // Optional policy group DetourID applied to target nodes during sandbox probes
+	Mode             string // "urltest" (default) | "ping" | "speed_down" | "speed" | "full"
+	TestURL          string
+	SpeedDownURL     string
+	SpeedUpURL       string
+	LocalDNS         string
+	AndroidMode      bool
+	ProtectPath      string
+	AndroidNetIfPath string
+	DefaultMark      uint32
+	Timeout          time.Duration
+	AllNodes         []*config.Node
+	AllGroups        []storage.Group
+	GroupDetourID    string // Optional policy group DetourID applied to target nodes during sandbox probes
 }
 
 func expandDetourDependencies(targets []*config.Node, allNodes []*config.Node, allGroups []storage.Group, groupDetourID string) ([]*config.Node, []storage.Group) {
@@ -344,6 +345,35 @@ type Orchestrator struct {
 	tsLastError  string
 	tsUpdatedAt  time.Time
 	tsStatusPath string
+
+	androidSandboxOnce sync.Once
+	androidSandboxSem  chan struct{}
+}
+
+func (o *Orchestrator) acquireAndroidSandboxSlot(ctx context.Context) (func(), error) {
+	o.androidSandboxOnce.Do(func() {
+		o.androidSandboxSem = make(chan struct{}, 1)
+	})
+	select {
+	case o.androidSandboxSem <- struct{}{}:
+		return func() { <-o.androidSandboxSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func androidSandboxExtraEnv(androidMode bool, protectPath, androidNetIfPath string) []string {
+	if !androidMode {
+		return nil
+	}
+	var env []string
+	if p := strings.TrimSpace(protectPath); p != "" {
+		env = append(env, "PRISMRAY_PROTECT_PATH="+p)
+	}
+	if np := strings.TrimSpace(androidNetIfPath); np != "" {
+		env = append(env, "PRISMRAY_ANDROID_NETIF_PATH="+np)
+	}
+	return env
 }
 
 // SetCoreMemoryTuning overrides GOMEMLIMIT and GOGC for managed sing-box child processes.
@@ -981,6 +1011,9 @@ func (o *Orchestrator) applyLocked(ctx context.Context, in ApplyInput, allowRoll
 	o.appPackages = append([]string(nil), appPackages...)
 	o.clashAPIPort = in.ClashAPIPort
 	o.clashAPISecret = in.ClashAPISecret
+	if o.clash != nil && o.clash != clashClient {
+		o.clash.CloseIdleConnections()
+	}
 	o.clash = clashClient
 	o.coreCtrlAddr = coreCtrlAddr
 	o.coreCtrlToken = coreCtrlToken
@@ -1276,6 +1309,9 @@ func (o *Orchestrator) stopLocked() {
 	o.running = false
 	o.singBoxProc = nil
 	o.xrayProc = nil
+	if o.clash != nil {
+		o.clash.CloseIdleConnections()
+	}
 	o.clash = nil
 	o.topologyHash = ""
 	o.includedTags = map[string]bool{}
@@ -1812,7 +1848,7 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 			if end > len(filteredNodes) {
 				end = len(filteredNodes)
 			}
-			batch := o.probeSpeedBatch(ctx, sbBin, includeNaive, filteredNodes[start:end], opts.AllNodes, opts.AllGroups, groupDetourID, mode, testURL, speedDownURL, speedUpURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeout)
+			batch := o.probeSpeedBatch(ctx, sbBin, includeNaive, filteredNodes[start:end], opts.AllNodes, opts.AllGroups, groupDetourID, mode, testURL, speedDownURL, speedUpURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.AndroidNetIfPath, opts.DefaultMark, timeout)
 			for _, r := range batch {
 				if p, ok := pingMap[r.NodeID]; ok {
 					r.PingMS = p
@@ -1879,7 +1915,7 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			batch := o.probeInSingleSandbox(ctx, sbBin, includeNaive, sandboxNodes, opts.AllNodes, opts.AllGroups, groupDetourID, testURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeoutMS)
+			batch := o.probeInSingleSandbox(ctx, sbBin, includeNaive, sandboxNodes, opts.AllNodes, opts.AllGroups, groupDetourID, testURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.AndroidNetIfPath, opts.DefaultMark, timeoutMS)
 			for _, r := range batch {
 				record(r)
 			}
@@ -1915,6 +1951,7 @@ func (o *Orchestrator) probeSpeedBatch(
 	localDNS string,
 	androidMode bool,
 	protectPath string,
+	androidNetIfPath string,
 	defaultMark uint32,
 	timeout time.Duration,
 ) []ProbeResult {
@@ -1924,6 +1961,14 @@ func (o *Orchestrator) probeSpeedBatch(
 			out = append(out, ProbeResult{NodeID: n.ID, LatencyMS: -1, Mode: mode, Error: errMsg})
 		}
 		return out
+	}
+
+	if androidMode {
+		release, err := o.acquireAndroidSandboxSlot(ctx)
+		if err != nil {
+			return failAll(err.Error())
+		}
+		defer release()
 	}
 
 	tmpDir, err := o.makeTempDir("prismray-speed-*")
@@ -2049,13 +2094,15 @@ func (o *Orchestrator) probeSpeedBatch(
 		return failAll(err.Error())
 	}
 	var speedStderr stderrTail
-	sbProc, err := spawnRaw("sing-box-speed", sbBin, []string{"run", "-c", sbCfgPath}, speedStderr.Add)
+	sbExtraEnv := androidSandboxExtraEnv(androidMode, protectPath, androidNetIfPath)
+	sbProc, err := spawnCmdWithEnv("sing-box-speed", sbBin, []string{"run", "-c", sbCfgPath}, nil, sbExtraEnv, speedStderr.Add)
 	if err != nil {
 		return failAll(err.Error())
 	}
 	defer terminateAndWait(sbProc, 2*time.Second)
 
 	sandboxClash := clashapi.New(fmt.Sprintf("127.0.0.1:%d", clashPort), clashSecret)
+	defer sandboxClash.CloseIdleConnections()
 	if err := waitClashReady(ctx, sandboxClash, 5*time.Second, sbProc.doneCh); err != nil {
 		if detail := speedStderr.Summary(o.redactString); detail != "" {
 			return failAll(fmt.Sprintf("speed sandbox failed: %v (%s)", err, detail))
@@ -2207,6 +2254,7 @@ func (o *Orchestrator) probeInSingleSandbox(
 	localDNS string,
 	androidMode bool,
 	protectPath string,
+	androidNetIfPath string,
 	defaultMark uint32,
 	timeoutMS int,
 ) []ProbeResult {
@@ -2216,6 +2264,14 @@ func (o *Orchestrator) probeInSingleSandbox(
 			out = append(out, ProbeResult{NodeID: n.ID, LatencyMS: -1, Error: errMsg})
 		}
 		return out
+	}
+
+	if androidMode {
+		release, err := o.acquireAndroidSandboxSlot(ctx)
+		if err != nil {
+			return failAll(err.Error())
+		}
+		defer release()
 	}
 
 	tmpDir, err := o.makeTempDir("prismray-probe-*")
@@ -2321,13 +2377,15 @@ func (o *Orchestrator) probeInSingleSandbox(
 		return failAll(err.Error())
 	}
 	var probeStderr stderrTail
-	sbProc, err := spawnRaw("sing-box-probe", sbBin, []string{"run", "-c", sbCfgPath}, probeStderr.Add)
+	sbExtraEnv := androidSandboxExtraEnv(androidMode, protectPath, androidNetIfPath)
+	sbProc, err := spawnCmdWithEnv("sing-box-probe", sbBin, []string{"run", "-c", sbCfgPath}, nil, sbExtraEnv, probeStderr.Add)
 	if err != nil {
 		return failAll(err.Error())
 	}
 	defer terminateAndWait(sbProc, 2*time.Second)
 
 	sandboxClash := clashapi.New(fmt.Sprintf("127.0.0.1:%d", clashPort), clashSecret)
+	defer sandboxClash.CloseIdleConnections()
 	if err := waitClashReady(ctx, sandboxClash, 5*time.Second, sbProc.doneCh); err != nil {
 		if detail := probeStderr.Summary(o.redactString); detail != "" {
 			return failAll(fmt.Sprintf("probe sing-box failed: %v (%s)", err, detail))
@@ -2579,6 +2637,9 @@ func (o *Orchestrator) watchExit(proc *managedProc, core string) {
 				o.running = false
 				o.singBoxProc = nil
 				o.tunEnabled = false
+				if o.clash != nil {
+					o.clash.CloseIdleConnections()
+				}
 				o.clash = nil
 			} else {
 				o.xrayProc = nil
@@ -2664,7 +2725,7 @@ func buildSudoKillScript(sig string, pid int, cfgPath string) string {
 		cfgEnv = "PRISMRAY_KILL_CFG=" + shellSingleQuote(trimmed) + " "
 	}
 	return fmt.Sprintf(
-		`self=$$; pids=$(%sps -eo pid=,ppid=,pgid=,args= 2>/dev/null | awk -v root=%d -v self="$self" -v gopid=%d '`+
+		`self=$$; pids=$(ps -eo pid=,ppid=,pgid=,args= 2>/dev/null | %sawk -v root=%d -v self="$self" -v gopid=%d '`+
 			`{ p=$1+0; pp=$2+0; pg=$3+0; if (p<=1) next; ppid[p]=pp; pgid[p]=pg; args[p]=$0; all[++n]=p; if (root>1 && pg==root && p!=root) seed[p]=1; } `+
 			`END { `+
 			`my_sudo=ppid[self]; `+

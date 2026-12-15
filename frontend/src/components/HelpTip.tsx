@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { CircleAlert } from "lucide-react";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 
 let hintFallbackInstalled = false;
 
@@ -183,6 +184,11 @@ export function HelpTip({
     const onDocPointerDown = (e: PointerEvent) => {
       const t = e.target as Node | null;
       if (t && (triggerRef.current?.contains(t) || popRef.current?.contains(t))) return;
+      if (pinnedRef.current || e.pointerType !== "mouse") {
+        e.preventDefault();
+        e.stopPropagation();
+        swallowNextClickAfterDismiss(e.clientX, e.clientY);
+      }
       closePopover();
     };
     window.addEventListener("scroll", onScrollOrResize, true);

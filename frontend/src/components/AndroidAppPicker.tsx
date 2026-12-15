@@ -491,6 +491,7 @@ export function AndroidAppPicker({
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            onClear={() => setSearch("")}
             placeholder={tr("routing.perAppSearchPlaceholder")}
             className="pl-8"
           />
@@ -645,7 +646,19 @@ export function AndroidAppPicker({
           </button>
           {manualOpen ? (
             <div className="space-y-1.5 border-t border-border px-3 py-2.5">
-              <p className="text-[11px] text-muted-foreground">{tr("routing.perAppManualHint")}</p>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] text-muted-foreground">{tr("routing.perAppManualHint")}</p>
+                {packages.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={clearAll}
+                    className="keep-icon-size inline-flex h-6 min-h-0 shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <span>{tr("routing.perAppClearAll")}</span>
+                  </button>
+                ) : null}
+              </div>
               <textarea
                 rows={3}
                 className="w-full min-h-[4.5rem] rounded-[6px] border border-input bg-background px-2.5 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground"

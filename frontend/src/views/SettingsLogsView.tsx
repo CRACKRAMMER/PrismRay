@@ -4482,7 +4482,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           type="text"
                           className="font-mono text-xs"
                           disabled={!isWebRuntime}
-                          value={settingsDraft.server.host || "127.0.0.1"}
+                          placeholder="127.0.0.1"
+                          value={settingsDraft.server.host ?? "127.0.0.1"}
                           onChange={(e) =>
                             setSettingsDraft((s) =>
                               s ? { ...s, server: { ...s.server, host: e.target.value } } : s,
@@ -4661,7 +4662,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
             </div>
             <Input
               aria-label={tr("settings.filterLogsPlaceholder")}
-              className="h-8 min-h-0 min-w-0 flex-1 sm:max-w-52 text-xs"
+              className="h-8 min-h-0 min-w-0 basis-full sm:basis-auto sm:flex-1 sm:max-w-52 text-xs"
               placeholder={tr("settings.filterLogsPlaceholder")}
               value={logSearch}
               onChange={(e) => setLogSearch(e.target.value)}

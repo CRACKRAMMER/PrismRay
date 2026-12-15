@@ -13,13 +13,15 @@ import (
 // protectFD sends a socket file descriptor to Kotlin ProxyVpnService's protect.sock via SCM_RIGHTS
 // so Android VpnService.protect(fd) exempts Tailscale's WireGuard/DERP sockets from tun0 routing loops.
 func protectFD(socketPath string, fd int) error {
-	addr, err := net.ResolveUnixAddr("unix", socketPath)
-	if err != nil {
-		return fmt.Errorf("resolve protect socket: %w", err)
-	}
-	conn, err := net.DialUnix("unix", nil, addr)
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	rawConn, err := dialer.Dial("unix", socketPath)
 	if err != nil {
 		return fmt.Errorf("dial protect socket: %w", err)
+	}
+	conn, ok := rawConn.(*net.UnixConn)
+	if !ok {
+		_ = rawConn.Close()
+		return fmt.Errorf("unexpected protect socket type %T", rawConn)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))

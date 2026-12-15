@@ -3,11 +3,14 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -567,5 +570,76 @@ func TestPriorityRuleSpeedDownAndUpstreamDetourPreProbe(t *testing.T) {
 	}
 	if r := s.store.Get("relay-1"); r == nil || r.Latency != -1 {
 		t.Fatalf("expected upstream relay-1 to have been probed and persisted (latency=-1), got %+v", r)
+	}
+}
+
+func TestEffectiveProtectPathActiveDialAndRestoreWithExistingGroups(t *testing.T) {
+	s := testServer(t, "/bin/true")
+
+	// 1. Stale regular/non-listening file must be rejected by effectiveProtectPath.
+	stalePath := filepath.Join(t.TempDir(), "stale-protect.sock")
+	if err := os.WriteFile(stalePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.setAndroidSocketPaths(stalePath, "")
+	if got := s.effectiveProtectPath(); got != "" {
+		t.Fatalf("expected stale non-listening protect.sock to be rejected, got %q", got)
+	}
+
+	// 2. Live listening Unix socket must be accepted by effectiveProtectPath.
+	livePath := filepath.Join(t.TempDir(), "live-protect.sock")
+	ln, err := net.Listen("unix", livePath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	s.setAndroidSocketPaths(livePath, "")
+	if got := s.effectiveProtectPath(); got != livePath {
+		t.Fatalf("expected live protect.sock %q to be accepted, got %q", livePath, got)
+	}
+
+	// 3. handleRestore must validate node DetourID against existing policy groups (not nil).
+	if err := s.store.Add(&config.Node{
+		ID:       "n-relay",
+		Name:     "Relay",
+		Protocol: config.ProtocolSocks,
+		Address:  "198.51.100.1",
+		Port:     1080,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveGroup(storage.Group{
+		ID:       "grp-relay",
+		Name:     "RelayGroup",
+		Strategy: "selector",
+		NodeIDs:  []string{"n-relay"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"version": 4,
+		"nodes": []*config.Node{
+			{ID: "n-relay", Name: "Relay", Protocol: config.ProtocolSocks, Address: "198.51.100.1", Port: 1080},
+			{ID: "n-land", Name: "Land", Protocol: config.ProtocolSocks, Address: "198.51.100.2", Port: 1080, DetourID: "grp-relay"},
+		},
+		"listeners": []*config.ListenConfig{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/restore", bytes.NewReader(payload))
+	rec := httptest.NewRecorder()
+	s.handleRestore(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected handleRestore with group detour to succeed, got HTTP %d: %s", rec.Code, rec.Body.String())
 	}
 }

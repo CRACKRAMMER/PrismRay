@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 
 let hoverHintFallbackInstalled = false;
 
@@ -191,6 +192,11 @@ export function HoverPopover({
     const onDocDown = (e: PointerEvent) => {
       const t = e.target as Node | null;
       if (t && (triggerRef.current?.contains(t) || popRef.current?.contains(t))) return;
+      if (pinnedRef.current || e.pointerType !== "mouse") {
+        e.preventDefault();
+        e.stopPropagation();
+        swallowNextClickAfterDismiss(e.clientX, e.clientY);
+      }
       closePopover();
     };
     window.addEventListener("scroll", onReposition, true);
