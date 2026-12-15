@@ -243,13 +243,15 @@ func resolveRouterMemTuning(cfg RouterTProxyConfig) resolvedRouterMemTuning {
 		case memMB > 0 && memMB < 192:
 			srv, core, gc = "16MiB", "24MiB", 30
 		case memMB > 0 && memMB < 384:
-			srv, core, gc = "24MiB", "40MiB", 45
-		case memMB > 0 && memMB < 768:
+			srv, core, gc = "20MiB", "36MiB", 40
+		case memMB > 0 && memMB < 640:
+			srv, core, gc = "24MiB", "48MiB", 50
+		case memMB > 0 && memMB < 1024:
 			srv, core, gc = "32MiB", "64MiB", 60
-		case memMB >= 768:
+		case memMB >= 1024:
 			srv, core, gc = "48MiB", "96MiB", 80
 		default:
-			srv, core, gc = "24MiB", "40MiB", 45
+			srv, core, gc = "24MiB", "48MiB", 50
 		}
 	}
 	return resolvedRouterMemTuning{

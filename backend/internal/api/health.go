@@ -59,6 +59,8 @@ func normalizeProbeMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "ping", "tcp":
 		return "ping"
+	case "speed_down", "download":
+		return "speed_down"
 	case "speed", "bandwidth":
 		return "speed"
 	case "full", "all":
@@ -77,6 +79,19 @@ func (s *Server) probeNodesAndPersist(
 	speedUpURL string,
 	timeout time.Duration,
 ) ([]orchestrator.ProbeResult, map[string]orchestrator.ProbeResult) {
+	return s.probeNodesAndPersistWithGroupDetour(ctx, targets, mode, testURL, speedDownURL, speedUpURL, timeout, "")
+}
+
+func (s *Server) probeNodesAndPersistWithGroupDetour(
+	ctx context.Context,
+	targets []*config.Node,
+	mode string,
+	testURL string,
+	speedDownURL string,
+	speedUpURL string,
+	timeout time.Duration,
+	groupDetourID string,
+) ([]orchestrator.ProbeResult, map[string]orchestrator.ProbeResult) {
 	normMode := normalizeProbeMode(mode)
 	var allNodes []*config.Node
 	var allGroups []storage.Group
@@ -86,17 +101,18 @@ func (s *Server) probeNodesAndPersist(
 	}
 	localDNS, androidMode, protectPath, defaultMark := s.probeEnvOptions()
 	rawResults := s.ensureOrchestrator().ProbeNodesWithOptions(ctx, targets, orchestrator.ProbeOptions{
-		Mode:         normMode,
-		TestURL:      testURL,
-		SpeedDownURL: speedDownURL,
-		SpeedUpURL:   speedUpURL,
-		LocalDNS:     localDNS,
-		AndroidMode:  androidMode,
-		ProtectPath:  protectPath,
-		DefaultMark:  defaultMark,
-		Timeout:      timeout,
-		AllNodes:     allNodes,
-		AllGroups:    allGroups,
+		Mode:          normMode,
+		TestURL:       testURL,
+		SpeedDownURL:  speedDownURL,
+		SpeedUpURL:    speedUpURL,
+		LocalDNS:      localDNS,
+		AndroidMode:   androidMode,
+		ProtectPath:   protectPath,
+		DefaultMark:   defaultMark,
+		Timeout:       timeout,
+		AllNodes:      allNodes,
+		AllGroups:     allGroups,
+		GroupDetourID: strings.TrimSpace(groupDetourID),
 	})
 	ordered := make([]orchestrator.ProbeResult, 0, len(targets))
 	batchUpdates := make([]storage.NodeProbeMetricUpdate, 0, len(targets))
@@ -115,6 +131,14 @@ func (s *Server) probeNodesAndPersist(
 					v = -1
 				}
 				pingPtr = &v
+			case "speed_down":
+				lv := int(res.LatencyMS)
+				if res.Error != "" || lv < 0 {
+					lv = -1
+				}
+				dv := res.DownSpeedMbps
+				latPtr = &lv
+				downPtr = &dv
 			case "speed":
 				if res.DownSpeedMbps > 0 || res.Error == "" {
 					v := res.DownSpeedMbps
@@ -231,13 +255,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		upURL = hs.SpeedUpURL
 	}
 	mode := normalizeProbeMode(req.Mode)
+	if mode != "ping" {
+		probeHS := hs
+		probeHS.URL = cleanURL
+		probeHS.SpeedDownURL = downURL
+		probeHS.SpeedUpURL = upURL
+		s.probeUpstreamDetourGroupsFull(r.Context(), n.ID, "", probeHS, true, map[string]bool{})
+	}
 	allNodes := s.store.List()
 	allGroups, _ := s.store.ListGroups()
-	if mode == "urltest" && s.ensureOrchestrator().Status().Running {
-		if clash := s.ensureOrchestrator().ClashClient(); clash != nil {
-			s.probeUpstreamDetourGroups(r.Context(), n.ID, "", cleanURL, hs, clash.ProbeDelay, clash.ProbeGroupDelay)
-		}
-	}
 	hops := detourChainHopsForNode(n.ID, "", allNodes, allGroups)
 	probeTimeout := time.Duration(computeProbeTimeoutMS(hs.ConnectTimeoutSeconds, hops)) * time.Millisecond
 	if probeTimeout < 10*time.Second {

@@ -33,15 +33,15 @@ type HealthSettings struct {
 	ConnectTimeoutSeconds int    `json:"connect_timeout_seconds"`
 	ToleranceMS           int    `json:"tolerance_ms"`
 	HighLatencyMS         int    `json:"high_latency_ms"`
-	PriorityRule          string `json:"priority_rule"` // "latency_first" | "speed_first" | "hybrid_score"
+	PriorityRule          string `json:"priority_rule"` // "latency_first" | "speed_first"
 	Failover              bool   `json:"failover"`
 	Recover               bool   `json:"recover"`
 }
 
 func normalizePriorityRule(raw string) string {
 	switch stringsTrim(raw) {
-	case "speed_first", "hybrid_score", "latency_first":
-		return stringsTrim(raw)
+	case "speed_first":
+		return "speed_first"
 	default:
 		return "latency_first"
 	}

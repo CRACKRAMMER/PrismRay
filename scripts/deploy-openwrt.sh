@@ -258,8 +258,10 @@ resolve_mem_tuning() {
 			if [ "\${mem_mb}" -lt 192 ]; then
 				auto_srv="16MiB"; auto_core="24MiB"; auto_gc="30"
 			elif [ "\${mem_mb}" -lt 384 ]; then
-				auto_srv="24MiB"; auto_core="40MiB"; auto_gc="45"
-			elif [ "\${mem_mb}" -lt 768 ]; then
+				auto_srv="20MiB"; auto_core="36MiB"; auto_gc="40"
+			elif [ "\${mem_mb}" -lt 640 ]; then
+				auto_srv="24MiB"; auto_core="48MiB"; auto_gc="50"
+			elif [ "\${mem_mb}" -lt 1024 ]; then
 				auto_srv="32MiB"; auto_core="64MiB"; auto_gc="60"
 			else
 				auto_srv="48MiB"; auto_core="96MiB"; auto_gc="80"

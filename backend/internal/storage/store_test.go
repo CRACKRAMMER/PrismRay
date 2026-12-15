@@ -157,8 +157,8 @@ func TestLoadBalanceGroupPriorityRuleAutoFailoverAndReorder(t *testing.T) {
 	if len(list) != 3 || list[0].ID != "g-false" || list[1].ID != "g-nil" || list[2].ID != "g-true" {
 		t.Fatalf("unexpected persisted group order: %+v", list)
 	}
-	if list[0].AutoFailover == nil || *list[0].AutoFailover != false || list[0].PriorityRule != "hybrid_score" {
-		t.Fatalf("g-false roundtrip mismatch: %+v", list[0])
+	if list[0].AutoFailover == nil || *list[0].AutoFailover != false || list[0].PriorityRule != "latency_first" {
+		t.Fatalf("g-false roundtrip mismatch (legacy hybrid_score should normalize to latency_first): %+v", list[0])
 	}
 	if list[1].Strategy != "loadbalance" || list[1].AutoFailover != nil || list[1].PriorityRule != "" {
 		t.Fatalf("g-nil roundtrip mismatch: %+v", list[1])

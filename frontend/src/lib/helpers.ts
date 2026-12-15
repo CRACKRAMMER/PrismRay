@@ -417,6 +417,7 @@ export interface RoutingProfileLike {
   allow_lan_broadcast?: boolean;
   bypass_cn: boolean;
   bypass_proxy_nodes?: boolean;
+  bypass_proxy_nodes_auto_reload?: boolean;
   bypass_system_tailscale?: boolean;
   disable_ipv6?: boolean;
   local_dns: string;
@@ -491,6 +492,7 @@ export function isRoutingProfileEqual(a: RoutingProfileLike, b: RoutingProfileLi
       allow_lan_broadcast: Boolean(p.bypass_lan && p.allow_lan_broadcast),
       bypass_cn: strategy === "whitelist",
       bypass_proxy_nodes: Boolean(p.bypass_proxy_nodes),
+      bypass_proxy_nodes_auto_reload: Boolean(p.bypass_proxy_nodes && p.bypass_proxy_nodes_auto_reload),
       bypass_system_tailscale: p.bypass_system_tailscale ?? true,
       disable_ipv6:
         p.disable_ipv6 ??

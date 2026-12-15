@@ -754,6 +754,9 @@ func (s *Server) reconcileRuntimeWithOptions(ctx context.Context, activeNodeID, 
 	s.activePinnedNIC = effectiveDefaultInterface
 	s.activeNetTopologyFP = netTopologyFP
 	s.stateMu.Unlock()
+	if routing.BypassProxyNodes {
+		s.recordCompiledProxyNodeIPs(resolvedNodeIPs)
+	}
 	if enableTUN && st.Running && st.TUNEnabled && !androidMode && routing.HijackDNSEnabled() {
 		switch runtime.GOOS {
 		case "linux":

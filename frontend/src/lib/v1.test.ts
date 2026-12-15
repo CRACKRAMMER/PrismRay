@@ -246,6 +246,20 @@ describe("v1.0.0 frontend modules", () => {
       false,
     );
     assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, bypass_proxy_nodes: true }), false);
+    assert.equal(
+      isRoutingProfileEqual(
+        { ...baseProfile, bypass_proxy_nodes: true, bypass_proxy_nodes_auto_reload: false },
+        { ...baseProfile, bypass_proxy_nodes: true, bypass_proxy_nodes_auto_reload: true },
+      ),
+      false,
+    );
+    assert.equal(
+      isRoutingProfileEqual(
+        { ...baseProfile, bypass_proxy_nodes: false, bypass_proxy_nodes_auto_reload: true },
+        { ...baseProfile, bypass_proxy_nodes: false, bypass_proxy_nodes_auto_reload: false },
+      ),
+      true,
+    );
     assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, pre_resolve_ipv4: true }), false);
     assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, outage_policy: "direct_fallback" }), false);
     assert.equal(isRoutingProfileEqual(baseProfile, { ...baseProfile, webrtc_exempt_p2p: true }), false);

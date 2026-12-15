@@ -34,8 +34,9 @@ func TestRouterMemTuningAutoTieringAndValidation(t *testing.T) {
 		wantGC   int
 	}{
 		{memMB: 128, wantSrv: "16MiB", wantCore: "24MiB", wantGC: 30},
-		{memMB: 256, wantSrv: "24MiB", wantCore: "40MiB", wantGC: 45},
-		{memMB: 512, wantSrv: "32MiB", wantCore: "64MiB", wantGC: 60},
+		{memMB: 256, wantSrv: "20MiB", wantCore: "36MiB", wantGC: 40},
+		{memMB: 481, wantSrv: "24MiB", wantCore: "48MiB", wantGC: 50},
+		{memMB: 768, wantSrv: "32MiB", wantCore: "64MiB", wantGC: 60},
 		{memMB: 1024, wantSrv: "48MiB", wantCore: "96MiB", wantGC: 80},
 	}
 	for _, tc := range cases {
@@ -433,5 +434,138 @@ func TestManualProbeRecoverClearsOutageState(t *testing.T) {
 	opts := orchestrator.ProbeOptions{DefaultMark: 0xff}
 	if opts.DefaultMark != 0xff {
 		t.Fatalf("unexpected DefaultMark: %v", opts.DefaultMark)
+	}
+}
+
+func TestShouldReloadForProxyNodeBypassChange(t *testing.T) {
+	nodes := []*config.Node{
+		{ID: "ddns-node", Name: "SelfDDNS", Address: "home.example.com", Port: 443},
+		{ID: "sub-node", SubID: "sub-1", Name: "SubNode", Address: "edge.example.net", Port: 443},
+		{ID: "cdn-node", Name: "CDNNode", Address: "cdn.example.org", Port: 443},
+	}
+	compiled := map[string]map[string]bool{
+		"ddns-node": {"198.51.100.1": true, "198.51.100.2": true},
+		"sub-node":  {"198.51.100.10": true},
+		"cdn-node": {
+			"203.0.113.1": true, "203.0.113.2": true, "203.0.113.3": true,
+			"203.0.113.4": true, "203.0.113.5": true, "203.0.113.6": true,
+		},
+	}
+
+	// 1. Old IP aging out of rolling window must NOT trigger a cold restart.
+	if shouldReloadForProxyNodeBypassChange(compiled, map[string][]string{
+		"ddns-node": {"198.51.100.1"},
+	}, nodes) {
+		t.Fatal("expected rolling-window IP expiration not to trigger reload")
+	}
+
+	// 2. Subscription nodes must NOT trigger background cold restarts even on IP rotation.
+	if shouldReloadForProxyNodeBypassChange(compiled, map[string][]string{
+		"sub-node": {"198.51.100.10", "198.51.100.11"},
+	}, nodes) {
+		t.Fatal("expected subscription node IP rotation not to trigger reload")
+	}
+
+	// 3. High-cardinality CDN/Anycast rotation must NOT trigger a cold restart.
+	if shouldReloadForProxyNodeBypassChange(compiled, map[string][]string{
+		"cdn-node": {"203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "203.0.113.5", "203.0.113.6", "203.0.113.7"},
+	}, nodes) {
+		t.Fatal("expected high-cardinality CDN rotating pool not to trigger reload")
+	}
+
+	// 4. Genuine low-cardinality self-hosted DDNS IP change DOES trigger a reload.
+	if !shouldReloadForProxyNodeBypassChange(compiled, map[string][]string{
+		"ddns-node": {"198.51.100.1", "198.51.100.2", "198.51.100.99"},
+	}, nodes) {
+		t.Fatal("expected low-cardinality self-hosted DDNS new IP to trigger reload")
+	}
+
+	// 5. recordCompiledProxyNodeIPs initializes lastNodeIPRefresh to prevent 30s post-boot double restart.
+	s := newDesktopTestServer(t)
+	s.recordCompiledProxyNodeIPs(map[string][]string{"ddns-node": {"198.51.100.1"}})
+	s.nodeIPCacheMu.RLock()
+	refreshedAt := s.lastNodeIPRefresh
+	s.nodeIPCacheMu.RUnlock()
+	if refreshedAt.IsZero() {
+		t.Fatal("expected recordCompiledProxyNodeIPs to initialize lastNodeIPRefresh")
+	}
+}
+
+func TestPriorityRuleSpeedDownAndUpstreamDetourPreProbe(t *testing.T) {
+	// 1. Legacy hybrid_score normalizes to latency_first; speed_down mode is recognized and auto-selected for speed_first.
+	if got := normalizePriorityRule("hybrid_score"); got != "latency_first" {
+		t.Fatalf("expected legacy hybrid_score -> latency_first, got %q", got)
+	}
+	if got := normalizePriorityRule("speed_first"); got != "speed_first" {
+		t.Fatalf("expected speed_first, got %q", got)
+	}
+	if got := normalizeProbeMode("speed_down"); got != "speed_down" {
+		t.Fatalf("expected speed_down probe mode, got %q", got)
+	}
+	if got := resolveEffectiveGroupProbeMode("", "speed_first", true); got != "speed_down" {
+		t.Fatalf("expected manual speed_first group probe to default to speed_down, got %q", got)
+	}
+	if got := resolveEffectiveGroupProbeMode("auto", "latency_first", true); got != "urltest" {
+		t.Fatalf("expected latency_first group probe to default to urltest, got %q", got)
+	}
+
+	// 2. speed_first ranking prefers higher fresh DownSpeedMbps over lower latency, and does not leak stale node Mbps.
+	fastDown := &config.Node{ID: "n-fast", Latency: 180, DownSpeedMbps: 5}
+	lowLatStale := &config.Node{ID: "n-lowlat", Latency: 40, DownSpeedMbps: 250}
+	resFast := orchestrator.ProbeResult{NodeID: "n-fast", Mode: "speed_down", LatencyMS: 180, DownSpeedMbps: 120}
+	resSlow := orchestrator.ProbeResult{NodeID: "n-lowlat", Mode: "speed_down", LatencyMS: 40, DownSpeedMbps: 15}
+	if !groupPriorityBetter(fastDown, lowLatStale, resFast, resSlow, true, true, "speed_down", "speed_first") {
+		t.Fatal("expected speed_first to rank higher fresh download speed ahead of lower latency")
+	}
+	resZero := orchestrator.ProbeResult{NodeID: "n-lowlat", Mode: "speed_down", LatencyMS: 40, DownSpeedMbps: 0}
+	if !groupPriorityBetter(fastDown, lowLatStale, resFast, resZero, true, true, "speed_down", "speed_first") {
+		t.Fatal("expected fresh speed_down result of 0 Mbps not to fall back to stale 250 Mbps")
+	}
+
+	// 3. Probing a downstream group with DetourID pre-probes its upstream detour group first (and persists upstream selection).
+	sbBin := resolveRealSingBox(t)
+	s := testServer(t, sbBin)
+	// Start an unreachable/closed port vs local open TCP listener? Use two unreachable socks nodes on relay,
+	// or one valid SOCKS5? Even with ping/urltest against local ports, verify upstream group order/selection updates before downstream finishes.
+	nRelay := &config.Node{ID: "relay-1", Name: "Relay1", Protocol: config.ProtocolSocks, Address: "127.0.0.1", Port: 1}
+	nLand := &config.Node{ID: "land-1", Name: "Land1", Protocol: config.ProtocolSocks, Address: "127.0.0.1", Port: 2}
+	if err := s.store.Add(nRelay); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.Add(nLand); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveGroup(storage.Group{
+		ID:       "g-relay",
+		Name:     "Relay",
+		Strategy: "selector",
+		NodeIDs:  []string{"relay-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SaveGroup(storage.Group{
+		ID:       "g-land",
+		Name:     "Landing",
+		Strategy: "selector",
+		NodeIDs:  []string{"land-1"},
+		DetourID: "g-relay",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hs, _ := s.healthSettings()
+	hs.ConnectTimeoutSeconds = 2
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	// Confirm probeAndReorderGroup on g-land visits and probes g-relay first (marking relay-1 latency=-1 in store).
+	visited := map[string]bool{}
+	_, _, _, err := s.probeAndReorderGroupWithVisited(ctx, "g-land", "urltest", "", hs, true, visited)
+	if err != nil {
+		t.Fatalf("probeAndReorderGroupWithVisited(g-land) failed: %v", err)
+	}
+	if !visited["g-relay"] || !visited["g-land"] {
+		t.Fatalf("expected both g-relay and g-land to be probed in order, visited=%+v", visited)
+	}
+	if r := s.store.Get("relay-1"); r == nil || r.Latency != -1 {
+		t.Fatalf("expected upstream relay-1 to have been probed and persisted (latency=-1), got %+v", r)
 	}
 }

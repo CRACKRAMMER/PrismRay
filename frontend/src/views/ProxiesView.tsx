@@ -186,8 +186,8 @@ export function ProxiesView() {
   const [sortStatus, setSortStatus] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [probingBatch, setProbingBatch] = useState(false);
-  const [probingId, setProbingId] = useState<string | null>(null);
-  const [probingGroupId, setProbingGroupId] = useState<string | null>(null);
+  const [probingNodeIds, setProbingNodeIds] = useState<Set<string>>(() => new Set());
+  const [probingGroupIds, setProbingGroupIds] = useState<Set<string>>(() => new Set());
 
   const [savingTabs, setSavingTabs] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -418,6 +418,7 @@ export function ProxiesView() {
       case "ping":
         return tr("proxies.probeModePing");
       case "speed":
+      case "speed_down":
         return tr("proxies.probeModeSpeed");
       case "full":
         return tr("proxies.probeModeFull");
@@ -467,27 +468,46 @@ export function ProxiesView() {
   };
 
   const handleProbeSingle = async (id: string) => {
-    setProbingId(id);
+    setProbingNodeIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
     try {
       await api.probeNode(id, { mode: probeMode });
       await refreshAll();
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
-      setProbingId(null);
+      setProbingNodeIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
   const handleProbeGroup = async (group: GroupConfig) => {
-    setProbingGroupId(group.id);
+    setProbingGroupIds((prev) => {
+      const next = new Set(prev);
+      next.add(group.id);
+      return next;
+    });
     try {
-      await api.probeGroup(group.id, { mode: probeMode === "ping" ? "ping" : "urltest" });
+      const effectiveRule = group.priority_rule || healthSettings?.priority_rule || "latency_first";
+      const groupProbeMode: ProbeMode =
+        effectiveRule === "speed_first" ? "speed_down" : probeMode === "ping" ? "ping" : "urltest";
+      await api.probeGroup(group.id, { mode: groupProbeMode });
       await refreshAll();
       notify(tr("proxies.groupProbed", { name: group.name }));
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
-      setProbingGroupId(null);
+      setProbingGroupIds((prev) => {
+        const next = new Set(prev);
+        next.delete(group.id);
+        return next;
+      });
     }
   };
 
@@ -879,14 +899,14 @@ export function ProxiesView() {
       { value: strat === "failover" ? 1 : strat === "loadbalance" ? 10 : 5, unit: "m" },
     );
     const parsedTol = splitMilliseconds(
-      g.tolerance_ms || (strat === "failover" ? 1000 : 50),
+      g.tolerance_ms || (strat === "failover" ? 150 : 50),
       ["ms", "s", "m"],
       "ms",
     );
     setEditingGroupId(g.id);
     setGroupName(g.name);
     setGroupStrategy(strat);
-    setGroupPriorityRule(g.priority_rule || "");
+    setGroupPriorityRule(g.priority_rule === "speed_first" || g.priority_rule === "latency_first" ? g.priority_rule : "");
     setGroupAutoFailover(
       strat === "selector"
         ? g.auto_failover === true
@@ -978,7 +998,7 @@ export function ProxiesView() {
         load_balance_shards: serializedLBShards,
         detour_id: groupDetourId.trim(),
         interval: needsHealthTiming ? serializedInterval : "",
-        tolerance_ms: needsHealthTiming ? serializedToleranceMs || 50 : 0,
+        tolerance_ms: needsHealthTiming ? serializedToleranceMs || (groupStrategy === "failover" ? 150 : 50) : 0,
         sort_order: groupSortOrder,
         node_ids: groupNodeIds,
       };
@@ -1305,12 +1325,12 @@ export function ProxiesView() {
         <button
           type="button"
           onClick={() => void handleProbeSingle(n.id)}
-          disabled={probingId === n.id}
+          disabled={probingNodeIds.has(n.id)}
           title={tr("proxies.metricUrl")}
           aria-label={`Probe ${displayName}`}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-muted hover:text-foreground disabled:opacity-50"
         >
-          <Gauge className={`h-3.5 w-3.5 ${probingId === n.id ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
+          <Gauge className={`h-3.5 w-3.5 ${probingNodeIds.has(n.id) ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
         </button>
 
         <button
@@ -1357,7 +1377,6 @@ export function ProxiesView() {
 
   const globalRuleLabel = (rule?: string) => {
     if (rule === "speed_first") return tr("settings.ruleSpeedFirst");
-    if (rule === "hybrid_score") return tr("settings.ruleHybridScore");
     return tr("settings.ruleLatencyFirst");
   };
   const globalFailoverStateLabel = healthSettings?.failover
@@ -1531,13 +1550,13 @@ export function ProxiesView() {
                         ) : null}
                         <button
                           type="button"
-                          disabled={probingGroupId === g.id}
+                          disabled={probingGroupIds.has(g.id)}
                           onClick={() => void handleProbeGroup(g)}
                           title={tr("proxies.probeGroupBtn")}
                           aria-label={`${tr("proxies.probeGroupBtn")} ${g.name}`}
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-muted hover:text-foreground disabled:opacity-50"
                         >
-                          <Gauge className={`h-3.5 w-3.5 ${probingGroupId === g.id ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
+                          <Gauge className={`h-3.5 w-3.5 ${probingGroupIds.has(g.id) ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
                         </button>
                         {(() => {
                           const groupActive = isProxyRunning && status?.active_group_id === g.id;
@@ -2558,7 +2577,7 @@ export function ProxiesView() {
         isActive={Boolean(contextMenu && isProxyRunning && !status?.active_group_id && status?.active_node_id === contextMenu.node.id)}
         isSelected={Boolean(contextMenu && selectedSet.has(contextMenu.node.id))}
         selectedCount={selectedValidIds.length}
-        probing={Boolean(contextMenu && probingId === contextMenu.node.id)}
+        probing={Boolean(contextMenu && probingNodeIds.has(contextMenu.node.id))}
         onClose={() => setContextMenu(null)}
         onToggleConnect={(id) => {
           const active = isProxyRunning && !status?.active_group_id && status?.active_node_id === id;
@@ -2753,7 +2772,6 @@ export function ProxiesView() {
                     </option>
                     <option value="latency_first">{tr("settings.ruleLatencyFirst")}</option>
                     <option value="speed_first">{tr("settings.ruleSpeedFirst")}</option>
-                    <option value="hybrid_score">{tr("settings.ruleHybridScore")}</option>
                   </Select>
                 </div>
                 {groupStrategy === "selector" ? (
@@ -2930,10 +2948,10 @@ export function ProxiesView() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={probingId === inspectedNode.id}
+                  disabled={probingNodeIds.has(inspectedNode.id)}
                   onClick={() => void handleProbeSingle(inspectedNode.id)}
                 >
-                  <Gauge className={`mr-1 h-3.5 w-3.5 ${probingId === inspectedNode.id ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
+                  <Gauge className={`mr-1 h-3.5 w-3.5 ${probingNodeIds.has(inspectedNode.id) ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
                   {probeModeLabel(probeMode)}
                 </Button>
                 <Button

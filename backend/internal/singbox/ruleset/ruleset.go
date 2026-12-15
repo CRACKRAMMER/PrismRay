@@ -119,35 +119,36 @@ func IsGooglePlayAllowlistDomain(domain string) bool {
 
 // RoutingProfile holds v1.0 routing, DNS preset, FakeIP, WebRTC, and Android per-app settings.
 type RoutingProfile struct {
-	Mode                  string        `json:"mode"`                            // "rule" | "global" | "direct"
-	RuleStrategy          string        `json:"rule_strategy,omitempty"`         // "whitelist" | "blacklist" | "custom"
-	BlacklistRuleSet      string        `json:"blacklist_rule_set,omitempty"`    // "not_cn" | "gfw"
-	CustomFinalOutbound   string        `json:"custom_final_outbound,omitempty"` // "direct" | "proxy"
-	BlockAds              bool          `json:"block_ads"`
-	BypassLAN             bool          `json:"bypass_lan"`
-	AllowLANBroadcast     bool          `json:"allow_lan_broadcast,omitempty"`
-	BypassCN              bool          `json:"bypass_cn"`
-	BypassProxyNodes      bool          `json:"bypass_proxy_nodes,omitempty"`
-	BypassSystemTailscale *bool         `json:"bypass_system_tailscale,omitempty"`
-	DisableIPv6           *bool         `json:"disable_ipv6,omitempty"`
-	PreResolveIPv4        *bool         `json:"pre_resolve_ipv4,omitempty"`
-	LocalDNS              string        `json:"local_dns"`
-	RemoteDNS             string        `json:"remote_dns"`
-	DomainStrategy        string        `json:"domain_strategy,omitempty"` // prefer_ipv4 | prefer_ipv6 | ipv4_only | as_is
-	HijackDNS             *bool         `json:"hijack_dns,omitempty"`
-	FakeIP                bool          `json:"fake_ip"`
-	FakeIPv4Range         string        `json:"fake_ip_v4_range,omitempty"`
-	FakeIPv6Range         string        `json:"fake_ip_v6_range,omitempty"`
-	FakeIPFilter          []string      `json:"fake_ip_filter,omitempty"`
-	KillSwitch            *bool         `json:"kill_switch,omitempty"`
-	OutagePolicy          string        `json:"outage_policy,omitempty"` // "kill_switch" | "keep_retrying" | "direct_fallback"
-	WebRTCMode            string        `json:"webrtc_mode,omitempty"`   // block | proxy | direct
-	WebRTCExemptP2P       bool          `json:"webrtc_exempt_p2p,omitempty"`
-	LogLevel              string        `json:"log_level,omitempty"`
-	PerAppMode            string        `json:"per_app_mode,omitempty"` // all | whitelist | blacklist
-	PerAppPackages        []string      `json:"per_app_packages,omitempty"`
-	CustomRulesEnabled    *bool         `json:"custom_rules_enabled,omitempty"`
-	CustomRules           []RoutingRule `json:"custom_rules"`
+	Mode                       string        `json:"mode"`                            // "rule" | "global" | "direct"
+	RuleStrategy               string        `json:"rule_strategy,omitempty"`         // "whitelist" | "blacklist" | "custom"
+	BlacklistRuleSet           string        `json:"blacklist_rule_set,omitempty"`    // "not_cn" | "gfw"
+	CustomFinalOutbound        string        `json:"custom_final_outbound,omitempty"` // "direct" | "proxy"
+	BlockAds                   bool          `json:"block_ads"`
+	BypassLAN                  bool          `json:"bypass_lan"`
+	AllowLANBroadcast          bool          `json:"allow_lan_broadcast,omitempty"`
+	BypassCN                   bool          `json:"bypass_cn"`
+	BypassProxyNodes           bool          `json:"bypass_proxy_nodes,omitempty"`
+	BypassProxyNodesAutoReload bool          `json:"bypass_proxy_nodes_auto_reload,omitempty"`
+	BypassSystemTailscale      *bool         `json:"bypass_system_tailscale,omitempty"`
+	DisableIPv6                *bool         `json:"disable_ipv6,omitempty"`
+	PreResolveIPv4             *bool         `json:"pre_resolve_ipv4,omitempty"`
+	LocalDNS                   string        `json:"local_dns"`
+	RemoteDNS                  string        `json:"remote_dns"`
+	DomainStrategy             string        `json:"domain_strategy,omitempty"` // prefer_ipv4 | prefer_ipv6 | ipv4_only | as_is
+	HijackDNS                  *bool         `json:"hijack_dns,omitempty"`
+	FakeIP                     bool          `json:"fake_ip"`
+	FakeIPv4Range              string        `json:"fake_ip_v4_range,omitempty"`
+	FakeIPv6Range              string        `json:"fake_ip_v6_range,omitempty"`
+	FakeIPFilter               []string      `json:"fake_ip_filter,omitempty"`
+	KillSwitch                 *bool         `json:"kill_switch,omitempty"`
+	OutagePolicy               string        `json:"outage_policy,omitempty"` // "kill_switch" | "keep_retrying" | "direct_fallback"
+	WebRTCMode                 string        `json:"webrtc_mode,omitempty"`   // block | proxy | direct
+	WebRTCExemptP2P            bool          `json:"webrtc_exempt_p2p,omitempty"`
+	LogLevel                   string        `json:"log_level,omitempty"`
+	PerAppMode                 string        `json:"per_app_mode,omitempty"` // all | whitelist | blacklist
+	PerAppPackages             []string      `json:"per_app_packages,omitempty"`
+	CustomRulesEnabled         *bool         `json:"custom_rules_enabled,omitempty"`
+	CustomRules                []RoutingRule `json:"custom_rules"`
 }
 
 // EffectiveRuleStrategy returns the canonical Rule-mode strategy ("whitelist", "blacklist", or "custom").
@@ -236,35 +237,36 @@ func (p RoutingProfile) IPv6Enabled() bool {
 // DefaultRoutingProfile returns the recommended rule-based profile (FakeIP disabled, IPv6 disabled, WebRTC blocked by default).
 func DefaultRoutingProfile() RoutingProfile {
 	return RoutingProfile{
-		Mode:                  "rule",
-		RuleStrategy:          "whitelist",
-		BlacklistRuleSet:      "not_cn",
-		CustomFinalOutbound:   "direct",
-		BlockAds:              true,
-		BypassLAN:             true,
-		AllowLANBroadcast:     false,
-		BypassCN:              true,
-		BypassProxyNodes:      false,
-		BypassSystemTailscale: BoolPtr(true),
-		DisableIPv6:           BoolPtr(true),
-		PreResolveIPv4:        BoolPtr(false),
-		LocalDNS:              "223.5.5.5",
-		RemoteDNS:             "https://1.1.1.1/dns-query",
-		DomainStrategy:        "prefer_ipv4",
-		HijackDNS:             BoolPtr(true),
-		FakeIP:                false,
-		FakeIPv4Range:         defaultFakeIPv4Range,
-		FakeIPv6Range:         defaultFakeIPv6Range,
-		FakeIPFilter:          []string{},
-		KillSwitch:            BoolPtr(true),
-		OutagePolicy:          "kill_switch",
-		WebRTCMode:            "block",
-		WebRTCExemptP2P:       false,
-		LogLevel:              "info",
-		PerAppMode:            "all",
-		PerAppPackages:        []string{},
-		CustomRulesEnabled:    BoolPtr(true),
-		CustomRules:           []RoutingRule{},
+		Mode:                       "rule",
+		RuleStrategy:               "whitelist",
+		BlacklistRuleSet:           "not_cn",
+		CustomFinalOutbound:        "direct",
+		BlockAds:                   true,
+		BypassLAN:                  true,
+		AllowLANBroadcast:          false,
+		BypassCN:                   true,
+		BypassProxyNodes:           false,
+		BypassProxyNodesAutoReload: false,
+		BypassSystemTailscale:      BoolPtr(true),
+		DisableIPv6:                BoolPtr(true),
+		PreResolveIPv4:             BoolPtr(false),
+		LocalDNS:                   "223.5.5.5",
+		RemoteDNS:                  "https://1.1.1.1/dns-query",
+		DomainStrategy:             "prefer_ipv4",
+		HijackDNS:                  BoolPtr(true),
+		FakeIP:                     false,
+		FakeIPv4Range:              defaultFakeIPv4Range,
+		FakeIPv6Range:              defaultFakeIPv6Range,
+		FakeIPFilter:               []string{},
+		KillSwitch:                 BoolPtr(true),
+		OutagePolicy:               "kill_switch",
+		WebRTCMode:                 "block",
+		WebRTCExemptP2P:            false,
+		LogLevel:                   "info",
+		PerAppMode:                 "all",
+		PerAppPackages:             []string{},
+		CustomRulesEnabled:         BoolPtr(true),
+		CustomRules:                []RoutingRule{},
 	}
 }
 

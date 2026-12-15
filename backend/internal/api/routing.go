@@ -819,8 +819,8 @@ func (s *Server) lookupProxyBypassHost(ctx context.Context, localDNS, host strin
 }
 
 func mergeObservedNodeIPs(prev resolvedNodeIPEntry, fresh []string, now time.Time) resolvedNodeIPEntry {
-	const rollingWindow = 30 * time.Minute
-	const maxIPsPerDomain = 16
+	const rollingWindow = 6 * time.Hour
+	const maxIPsPerDomain = 24
 	seenAt := make(map[string]time.Time, len(prev.seenAt)+len(fresh))
 	for ip, ts := range prev.seenAt {
 		if now.Sub(ts) <= rollingWindow {
@@ -900,7 +900,7 @@ func (s *Server) resolveProxyNodeDomainIPs(ctx context.Context, nodes []*config.
 	if len(nodes) == 0 {
 		return nil
 	}
-	const ttl = 10 * time.Minute
+	const ttl = 30 * time.Minute
 	now := time.Now()
 	domainToNodeIDs := map[string][]string{}
 	for _, n := range nodes {
@@ -1056,8 +1056,64 @@ func buildProxyNodeBypassTargets(nodes []*config.Node, resolved map[string][]str
 	return out
 }
 
-// maintainProxyNodeBypassIPs periodically refreshes resolved IPs for domain-based nodes (DDNS support)
-// when BypassProxyNodes is enabled and hot-reloads sing-box only when the IP set actually changes.
+// recordCompiledProxyNodeIPs records the exact resolved IP set per node ID currently compiled
+// into the running sing-box config and marks lastNodeIPRefresh so background maintenance
+// waits a full refresh interval before polling DNS again.
+func (s *Server) recordCompiledProxyNodeIPs(resolved map[string][]string) {
+	snap := make(map[string]map[string]bool, len(resolved))
+	for id, ips := range resolved {
+		if len(ips) == 0 {
+			continue
+		}
+		set := make(map[string]bool, len(ips))
+		for _, ip := range ips {
+			set[ip] = true
+		}
+		snap[id] = set
+	}
+	s.nodeIPCacheMu.Lock()
+	s.compiledNodeIPs = snap
+	s.lastNodeIPRefresh = time.Now()
+	s.nodeIPCacheMu.Unlock()
+}
+
+// shouldReloadForProxyNodeBypassChange returns true only when a self-hosted (non-subscription)
+// low-cardinality DDNS domain node resolves to a genuinely new IP not yet covered by compiledNodeIPs.
+// It explicitly ignores:
+//  1. Subscription nodes (SubID != ""), which commonly use rotating CDN/Anycast entry domains.
+//  2. Old IPs aging out of the rolling cache (never cold-restart just to prune expired IPs).
+//  3. High-cardinality CDN/Anycast rotating pools (>= 6 distinct IPs), which are already matched
+//     via SNI domain rules and would otherwise trigger endless cold-restart churn.
+func shouldReloadForProxyNodeBypassChange(compiled map[string]map[string]bool, after map[string][]string, nodes []*config.Node) bool {
+	const maxAutoRestartIPsPerNode = 6
+	subNodes := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if n != nil && strings.TrimSpace(n.SubID) != "" {
+			subNodes[n.ID] = true
+		}
+	}
+	for id, ips := range after {
+		if subNodes[id] || len(ips) == 0 || len(ips) >= maxAutoRestartIPsPerNode {
+			continue
+		}
+		prev := compiled[id]
+		if len(prev) >= maxAutoRestartIPsPerNode {
+			continue
+		}
+		for _, ip := range ips {
+			if !prev[ip] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// maintainProxyNodeBypassIPs periodically refreshes the in-memory DNS cache for domain-based nodes
+// when BypassProxyNodes is enabled. By default (BypassProxyNodesAutoReload == false), it NEVER
+// cold-restarts sing-box in the background; refreshed IPs take effect on the next user-initiated
+// reload or reconnect. When BypassProxyNodesAutoReload is explicitly opted in, it reloads only
+// when a self-hosted low-cardinality DDNS node gains a genuinely new IP.
 func (s *Server) maintainProxyNodeBypassIPs(ctx context.Context) {
 	if s.store == nil || !s.ensureOrchestrator().Status().Running {
 		return
@@ -1066,10 +1122,15 @@ func (s *Server) maintainProxyNodeBypassIPs(ctx context.Context) {
 	if err != nil || !profile.BypassProxyNodes || profile.Mode == "direct" {
 		return
 	}
+	refreshInterval := 30 * time.Minute
+	if s.isOpenWrtRouterMode() {
+		refreshInterval = 60 * time.Minute
+	}
 	s.nodeIPCacheMu.RLock()
 	lastRefresh := s.lastNodeIPRefresh
+	compiledSnap := s.compiledNodeIPs
 	s.nodeIPCacheMu.RUnlock()
-	if !lastRefresh.IsZero() && time.Since(lastRefresh) < 10*time.Minute {
+	if !lastRefresh.IsZero() && time.Since(lastRefresh) < refreshInterval {
 		return
 	}
 	s.nodeIPCacheMu.Lock()
@@ -1077,11 +1138,16 @@ func (s *Server) maintainProxyNodeBypassIPs(ctx context.Context) {
 	s.nodeIPCacheMu.Unlock()
 
 	nodes := s.store.List()
-	before := s.resolveProxyNodeDomainIPs(ctx, nodes, profile.LocalDNS, false)
 	after := s.resolveProxyNodeDomainIPs(ctx, nodes, profile.LocalDNS, true)
-	bJSON, _ := json.Marshal(before)
-	aJSON, _ := json.Marshal(after)
-	if string(bJSON) == string(aJSON) {
+	if !profile.BypassProxyNodesAutoReload {
+		return
+	}
+	if len(compiledSnap) == 0 {
+		// No baseline recorded yet (e.g. first check after startup); record baseline without restarting.
+		s.recordCompiledProxyNodeIPs(after)
+		return
+	}
+	if !shouldReloadForProxyNodeBypassChange(compiledSnap, after, nodes) {
 		return
 	}
 	if !s.opMu.TryLock() {

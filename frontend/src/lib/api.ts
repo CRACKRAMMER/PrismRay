@@ -211,6 +211,7 @@ export interface RoutingProfile {
   allow_lan_broadcast?: boolean;
   bypass_cn: boolean;
   bypass_proxy_nodes?: boolean;
+  bypass_proxy_nodes_auto_reload?: boolean;
   bypass_system_tailscale?: boolean;
   disable_ipv6?: boolean;
   pre_resolve_ipv4?: boolean;
@@ -378,7 +379,7 @@ export interface HealthSettings {
   connect_timeout_seconds?: number;
   tolerance_ms: number;
   high_latency_ms?: number;
-  priority_rule: "latency_first" | "speed_first" | "hybrid_score";
+  priority_rule: "latency_first" | "speed_first";
   failover: boolean;
   recover: boolean;
 }
@@ -395,7 +396,7 @@ export interface GpuStatus {
   restart_required: boolean;
 }
 
-export type ProbeMode = "urltest" | "ping" | "speed" | "full";
+export type ProbeMode = "urltest" | "ping" | "speed_down" | "speed" | "full";
 
 export interface ProbeResult {
   node_id: string;
@@ -1407,6 +1408,7 @@ export const api = {
         results: ProbeResult[];
         switched: boolean;
         priority_rule: string;
+        mode?: ProbeMode;
       }>(apiUrl(`/groups/${id}/probe`), payload || {})
       .then((r) => r.data),
   selectGroupNode: (groupId: string, nodeId: string, auto?: boolean) =>

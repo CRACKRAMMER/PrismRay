@@ -339,8 +339,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     void api
       .getHealthSettings()
       .then((h) => {
-        setHealthDraft(h);
-        setHealthBaseline(h);
+        const normalized: HealthSettings = {
+          ...h,
+          priority_rule: h.priority_rule === "speed_first" ? "speed_first" : "latency_first",
+        };
+        setHealthDraft(normalized);
+        setHealthBaseline(normalized);
         const intParts = splitSeconds(h.interval_seconds || 60, ["s", "m", "h", "d"], "m");
         setHealthIntervalVal(intParts.value);
         setHealthIntervalUnit(intParts.unit);
@@ -3287,7 +3291,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   >
                     <option value="latency_first">{tr("settings.ruleLatencyFirst")}</option>
                     <option value="speed_first">{tr("settings.ruleSpeedFirst")}</option>
-                    <option value="hybrid_score">{tr("settings.ruleHybridScore")}</option>
                   </Select>
                 </div>
               </div>

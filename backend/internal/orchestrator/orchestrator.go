@@ -136,20 +136,21 @@ const (
 
 // ProbeOptions configures node probing across TCP ping, real-connection URL delay, and throughput tests.
 type ProbeOptions struct {
-	Mode         string // "urltest" (default) | "ping" | "speed" | "full"
-	TestURL      string
-	SpeedDownURL string
-	SpeedUpURL   string
-	LocalDNS     string
-	AndroidMode  bool
-	ProtectPath  string
-	DefaultMark  uint32
-	Timeout      time.Duration
-	AllNodes     []*config.Node
-	AllGroups    []storage.Group
+	Mode          string // "urltest" (default) | "ping" | "speed_down" | "speed" | "full"
+	TestURL       string
+	SpeedDownURL  string
+	SpeedUpURL    string
+	LocalDNS      string
+	AndroidMode   bool
+	ProtectPath   string
+	DefaultMark   uint32
+	Timeout       time.Duration
+	AllNodes      []*config.Node
+	AllGroups     []storage.Group
+	GroupDetourID string // Optional policy group DetourID applied to target nodes during sandbox probes
 }
 
-func expandDetourDependencies(targets []*config.Node, allNodes []*config.Node, allGroups []storage.Group) ([]*config.Node, []storage.Group) {
+func expandDetourDependencies(targets []*config.Node, allNodes []*config.Node, allGroups []storage.Group, groupDetourID string) ([]*config.Node, []storage.Group) {
 	if len(allNodes) == 0 && len(allGroups) == 0 {
 		return targets, nil
 	}
@@ -216,6 +217,13 @@ func expandDetourDependencies(targets []*config.Node, allNodes []*config.Node, a
 
 	for _, n := range targets {
 		addNode(n, 0)
+	}
+	if gd := strings.TrimSpace(groupDetourID); gd != "" {
+		if rg, ok := groupByID[gd]; ok {
+			addGroup(rg, 1)
+		} else if rn := nodeByID[gd]; rn != nil && rn.Validate() == nil {
+			addNode(rn, 1)
+		}
 	}
 	return includedNodes, includedGroups
 }
@@ -1637,6 +1645,8 @@ func normalizeProbeMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "ping", "tcp":
 		return "ping"
+	case "speed_down", "download":
+		return "speed_down"
 	case "speed", "bandwidth":
 		return "speed"
 	case "full", "all":
@@ -1753,10 +1763,10 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 	}
 
 	urlsToCheck := []string{testURL}
-	if speedDownURL != "" {
+	if (mode == "speed" || mode == "speed_down" || mode == "full") && speedDownURL != "" {
 		urlsToCheck = append(urlsToCheck, speedDownURL)
 	}
-	if speedUpURL != "" {
+	if (mode == "speed" || mode == "full") && speedUpURL != "" {
 		urlsToCheck = append(urlsToCheck, speedUpURL)
 	}
 	for _, uRaw := range urlsToCheck {
@@ -1795,13 +1805,14 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 		localDNS = "223.5.5.5"
 	}
 
-	if mode == "speed" || mode == "full" {
+	groupDetourID := strings.TrimSpace(opts.GroupDetourID)
+	if mode == "speed" || mode == "speed_down" || mode == "full" {
 		for start := 0; start < len(filteredNodes); start += speedBatchSize {
 			end := start + speedBatchSize
 			if end > len(filteredNodes) {
 				end = len(filteredNodes)
 			}
-			batch := o.probeSpeedBatch(ctx, sbBin, includeNaive, filteredNodes[start:end], opts.AllNodes, opts.AllGroups, mode, testURL, speedDownURL, speedUpURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeout)
+			batch := o.probeSpeedBatch(ctx, sbBin, includeNaive, filteredNodes[start:end], opts.AllNodes, opts.AllGroups, groupDetourID, mode, testURL, speedDownURL, speedUpURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeout)
 			for _, r := range batch {
 				if p, ok := pingMap[r.NodeID]; ok {
 					r.PingMS = p
@@ -1813,10 +1824,11 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 	}
 
 	// Default urltest mode: live Clash API fast path + single sandbox batch.
+	// When GroupDetourID is specified, skip unscoped live node tags so sandbox applies the group detour chain.
 	var liveNodes []*config.Node
 	var sandboxNodes []*config.Node
 	liveClient := o.ClashClient()
-	if liveClient != nil {
+	if liveClient != nil && groupDetourID == "" {
 		pCtx, pCancel := context.WithTimeout(ctx, 2*time.Second)
 		proxiesRes, err := liveClient.GetProxies(pCtx)
 		pCancel()
@@ -1867,7 +1879,7 @@ func (o *Orchestrator) ProbeNodesWithOptions(ctx context.Context, nodes []*confi
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			batch := o.probeInSingleSandbox(ctx, sbBin, includeNaive, sandboxNodes, opts.AllNodes, opts.AllGroups, testURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeoutMS)
+			batch := o.probeInSingleSandbox(ctx, sbBin, includeNaive, sandboxNodes, opts.AllNodes, opts.AllGroups, groupDetourID, testURL, localDNS, opts.AndroidMode, opts.ProtectPath, opts.DefaultMark, timeoutMS)
 			for _, r := range batch {
 				record(r)
 			}
@@ -1895,6 +1907,7 @@ func (o *Orchestrator) probeSpeedBatch(
 	nodes []*config.Node,
 	allNodes []*config.Node,
 	allGroups []storage.Group,
+	groupDetourID string,
 	mode string,
 	testURL string,
 	downURL string,
@@ -1919,7 +1932,7 @@ func (o *Orchestrator) probeSpeedBatch(
 	}
 	defer os.RemoveAll(tmpDir)
 
-	compileNodes, compileGroups := expandDetourDependencies(nodes, allNodes, allGroups)
+	compileNodes, compileGroups := expandDetourDependencies(nodes, allNodes, allGroups, groupDetourID)
 
 	var xraySpecs []xraycfg.BridgeSpec
 	bridgePorts := map[string]int{}
@@ -1978,15 +1991,29 @@ func (o *Orchestrator) probeSpeedBatch(
 			return failAll(err.Error())
 		}
 		nodePorts[n.ID] = lp
-		listeners = append(listeners, &config.ListenConfig{
+		lis := &config.ListenConfig{
 			ID:       fmt.Sprintf("spd-%d", i),
 			Name:     "speed-" + n.ID,
 			Protocol: "mixed",
 			Address:  "127.0.0.1",
 			Port:     lp,
-			NodeIDs:  []string{n.ID},
 			Enabled:  true,
-		})
+		}
+		if groupDetourID != "" {
+			synGroupID := fmt.Sprintf("probe-spd-detour-%d", i)
+			compileGroups = append(compileGroups, storage.Group{
+				ID:             synGroupID,
+				Name:           "probe-" + n.ID,
+				Strategy:       "selector",
+				NodeIDs:        []string{n.ID},
+				SelectedNodeID: n.ID,
+				DetourID:       groupDetourID,
+			})
+			lis.TargetGroupID = synGroupID
+		} else {
+			lis.NodeIDs = []string{n.ID}
+		}
+		listeners = append(listeners, lis)
 	}
 
 	clashSecret := randomHexSecret(12)
@@ -2059,8 +2086,8 @@ func (o *Orchestrator) probeSpeedBatch(
 
 			res := ProbeResult{NodeID: n.ID, Mode: mode}
 
-			// Optional real-connection latency test in full mode (or fallback check).
-			if mode == "full" {
+			// Real-connection 204 latency test in full and speed_down modes.
+			if mode == "full" || mode == "speed_down" {
 				latCtx, latCancel := context.WithTimeout(ctx, timeout)
 				req, reqErr := http.NewRequestWithContext(latCtx, http.MethodGet, testURL, nil)
 				if reqErr == nil {
@@ -2081,6 +2108,12 @@ func (o *Orchestrator) probeSpeedBatch(
 					}
 				}
 				latCancel()
+			}
+
+			// In speed_down mode, fail fast if the node failed the 204 connectivity check.
+			if mode == "speed_down" && res.Error != "" && res.LatencyMS < 0 {
+				results[i] = res
+				return
 			}
 
 			// Measure download throughput (up to 4s active transfer window).
@@ -2106,51 +2139,54 @@ func (o *Orchestrator) probeSpeedBatch(
 					if nBytes > 0 && readElapsed > 20*time.Millisecond {
 						res.DownSpeedMbps = roundMbps(nBytes, readElapsed)
 					}
-				} else if res.Error == "" {
+				} else if res.Error == "" && (mode != "speed_down" || res.LatencyMS <= 0) {
 					res.LatencyMS = -1
 					res.Error = o.redactString(dlErr.Error())
 				}
 			}
 			dlCancel()
 
-			// Measure upload throughput (up to 4s active transfer / 2 MiB payload).
-			ulCtx, ulCancel := context.WithTimeout(ctx, max(timeout, 6*time.Second))
-			const upLimit = 2 << 20
-			pr, pw := io.Pipe()
-			var sentBytes int64
-			go func() {
-				buf := make([]byte, 32*1024)
-				var total int64
-				for total < upLimit {
-					chunk := len(buf)
-					if rem := int(upLimit - total); rem < chunk {
-						chunk = rem
+			// Skip upload test in speed_down mode to save bandwidth and wall-clock time.
+			if mode != "speed_down" {
+				// Measure upload throughput (up to 4s active transfer / 2 MiB payload).
+				ulCtx, ulCancel := context.WithTimeout(ctx, max(timeout, 6*time.Second))
+				const upLimit = 2 << 20
+				pr, pw := io.Pipe()
+				var sentBytes int64
+				go func() {
+					buf := make([]byte, 32*1024)
+					var total int64
+					for total < upLimit {
+						chunk := len(buf)
+						if rem := int(upLimit - total); rem < chunk {
+							chunk = rem
+						}
+						w, wErr := pw.Write(buf[:chunk])
+						total += int64(w)
+						if wErr != nil {
+							break
+						}
 					}
-					w, wErr := pw.Write(buf[:chunk])
-					total += int64(w)
-					if wErr != nil {
-						break
+					_ = pw.Close()
+				}()
+				ulReq, ulReqErr := http.NewRequestWithContext(ulCtx, http.MethodPost, upURL, pr)
+				if ulReqErr == nil {
+					ulReq.ContentLength = upLimit
+					ulReq.Header.Set("Content-Type", "application/octet-stream")
+					ulReq.Header.Set("User-Agent", "PrismRay/1.2.1")
+					ulStart := time.Now()
+					resp, ulErr := client.Do(ulReq)
+					ulElapsed := time.Since(ulStart)
+					if ulErr == nil {
+						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+						_ = resp.Body.Close()
+						sentBytes = upLimit
+						res.UpSpeedMbps = roundMbps(sentBytes, ulElapsed)
 					}
 				}
-				_ = pw.Close()
-			}()
-			ulReq, ulReqErr := http.NewRequestWithContext(ulCtx, http.MethodPost, upURL, pr)
-			if ulReqErr == nil {
-				ulReq.ContentLength = upLimit
-				ulReq.Header.Set("Content-Type", "application/octet-stream")
-				ulReq.Header.Set("User-Agent", "PrismRay/1.2.1")
-				ulStart := time.Now()
-				resp, ulErr := client.Do(ulReq)
-				ulElapsed := time.Since(ulStart)
-				if ulErr == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-					_ = resp.Body.Close()
-					sentBytes = upLimit
-					res.UpSpeedMbps = roundMbps(sentBytes, ulElapsed)
-				}
+				_ = pr.Close()
+				ulCancel()
 			}
-			_ = pr.Close()
-			ulCancel()
 
 			results[i] = res
 		}()
@@ -2166,6 +2202,7 @@ func (o *Orchestrator) probeInSingleSandbox(
 	nodes []*config.Node,
 	allNodes []*config.Node,
 	allGroups []storage.Group,
+	groupDetourID string,
 	testURL string,
 	localDNS string,
 	androidMode bool,
@@ -2187,7 +2224,21 @@ func (o *Orchestrator) probeInSingleSandbox(
 	}
 	defer os.RemoveAll(tmpDir)
 
-	compileNodes, compileGroups := expandDetourDependencies(nodes, allNodes, allGroups)
+	compileNodes, compileGroups := expandDetourDependencies(nodes, allNodes, allGroups, groupDetourID)
+	const synProbeGroupID = "probe-group-detour"
+	if groupDetourID != "" {
+		memberIDs := make([]string, 0, len(nodes))
+		for _, n := range nodes {
+			memberIDs = append(memberIDs, n.ID)
+		}
+		compileGroups = append(compileGroups, storage.Group{
+			ID:       synProbeGroupID,
+			Name:     "probe-group",
+			Strategy: "selector",
+			NodeIDs:  memberIDs,
+			DetourID: groupDetourID,
+		})
+	}
 
 	var xraySpecs []xraycfg.BridgeSpec
 	bridgePorts := map[string]int{}
@@ -2295,6 +2346,12 @@ func (o *Orchestrator) probeInSingleSandbox(
 	for i, n := range nodes {
 		i, n := i, n
 		tag := sbcfg.NodeTag(n.ID)
+		if groupDetourID != "" {
+			scoped := sbcfg.GroupScopedNodeTag(n.ID, synProbeGroupID)
+			if _, ok := proxiesRes.Proxies[scoped]; ok {
+				tag = scoped
+			}
+		}
 		if _, exists := proxiesRes.Proxies[tag]; !exists {
 			results[i] = ProbeResult{
 				NodeID:    n.ID,

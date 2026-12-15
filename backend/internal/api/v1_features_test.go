@@ -740,13 +740,17 @@ func TestNodeTabsMultiModePingGroupPriorityAndSubscriptionZero(t *testing.T) {
 		t.Fatalf("PUT /api/subscriptions/sub-z failed: %d %s", subEdit.Code, subEdit.Body.String())
 	}
 
-	// 4. HealthSettings expanded fields round-trip
-	hsPut := request(s, http.MethodPut, "/api/health-settings", `{"url":"https://www.gstatic.com/generate_204","speed_down_url":"https://speed.cloudflare.com/__down?bytes=10000000","speed_up_url":"https://speed.cloudflare.com/__up","interval_seconds":90,"tolerance_ms":80,"priority_rule":"hybrid_score","failover":true}`)
+	// 4. HealthSettings expanded fields round-trip (and legacy hybrid_score -> latency_first normalization)
+	hsPut := request(s, http.MethodPut, "/api/health-settings", `{"url":"https://www.gstatic.com/generate_204","speed_down_url":"https://speed.cloudflare.com/__down?bytes=10000000","speed_up_url":"https://speed.cloudflare.com/__up","interval_seconds":90,"tolerance_ms":80,"priority_rule":"speed_first","failover":true}`)
 	if hsPut.Code != http.StatusOK {
 		t.Fatalf("PUT /api/health-settings failed: %d %s", hsPut.Code, hsPut.Body.String())
 	}
-	if !strings.Contains(hsPut.Body.String(), `"priority_rule":"hybrid_score"`) || !strings.Contains(hsPut.Body.String(), `"tolerance_ms":80`) {
+	if !strings.Contains(hsPut.Body.String(), `"priority_rule":"speed_first"`) || !strings.Contains(hsPut.Body.String(), `"tolerance_ms":80`) {
 		t.Fatalf("unexpected health settings payload: %s", hsPut.Body.String())
+	}
+	hsLegacy := request(s, http.MethodPut, "/api/health-settings", `{"url":"https://www.gstatic.com/generate_204","speed_down_url":"https://speed.cloudflare.com/__down?bytes=10000000","speed_up_url":"https://speed.cloudflare.com/__up","interval_seconds":90,"tolerance_ms":80,"priority_rule":"hybrid_score","failover":true}`)
+	if hsLegacy.Code != http.StatusOK || !strings.Contains(hsLegacy.Body.String(), `"priority_rule":"latency_first"`) {
+		t.Fatalf("expected legacy hybrid_score to normalize to latency_first, got: %d %s", hsLegacy.Code, hsLegacy.Body.String())
 	}
 
 	// Ensure string port import helper stays satisfied cleanly.

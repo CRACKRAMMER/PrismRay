@@ -1622,19 +1622,30 @@ func TestCompileFailoverTriggerTolerance(t *testing.T) {
 			NodeIDs:         []string{"n1", "n2"},
 		},
 		{
-			ID:              "g-custom-ms",
-			Name:            "Failover Custom Latency",
+			ID:              "g-custom-tol",
+			Name:            "Failover Custom Tolerance",
 			Strategy:        "failover",
 			FailoverTrigger: "high_latency_or_unavailable",
+			ToleranceMS:     220,
 			HighLatencyMS:   600,
 			NodeIDs:         []string{"n1", "n2"},
 		},
 		{
-			ID:              "g-inherit-ms",
-			Name:            "Failover Inherit Global Latency",
+			ID:              "g-default-tol",
+			Name:            "Failover Default Delta Tolerance",
 			Strategy:        "failover",
 			FailoverTrigger: "high_latency_or_unavailable",
-			HighLatencyMS:   0,
+			ToleranceMS:     0,
+			HighLatencyMS:   800,
+			NodeIDs:         []string{"n1", "n2"},
+		},
+		{
+			ID:              "g-legacy-1000",
+			Name:            "Failover Legacy 1000ms Guard",
+			Strategy:        "failover",
+			FailoverTrigger: "high_latency_or_unavailable",
+			ToleranceMS:     1000,
+			HighLatencyMS:   800,
 			NodeIDs:         []string{"n1", "n2"},
 		},
 	}
@@ -1666,11 +1677,14 @@ func TestCompileFailoverTriggerTolerance(t *testing.T) {
 	if tolerances["group-g-unavail-auto"] != 65535 {
 		t.Fatalf("expected unavailable_only tolerance=65535, got %d (%+v)", tolerances["group-g-unavail-auto"], tolerances)
 	}
-	if tolerances["group-g-custom-ms-auto"] != 600 {
-		t.Fatalf("expected custom high_latency_ms tolerance=600, got %d (%+v)", tolerances["group-g-custom-ms-auto"], tolerances)
+	if tolerances["group-g-custom-tol-auto"] != 220 {
+		t.Fatalf("expected custom failover delta tolerance=220, got %d (%+v)", tolerances["group-g-custom-tol-auto"], tolerances)
 	}
-	if tolerances["group-g-inherit-ms-auto"] != 950 {
-		t.Fatalf("expected inherited global HighLatencyMS tolerance=950, got %d (%+v)", tolerances["group-g-inherit-ms-auto"], tolerances)
+	if tolerances["group-g-default-tol-auto"] != 150 {
+		t.Fatalf("expected default high_latency_or_unavailable delta tolerance=150 (not HighLatencyMS=800/950), got %d (%+v)", tolerances["group-g-default-tol-auto"], tolerances)
+	}
+	if tolerances["group-g-legacy-1000-auto"] != 150 {
+		t.Fatalf("expected legacy tolerance_ms=1000 (>= HighLatencyMS) to clamp to default delta 150, got %d (%+v)", tolerances["group-g-legacy-1000-auto"], tolerances)
 	}
 
 	if binary := os.Getenv("SINGBOX_TEST_BINARY"); binary != "" {
@@ -3005,7 +3019,7 @@ func TestCompileConnectTimeoutFailoverTLSWebRTCAndTailscale(t *testing.T) {
 		`"connect_timeout": "7s"`,
 		`"interrupt_exist_connections": true`,
 		`"url": "https://cp.cloudflare.com/generate_204"`,
-		`"tolerance": 900`,
+		`"tolerance": 50`,
 		`"server_name": "ws.example.com"`,
 		`"invert": true`,
 		`"final": "tailscale-ep"`,

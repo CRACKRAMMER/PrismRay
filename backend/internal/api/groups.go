@@ -403,6 +403,8 @@ func isProbeReachable(mode string, n *config.Node, res orchestrator.ProbeResult,
 		switch normalizeProbeMode(mode) {
 		case "ping":
 			return res.PingMS > 0
+		case "speed_down":
+			return res.LatencyMS > 0 || res.DownSpeedMbps > 0
 		case "speed":
 			return res.DownSpeedMbps > 0 || res.UpSpeedMbps > 0 || res.LatencyMS > 0
 		case "full":
@@ -425,6 +427,7 @@ func groupPriorityBetter(aNode, bNode *config.Node, aRes, bRes orchestrator.Prob
 	}
 	aLat := effectiveProbeLatency(aNode, aRes, aHas)
 	bLat := effectiveProbeLatency(bNode, bRes, bHas)
+	normMode := normalizeProbeMode(mode)
 	var aDown, bDown float64
 	if aNode != nil {
 		aDown = aNode.DownSpeedMbps
@@ -432,10 +435,10 @@ func groupPriorityBetter(aNode, bNode *config.Node, aRes, bRes orchestrator.Prob
 	if bNode != nil {
 		bDown = bNode.DownSpeedMbps
 	}
-	if aHas && aRes.DownSpeedMbps > 0 {
+	if aHas && (aRes.DownSpeedMbps > 0 || normMode == "speed_down" || normMode == "speed" || normMode == "full") {
 		aDown = aRes.DownSpeedMbps
 	}
-	if bHas && bRes.DownSpeedMbps > 0 {
+	if bHas && (bRes.DownSpeedMbps > 0 || normMode == "speed_down" || normMode == "speed" || normMode == "full") {
 		bDown = bRes.DownSpeedMbps
 	}
 
@@ -443,20 +446,6 @@ func groupPriorityBetter(aNode, bNode *config.Node, aRes, bRes orchestrator.Prob
 	case "speed_first":
 		if aDown != bDown {
 			return aDown > bDown
-		}
-	case "hybrid_score":
-		aEffLat := aLat
-		if aEffLat <= 0 {
-			aEffLat = 9999
-		}
-		bEffLat := bLat
-		if bEffLat <= 0 {
-			bEffLat = 9999
-		}
-		aScore := aDown*15.0 - float64(aEffLat)*0.25
-		bScore := bDown*15.0 - float64(bEffLat)*0.25
-		if aScore != bScore {
-			return aScore > bScore
 		}
 	}
 
@@ -474,6 +463,49 @@ func groupPriorityBetter(aNode, bNode *config.Node, aRes, bRes orchestrator.Prob
 	return aDown > bDown
 }
 
+func resolveEffectiveGroupProbeMode(rawMode, effectiveRule string, forceSwitch bool) string {
+	trimmed := strings.ToLower(strings.TrimSpace(rawMode))
+	if trimmed == "" || trimmed == "auto" {
+		if forceSwitch && normalizePriorityRule(effectiveRule) == "speed_first" {
+			return "speed_down"
+		}
+		return "urltest"
+	}
+	return normalizeProbeMode(trimmed)
+}
+
+// probeUpstreamDetourGroupsFull recursively probes and applies strategy switches for every
+// upstream detour policy group (bottom-up, outermost relay first) and waits for each upstream
+// group's selection/runtime update to settle before probing the dependent group or node.
+func (s *Server) probeUpstreamDetourGroupsFull(
+	ctx context.Context,
+	activeNodeID, activeGroupID string,
+	hs HealthSettings,
+	forceSwitch bool,
+	visited map[string]bool,
+) {
+	if s.store == nil {
+		return
+	}
+	allNodes := s.store.List()
+	allGroups, err := s.store.ListGroups()
+	if err != nil {
+		return
+	}
+	upstreamGroups := collectUpstreamDetourGroups(activeNodeID, activeGroupID, allNodes, allGroups)
+	for _, ug := range upstreamGroups {
+		if visited[ug.ID] {
+			continue
+		}
+		ugRule := normalizePriorityRule(hs.PriorityRule)
+		if strings.TrimSpace(ug.PriorityRule) != "" {
+			ugRule = normalizePriorityRule(ug.PriorityRule)
+		}
+		ugMode := resolveEffectiveGroupProbeMode("auto", ugRule, forceSwitch)
+		_, _, _, _ = s.probeAndReorderGroupWithVisited(ctx, ug.ID, ugMode, ugRule, hs, forceSwitch, visited)
+	}
+}
+
 func (s *Server) probeAndReorderGroup(
 	ctx context.Context,
 	groupID string,
@@ -482,6 +514,26 @@ func (s *Server) probeAndReorderGroup(
 	hs HealthSettings,
 	forceSwitch bool,
 ) (*storage.Group, []orchestrator.ProbeResult, bool, error) {
+	return s.probeAndReorderGroupWithVisited(ctx, groupID, mode, priorityRule, hs, forceSwitch, map[string]bool{})
+}
+
+func (s *Server) probeAndReorderGroupWithVisited(
+	ctx context.Context,
+	groupID string,
+	mode string,
+	priorityRule string,
+	hs HealthSettings,
+	forceSwitch bool,
+	visited map[string]bool,
+) (*storage.Group, []orchestrator.ProbeResult, bool, error) {
+	if visited == nil {
+		visited = map[string]bool{}
+	}
+	if visited[groupID] {
+		return nil, nil, false, nil
+	}
+	visited[groupID] = true
+
 	groups, err := s.store.ListGroups()
 	if err != nil {
 		return nil, nil, false, err
@@ -498,17 +550,34 @@ func (s *Server) probeAndReorderGroup(
 		return nil, nil, false, os.ErrNotExist
 	}
 
-	normMode := normalizeProbeMode(mode)
-	rule := hs.PriorityRule
+	rule := normalizePriorityRule(hs.PriorityRule)
 	if strings.TrimSpace(target.PriorityRule) != "" {
 		rule = normalizePriorityRule(target.PriorityRule)
 	}
 	if strings.TrimSpace(priorityRule) != "" {
 		rule = normalizePriorityRule(priorityRule)
 	}
+	normMode := resolveEffectiveGroupProbeMode(mode, rule, forceSwitch)
 	testURL := hs.URL
 	if strings.TrimSpace(testURL) == "" {
 		testURL = defaultProbeURL
+	}
+
+	// Pre-probe all upstream detour relay groups first (bottom-up), waiting for each upstream
+	// group's strategy selection / HotSwitch / runtime update to finish before probing this group.
+	if normMode != "ping" {
+		s.probeUpstreamDetourGroupsFull(ctx, "", target.ID, hs, forceSwitch, visited)
+		// Reload groups & target after upstream detour groups finish updating store/runtime.
+		if refreshedGroups, gErr := s.store.ListGroups(); gErr == nil {
+			groups = refreshedGroups
+			for i := range groups {
+				if groups[i].ID == groupID {
+					cp := groups[i]
+					target = &cp
+					break
+				}
+			}
+		}
 	}
 
 	memberNodes := make([]*config.Node, 0, len(target.NodeIDs))
@@ -553,14 +622,6 @@ func (s *Server) probeAndReorderGroup(
 	probeTimeout := time.Duration(probeTimeoutMS) * time.Millisecond
 	if probeTimeout < 10*time.Second {
 		probeTimeout = 10 * time.Second
-	}
-
-	// Pre-probe any upstream detour relay groups first so a dead relay member is evicted
-	// before measuring the dependent landing group.
-	if normMode == "urltest" && orch.Status().Running {
-		if clash := orch.ClashClient(); clash != nil {
-			s.probeUpstreamDetourGroups(ctx, "", target.ID, testURL, hs, clash.ProbeDelay, clash.ProbeGroupDelay)
-		}
 	}
 
 	if strings.TrimSpace(target.DetourID) != "" && normMode == "urltest" && orch.Status().Running {
@@ -608,7 +669,7 @@ func (s *Server) probeAndReorderGroup(
 		}
 		wg.Wait()
 		if len(fallbackNodes) > 0 {
-			_, fbRaw := s.probeNodesAndPersist(ctx, fallbackNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, probeTimeout)
+			_, fbRaw := s.probeNodesAndPersistWithGroupDetour(ctx, fallbackNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, probeTimeout, target.DetourID)
 			for _, fn := range fallbackNodes {
 				res, ok := fbRaw[fn.ID]
 				if !ok {
@@ -619,7 +680,7 @@ func (s *Server) probeAndReorderGroup(
 			}
 		}
 	} else {
-		ordered, rawResults = s.probeNodesAndPersist(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, probeTimeout)
+		ordered, rawResults = s.probeNodesAndPersistWithGroupDetour(ctx, memberNodes, normMode, testURL, hs.SpeedDownURL, hs.SpeedUpURL, probeTimeout, target.DetourID)
 	}
 
 	rankedIDs := append([]string(nil), target.NodeIDs...)
@@ -720,7 +781,7 @@ func (s *Server) probeAndReorderGroup(
 			_ = orch.HotSwitch(ctx, sbcfg.GroupTag(target.ID), memberTag)
 		} else if (strat == "urltest" || strat == "failover") && revertedToAuto {
 			_ = orch.HotSwitch(ctx, sbcfg.GroupTag(target.ID), sbcfg.GroupAutoTag(target.ID))
-		} else if strat == "loadbalance" && s.runtimeState().activeGroupID == target.ID {
+		} else if strat == "loadbalance" {
 			newLBShards := computeLBShards(target.NodeIDs)
 			shardsChanged := len(newLBShards) != len(prevLBShards)
 			if !shardsChanged {
@@ -737,6 +798,24 @@ func (s *Server) probeAndReorderGroup(
 			}
 		}
 		s.opMu.Unlock()
+
+		// For running unpinned urltest/failover groups, ensure sing-box's live URLTestGroup
+		// evicts any failed member or reflects sandbox probe changes before returning (especially
+		// when this group acts as an upstream detour relay for a downstream group).
+		if (strat == "urltest" || strat == "failover") && !target.ManualPin && normMode != "ping" {
+			anyFailed := false
+			for _, res := range rawResults {
+				if res.Error != "" || res.LatencyMS < 0 {
+					anyFailed = true
+					break
+				}
+			}
+			if revertedToAuto || anyFailed || normMode != "urltest" {
+				if clash := s.ensureOrchestrator().ClashClient(); clash != nil {
+					_, _ = s.probeGroupWithFallback(ctx, *target, sbcfg.GroupAutoTag(target.ID), testURL, probeTimeoutMS, clash.ProbeDelay, clash.ProbeGroupDelay)
+				}
+			}
+		}
 	}
 
 	s.maybeRecoverOutageFromManualProbe(ctx, rawResults)
@@ -809,18 +888,20 @@ func (s *Server) handleGroupProbe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	rule := hs.PriorityRule
+	rule := normalizePriorityRule(hs.PriorityRule)
 	if group != nil && strings.TrimSpace(group.PriorityRule) != "" {
 		rule = normalizePriorityRule(group.PriorityRule)
 	}
 	if strings.TrimSpace(req.PriorityRule) != "" {
 		rule = normalizePriorityRule(req.PriorityRule)
 	}
+	usedMode := resolveEffectiveGroupProbeMode(req.Mode, rule, true)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"group":         group,
 		"results":       results,
 		"switched":      switched,
 		"priority_rule": rule,
+		"mode":          usedMode,
 	})
 }
 

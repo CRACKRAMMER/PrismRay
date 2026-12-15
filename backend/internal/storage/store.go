@@ -57,7 +57,7 @@ type Group struct {
 	Filter            string   `json:"filter,omitempty"`
 	ToleranceMS       int      `json:"tolerance_ms,omitempty"`
 	Interval          string   `json:"interval,omitempty"`
-	PriorityRule      string   `json:"priority_rule,omitempty"`       // "" (inherit global) | latency_first | speed_first | hybrid_score
+	PriorityRule      string   `json:"priority_rule,omitempty"`       // "" (inherit global) | latency_first | speed_first
 	AutoFailover      *bool    `json:"auto_failover,omitempty"`       // only applies to selector strategy
 	FailoverTrigger   string   `json:"failover_trigger,omitempty"`    // "" (default high_latency_or_unavailable) | high_latency_or_unavailable | unavailable_only
 	HighLatencyMS     int      `json:"high_latency_ms,omitempty"`     // 0 = inherit global healthSettings.HighLatencyMS
@@ -1458,8 +1458,10 @@ func decodeGroupAutoFailover(raw int) *bool {
 
 func normalizeGroupPriorityRule(raw string) string {
 	switch strings.TrimSpace(raw) {
-	case "latency_first", "speed_first", "hybrid_score":
+	case "latency_first", "speed_first":
 		return strings.TrimSpace(raw)
+	case "hybrid_score":
+		return "latency_first"
 	default:
 		return ""
 	}

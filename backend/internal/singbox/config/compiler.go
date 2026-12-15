@@ -530,15 +530,23 @@ func Compile(in CompileInput) (*CompileOutput, error) {
 			return ob
 		case "failover":
 			trigger := storage.CanonicalFailoverTrigger(g.FailoverTrigger)
-			defaultTol := g.HighLatencyMS
-			if defaultTol <= 0 {
-				defaultTol = in.HighLatencyMS
+			// sing-box urltest.tolerance is a latency DELTA (current - best > tolerance), NOT an absolute
+			// ceiling. Using HighLatencyMS (e.g. 800ms) or the legacy UI default (1000ms) here kept a
+			// ~1000ms node pinned over a ~500ms peer. Use a modest delta tolerance (default 150ms, or
+			// custom g.ToleranceMS when below the group's high-latency ceiling) for high_latency_or_unavailable.
+			highLat := g.HighLatencyMS
+			if highLat <= 0 {
+				highLat = in.HighLatencyMS
 			}
-			if defaultTol <= 0 {
-				defaultTol = 800
+			if highLat <= 0 {
+				highLat = 800
 			}
-			// Failover triggers strictly off HighLatencyMS (never overridden by urltest ToleranceMS).
-			rawTol := defaultTol
+			rawTol := g.ToleranceMS
+			defaultTol := 150
+			if rawTol >= highLat {
+				// Guard legacy v1.2.1 failover groups that persisted tolerance_ms=1000 from the old UI default.
+				rawTol = 0
+			}
 			if trigger == "unavailable_only" {
 				// Stick firmly to the primary healthy node; only fail over when unreachable/timeout.
 				rawTol = 65535

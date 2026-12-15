@@ -94,6 +94,7 @@ type Server struct {
 	startedAt               time.Time
 	nodeIPCacheMu           sync.RWMutex
 	nodeIPCache             map[string]resolvedNodeIPEntry
+	compiledNodeIPs         map[string]map[string]bool
 	lastNodeIPRefresh       time.Time
 	ruleSetSyncMu           sync.Mutex
 	lastRuleSetCheck        time.Time

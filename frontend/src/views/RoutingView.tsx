@@ -53,6 +53,7 @@ const DEFAULT_PROFILE: RoutingProfile = {
   allow_lan_broadcast: false,
   bypass_cn: true,
   bypass_proxy_nodes: false,
+  bypass_proxy_nodes_auto_reload: false,
   webrtc_mode: "block",
   webrtc_exempt_p2p: false,
   local_dns: "223.5.5.5",
@@ -282,6 +283,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
             : "direct",
       bypass_cn: strategy === "whitelist",
       bypass_proxy_nodes: Boolean(routing.bypass_proxy_nodes),
+      bypass_proxy_nodes_auto_reload: Boolean(routing.bypass_proxy_nodes && routing.bypass_proxy_nodes_auto_reload),
       webrtc_mode: routing.webrtc_mode || "block",
       webrtc_exempt_p2p: Boolean(routing.webrtc_exempt_p2p),
       pre_resolve_ipv4: Boolean(routing.pre_resolve_ipv4),
@@ -454,6 +456,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
         custom_final_outbound: draft.custom_final_outbound === "direct" ? "direct" : "proxy",
         bypass_cn: effectiveRuleStrategy === "whitelist",
         bypass_proxy_nodes: Boolean(draft.bypass_proxy_nodes),
+        bypass_proxy_nodes_auto_reload: Boolean(draft.bypass_proxy_nodes && draft.bypass_proxy_nodes_auto_reload),
         pre_resolve_ipv4: Boolean(draft.pre_resolve_ipv4),
         hijack_dns: draft.hijack_dns !== false,
         fake_ip: draft.hijack_dns === false ? false : Boolean(draft.fake_ip),
@@ -1199,20 +1202,47 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                 ) : null}
 
                 {/* Anti-Nesting: Bypass Saved Proxy Nodes (Address + Port) */}
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-sm">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="font-medium text-foreground">{tr("routing.bypassProxyNodes")}</span>
-                    <HelpTip
-                      ariaLabel={tr("routing.bypassProxyNodes")}
-                      text={tr("routing.bypassProxyNodesHint")}
+                <div className="space-y-2 rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-sm">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="font-medium text-foreground">{tr("routing.bypassProxyNodes")}</span>
+                      <HelpTip
+                        ariaLabel={tr("routing.bypassProxyNodes")}
+                        text={tr("routing.bypassProxyNodesHint")}
+                      />
+                    </div>
+                    <Switch
+                      className="shrink-0"
+                      aria-label={tr("routing.bypassProxyNodes")}
+                      checked={Boolean(draft.bypass_proxy_nodes)}
+                      onCheckedChange={(checked) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          bypass_proxy_nodes: checked,
+                          bypass_proxy_nodes_auto_reload: checked ? prev.bypass_proxy_nodes_auto_reload : false,
+                        }))
+                      }
                     />
                   </div>
-                  <Switch
-                    className="shrink-0"
-                    aria-label={tr("routing.bypassProxyNodes")}
-                    checked={Boolean(draft.bypass_proxy_nodes)}
-                    onCheckedChange={(checked) => setDraft((prev) => ({ ...prev, bypass_proxy_nodes: checked }))}
-                  />
+                  {draft.bypass_proxy_nodes ? (
+                    <div className="flex items-center justify-between gap-3 border-t border-border/50 pt-2 text-xs">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="text-muted-foreground">{tr("routing.bypassProxyNodesAutoReload")}</span>
+                        <HelpTip
+                          ariaLabel={tr("routing.bypassProxyNodesAutoReload")}
+                          text={tr("routing.bypassProxyNodesAutoReloadHint")}
+                        />
+                      </div>
+                      <Switch
+                        className="shrink-0"
+                        aria-label={tr("routing.bypassProxyNodesAutoReload")}
+                        checked={Boolean(draft.bypass_proxy_nodes_auto_reload)}
+                        onCheckedChange={(checked) =>
+                          setDraft((prev) => ({ ...prev, bypass_proxy_nodes_auto_reload: checked }))
+                        }
+                      />
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* 3-Way All-Node Outage Policy */}
