@@ -31,8 +31,10 @@ import {
   encodeRoutingShareString,
 } from "./routingShare.ts";
 import { normalizeThemeMode, resolveColorScheme } from "./theme.ts";
+import { isPointOutsideRect, swallowNextClickAfterDismiss } from "./overlayDismiss.ts";
 import {
   ALL_PROTOCOLS,
+  splitInputLayoutClasses,
   buildApiUrl,
   buildNodeFilterTabs,
   buildWsUrl,
@@ -539,5 +541,99 @@ describe("v1.0.0 frontend modules", () => {
       ),
       "Bypass CN · No Custom",
     );
+  });
+
+  it("detects outside-rect coordinates and swallows only the single trailing click after overlay dismiss", () => {
+    const rect = { left: 100, right: 300, top: 200, bottom: 500 };
+    assert.equal(isPointOutsideRect(200, 350, rect), false);
+    assert.equal(isPointOutsideRect(100, 200, rect), false);
+    assert.equal(isPointOutsideRect(99, 350, rect), true);
+    assert.equal(isPointOutsideRect(200, 150, rect), true);
+    assert.equal(isPointOutsideRect(320, 400, rect), true);
+
+    // Mock window event target for swallowNextClickAfterDismiss
+    const listeners = new Set<EventListener>();
+    let clearedTimer = false;
+    const fakeWin = {
+      addEventListener: (_type: string, fn: EventListener) => {
+        listeners.add(fn);
+      },
+      removeEventListener: (_type: string, fn: EventListener) => {
+        listeners.delete(fn);
+      },
+      setTimeout: (() => 42) as unknown as Window["setTimeout"],
+      clearTimeout: () => {
+        clearedTimer = true;
+      },
+    };
+
+    swallowNextClickAfterDismiss(120, 80, 450, fakeWin);
+    assert.equal(listeners.size, 1);
+
+    // Far-away click does NOT get swallowed prematurely
+    let farPrevented = false;
+    const farEv = {
+      clientX: 400,
+      clientY: 400,
+      preventDefault: () => {
+        farPrevented = true;
+      },
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {},
+    } as unknown as Event;
+    for (const fn of [...listeners]) fn(farEv);
+    assert.equal(farPrevented, false);
+    assert.equal(listeners.size, 1);
+
+    // Trailing ghost click near backdrop tap IS swallowed and immediately self-cleans
+    let prevented = false;
+    let stopped = false;
+    let immediateStopped = false;
+    const ghostEv = {
+      clientX: 124,
+      clientY: 78,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopPropagation: () => {
+        stopped = true;
+      },
+      stopImmediatePropagation: () => {
+        immediateStopped = true;
+      },
+    } as unknown as Event;
+    for (const fn of [...listeners]) fn(ghostEv);
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(immediateStopped, true);
+    assert.equal(listeners.size, 0);
+    assert.equal(clearedTimer, true);
+  });
+
+  it("splits Input wrapper layout classes from inner input classes cleanly", () => {
+    assert.deepEqual(splitInputLayoutClasses(undefined), {
+      wrapperClass: "w-full",
+      inputClass: "",
+    });
+    assert.deepEqual(splitInputLayoutClasses("pl-8"), {
+      wrapperClass: "w-full",
+      inputClass: "pl-8",
+    });
+    assert.deepEqual(splitInputLayoutClasses("h-8 flex-1 text-xs"), {
+      wrapperClass: "flex-1",
+      inputClass: "h-8 text-xs",
+    });
+    assert.deepEqual(splitInputLayoutClasses("h-8 min-h-0 min-w-0 flex-1 sm:max-w-52 text-xs"), {
+      wrapperClass: "min-w-0 flex-1 sm:max-w-52",
+      inputClass: "h-8 min-h-0 text-xs",
+    });
+    assert.deepEqual(splitInputLayoutClasses("w-36 font-mono text-xs"), {
+      wrapperClass: "w-36",
+      inputClass: "font-mono text-xs",
+    });
+    assert.deepEqual(splitInputLayoutClasses("font-mono text-xs sm:flex-1"), {
+      wrapperClass: "w-full sm:flex-1",
+      inputClass: "font-mono text-xs",
+    });
   });
 });

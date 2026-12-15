@@ -1837,7 +1837,7 @@ export function ProxiesView() {
       <div className="space-y-2 md:space-y-0 md:flex md:flex-wrap md:items-center md:justify-between md:gap-2">
         <div className="flex items-center gap-2 md:min-w-[20rem] md:flex-1 md:flex-wrap">
           <search className="relative flex-1 min-w-0 md:min-w-44">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 z-10 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
             <Input
               aria-label={tr("proxies.searchPlaceholder")}
               className="pl-8"

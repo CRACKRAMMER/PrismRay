@@ -40,6 +40,7 @@ import {
   useConnectionsTelemetry,
 } from "../store/appStore.ts";
 import { BottomSheetDialog, ContextInspector, useIsMobile } from "../components/ContextInspector.tsx";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 import { TruncateTip } from "../components/HoverPopover.tsx";
 import { SwipeActionRow } from "../components/SwipeActionRow.tsx";
 import { ColumnResizeHandle } from "../components/ColumnResizeHandle.tsx";
@@ -229,6 +230,9 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     if (!colMenuOpen || isMobile) return;
     const onPointerDown = (e: PointerEvent) => {
       if (colMenuRef.current && !colMenuRef.current.contains(e.target as Node)) {
+        e.preventDefault();
+        e.stopPropagation();
+        swallowNextClickAfterDismiss(e.clientX, e.clientY);
         setColMenuOpen(false);
       }
     };
@@ -680,7 +684,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
       {/* Multi-Faceted Filter Bar */}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-[1.6fr_0.75fr_0.85fr_1fr]">
         <search className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 z-10 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
           <Input
             aria-label={tr("connections.searchPlaceholder")}
             className="pl-8"

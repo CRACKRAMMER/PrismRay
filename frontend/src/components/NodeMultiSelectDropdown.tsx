@@ -13,6 +13,7 @@ import {
 } from "../lib/helpers.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, useIsMobile } from "./ContextInspector.tsx";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 
 export type ListenerExitValue =
   | { kind: "default" }
@@ -150,6 +151,9 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
       if (!target) return;
       if (containerRef.current?.contains(target)) return;
       if (popoverRef.current?.contains(target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      swallowNextClickAfterDismiss(e.clientX, e.clientY);
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -354,9 +358,14 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
         {search ? (
           <button
             type="button"
-            onClick={() => setSearch("")}
+            tabIndex={-1}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setSearch("");
+              searchInputRef.current?.focus({ preventScroll: true });
+            }}
             aria-label="Clear search"
-            className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground"
+            className="shrink-0 rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>

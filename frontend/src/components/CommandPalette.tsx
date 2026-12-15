@@ -14,9 +14,15 @@ import {
   Settings2,
   Shield,
   Split,
+  X,
 } from "lucide-react";
 import { formatLatency } from "../lib/helpers.ts";
 import { api, formatApiError, isAndroidClient } from "../lib/api.ts";
+import {
+  type ClientPoint,
+  isPointOutsideRect,
+  swallowNextClickAfterDismiss,
+} from "../lib/overlayDismiss.ts";
 import { type NavTab, useAppStore } from "../store/appStore.ts";
 
 interface CommandEntry {
@@ -32,6 +38,7 @@ interface CommandEntry {
 
 export function CommandPalette() {
   const {
+    locale,
     tr,
     commandPaletteOpen,
     setCommandPaletteOpen,
@@ -54,7 +61,7 @@ export function CommandPalette() {
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const pointerDownOutsideRef = useRef(false);
+  const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -402,22 +409,54 @@ export function CommandPalette() {
       ref={dialogRef}
       className="command-palette-dialog text-popover-foreground"
       {...({ closedby: "any" } as Record<string, string>)}
-      onClose={() => {
+      onClose={(e) => {
+        if (e.target !== dialogRef.current) return;
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         if (dialogRef.current) dialogRef.current.returnValue = "";
         setCommandPaletteOpen(false);
       }}
       onCancel={(e) => {
         e.preventDefault();
+        e.stopPropagation();
         setCommandPaletteOpen(false);
       }}
       onPointerDown={(e) => {
-        pointerDownOutsideRef.current = e.target === dialogRef.current;
-      }}
-      onPointerUp={(e) => {
-        if (pointerDownOutsideRef.current && e.target === dialogRef.current) {
-          pointerDownOutsideRef.current = false;
-          setCommandPaletteOpen(false);
+        e.stopPropagation();
+        const dlg = dialogRef.current;
+        if (!dlg || e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
+          return;
         }
+        pointerDownOutsideRef.current = isPointOutsideRect(
+          e.clientX,
+          e.clientY,
+          dlg.getBoundingClientRect(),
+        )
+          ? { x: e.clientX, y: e.clientY }
+          : null;
+      }}
+      onPointerCancel={() => {
+        pointerDownOutsideRef.current = null;
+      }}
+      onClick={(e) => {
+        const dlg = dialogRef.current;
+        const startedOutside = pointerDownOutsideRef.current;
+        if (e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
+          return;
+        }
+        if (startedOutside && dlg && isPointOutsideRect(e.clientX, e.clientY, dlg.getBoundingClientRect())) {
+          pointerDownOutsideRef.current = null;
+          e.preventDefault();
+          e.stopPropagation();
+          setCommandPaletteOpen(false);
+          return;
+        }
+        pointerDownOutsideRef.current = null;
       }}
     >
       <div onKeyDown={handleKeyDown} className="flex flex-col max-h-[min(70dvh,540px)]">
@@ -435,6 +474,22 @@ export function CommandPalette() {
             aria-label={tr("cmd.placeholder")}
             className="w-full bg-transparent text-[13px] max-md:text-[15px] text-foreground placeholder:text-muted-foreground focus:outline-none min-h-8 max-md:min-h-10"
           />
+          {query ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setQuery("");
+                setActiveIdx(0);
+                inputRef.current?.focus({ preventScroll: true });
+              }}
+              aria-label={locale === "zh-CN" ? "清除" : "Clear"}
+              className="inline-flex h-6 w-6 max-md:h-8 max-md:w-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
           <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[11px] mono-num rounded-[4px] border border-border bg-muted text-muted-foreground">
             ESC
           </kbd>

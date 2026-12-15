@@ -649,3 +649,49 @@ export function formatListenerPolicySummary(l: ListenerPolicyLike, locale: strin
       return null;
   }
 }
+
+const RESPONSIVE_PREFIX_RE = /^(?:(?:sm|md|lg|xl|2xl|max-sm|max-md|max-lg|max-xl|max-2xl):)+$/;
+const WRAPPER_LAYOUT_BASE_RE =
+  /^(?:flex-(?:1|auto|initial|none|\[.+\])|grow(?:-\S+)?|shrink(?:-\S+)?|basis-\S+|(?:min-|max-)?w-\S+|m[xytrblse]?-\S+|(?:self|justify-self|place-self)-\S+|col-(?:span|start|end)-\S+|order-\S+)$/;
+const UNPREFIXED_WIDTH_OR_FLEX_RE =
+  /^(?:flex-(?:1|auto|initial|none|\[.+\])|grow(?:-\S+)?|basis-\S+|w-\S+)$/;
+
+/**
+ * Splits caller-supplied <Input className="..."> tokens into outer wrapper layout classes
+ * (flex/width/margin/grid placement) vs inner <input> styling classes (height/padding/font/colors),
+ * preserving flex-1, w-*, and responsive width layouts when wrapping <input> with an inline clear button.
+ */
+export function splitInputLayoutClasses(className?: string): {
+  wrapperClass: string;
+  inputClass: string;
+} {
+  const tokens = (className || "").trim().split(/\s+/).filter(Boolean);
+  const wrapperTokens: string[] = [];
+  const inputTokens: string[] = [];
+  let hasUnprefixedSizing = false;
+
+  for (const tok of tokens) {
+    const lastColon = tok.lastIndexOf(":");
+    const prefix = lastColon >= 0 ? tok.slice(0, lastColon + 1) : "";
+    const rawBase = lastColon >= 0 ? tok.slice(lastColon + 1) : tok;
+    const base = rawBase.startsWith("-") ? rawBase.slice(1) : rawBase;
+    const isWrapperScope = prefix === "" || RESPONSIVE_PREFIX_RE.test(prefix);
+
+    if (isWrapperScope && WRAPPER_LAYOUT_BASE_RE.test(base)) {
+      wrapperTokens.push(tok);
+      if (prefix === "" && UNPREFIXED_WIDTH_OR_FLEX_RE.test(base)) {
+        hasUnprefixedSizing = true;
+      }
+    } else {
+      inputTokens.push(tok);
+    }
+  }
+
+  if (!hasUnprefixedSizing) {
+    wrapperTokens.unshift("w-full");
+  }
+  return {
+    wrapperClass: wrapperTokens.join(" "),
+    inputClass: inputTokens.join(" "),
+  };
+}

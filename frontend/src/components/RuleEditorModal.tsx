@@ -3,6 +3,11 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronDown, Smartphone, X } from "lucide-react";
 import { androidBridge, type GroupConfig, type ListenConfig, type NodeConfig, type RoutingRule } from "../lib/api.ts";
+import {
+  type ClientPoint,
+  isPointOutsideRect,
+  swallowNextClickAfterDismiss,
+} from "../lib/overlayDismiss.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { AndroidAppPicker } from "./AndroidAppPicker.tsx";
 import { Button } from "./ui/button.tsx";
@@ -504,7 +509,7 @@ export function RuleEditorModal({
   const { tr } = useAppStore();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  const pointerDownOutsideRef = useRef(false);
+  const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -527,20 +532,52 @@ export function RuleEditorModal({
       className="m-auto flex max-h-[88dvh] w-[min(94vw,46rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover p-0 text-popover-foreground"
       onCancel={(e) => {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }}
-      onClose={() => {
+      onClose={(e) => {
+        if (e.target !== dialogRef.current) return;
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         if (dialogRef.current) dialogRef.current.returnValue = "";
         onClose();
       }}
       onPointerDown={(e) => {
-        pointerDownOutsideRef.current = e.target === dialogRef.current;
-      }}
-      onPointerUp={(e) => {
-        if (pointerDownOutsideRef.current && e.target === dialogRef.current) {
-          pointerDownOutsideRef.current = false;
-          onClose();
+        e.stopPropagation();
+        const dlg = dialogRef.current;
+        if (!dlg || e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
+          return;
         }
+        pointerDownOutsideRef.current = isPointOutsideRect(
+          e.clientX,
+          e.clientY,
+          dlg.getBoundingClientRect(),
+        )
+          ? { x: e.clientX, y: e.clientY }
+          : null;
+      }}
+      onPointerCancel={() => {
+        pointerDownOutsideRef.current = null;
+      }}
+      onClick={(e) => {
+        const dlg = dialogRef.current;
+        const startedOutside = pointerDownOutsideRef.current;
+        if (e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
+          return;
+        }
+        if (startedOutside && dlg && isPointOutsideRect(e.clientX, e.clientY, dlg.getBoundingClientRect())) {
+          pointerDownOutsideRef.current = null;
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+          return;
+        }
+        pointerDownOutsideRef.current = null;
       }}
     >
       <div className="flex items-center justify-between border-b border-border px-5 py-3.5">

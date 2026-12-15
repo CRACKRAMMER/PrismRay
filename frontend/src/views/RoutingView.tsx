@@ -26,6 +26,7 @@ import {
   isAndroidClient,
 } from "../lib/api.ts";
 import { isRoutingProfileEqual, isRuleSetReady } from "../lib/helpers.ts";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, ContextInspector } from "../components/ContextInspector.tsx";
 import { DnsDiagnosticsCard } from "../components/DnsDiagnosticsCard.tsx";
@@ -311,16 +312,19 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     if (!presetsOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       if (presetsMenuRef.current && !presetsMenuRef.current.contains(e.target as Node)) {
+        e.preventDefault();
+        e.stopPropagation();
+        swallowNextClickAfterDismiss(e.clientX, e.clientY);
         setPresetsOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setPresetsOpen(false);
     };
-    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [presetsOpen]);

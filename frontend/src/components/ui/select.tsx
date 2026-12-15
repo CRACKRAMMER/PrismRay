@@ -4,6 +4,7 @@ import * as React from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
 import { cn } from "../../lib/utils.ts";
+import { swallowNextClickAfterDismiss } from "../../lib/overlayDismiss.ts";
 import { BottomSheetDialog } from "../ContextInspector.tsx";
 
 export interface SelectProps
@@ -204,6 +205,9 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
         if (!target) return;
         if (triggerRef.current?.contains(target)) return;
         if (popoverRef.current?.contains(target)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        swallowNextClickAfterDismiss(e.clientX, e.clientY);
         setOpen(false);
       };
       const onReposition = (e?: Event) => {

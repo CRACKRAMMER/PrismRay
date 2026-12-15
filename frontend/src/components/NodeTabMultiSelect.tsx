@@ -6,6 +6,7 @@ import { Check, ChevronDown, Lock, Minus, Pencil, Plus, Tag, Trash2, X } from "l
 import { type NodeFilterTab } from "../lib/helpers.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, useIsMobile } from "./ContextInspector.tsx";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 import { Button } from "./ui/button.tsx";
 import { Input } from "./ui/input.tsx";
 
@@ -108,6 +109,9 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
       if (!target) return;
       if (containerRef.current?.contains(target)) return;
       if (popoverRef.current?.contains(target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      swallowNextClickAfterDismiss(e.clientX, e.clientY);
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {

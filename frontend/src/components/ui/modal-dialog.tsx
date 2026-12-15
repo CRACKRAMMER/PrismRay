@@ -2,6 +2,11 @@
 
 import React, { useEffect, useRef } from "react";
 import { cn } from "../../lib/utils.ts";
+import {
+  type ClientPoint,
+  isPointOutsideRect,
+  swallowNextClickAfterDismiss,
+} from "../../lib/overlayDismiss.ts";
 
 export interface ModalDialogProps {
   open: boolean;
@@ -14,7 +19,8 @@ export interface ModalDialogProps {
 
 /**
  * Accessible native modal <dialog> wrapper promoted to browser top layer via showModal().
- * Uses native closedby="any" light dismiss where supported with a bounding-box pointer fallback.
+ * Uses native closedby="any" light dismiss with click-through suppression and a bounding-box
+ * click fallback for browsers without closedby support.
  */
 export function ModalDialog({
   open,
@@ -25,30 +31,22 @@ export function ModalDialog({
   children,
 }: ModalDialogProps) {
   const dlgRef = useRef<HTMLDialogElement | null>(null);
-  const pointerDownOutsideRef = useRef(false);
+  const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
 
   useEffect(() => {
     const dlg = dlgRef.current;
     if (!dlg) return;
     if (open) {
-      pointerDownOutsideRef.current = false;
+      pointerDownOutsideRef.current = null;
       if (!dlg.open) {
         dlg.showModal();
         dlg.focus({ preventScroll: true });
       }
     } else if (dlg.open) {
-      pointerDownOutsideRef.current = false;
+      pointerDownOutsideRef.current = null;
       dlg.close();
     }
   }, [open]);
-
-  const supportsClosedBy =
-    typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype;
-
-  const isPointerOutside = (e: React.MouseEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
-    const r = dialog.getBoundingClientRect();
-    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-  };
 
   return (
     <dialog
@@ -59,26 +57,51 @@ export function ModalDialog({
       {...({ closedby: "any" } as Record<string, string>)}
       onCancel={(e) => {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }}
-      onClose={() => {
+      onClose={(e) => {
+        if (e.target !== dlgRef.current) return;
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         if (open) onClose();
       }}
       onPointerDown={(e) => {
-        if (supportsClosedBy) return;
+        e.stopPropagation();
         const dlg = dlgRef.current;
-        pointerDownOutsideRef.current = Boolean(
-          dlg && e.target === dlg && isPointerOutside(e, dlg),
-        );
+        if (!dlg || e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
+          return;
+        }
+        pointerDownOutsideRef.current = isPointOutsideRect(
+          e.clientX,
+          e.clientY,
+          dlg.getBoundingClientRect(),
+        )
+          ? { x: e.clientX, y: e.clientY }
+          : null;
+      }}
+      onPointerCancel={() => {
+        pointerDownOutsideRef.current = null;
       }}
       onClick={(e) => {
-        if (supportsClosedBy) return;
         const dlg = dlgRef.current;
         const startedOutside = pointerDownOutsideRef.current;
-        pointerDownOutsideRef.current = false;
-        if (startedOutside && dlg && e.target === dlg && isPointerOutside(e, dlg)) {
-          onClose();
+        if (e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
+          return;
         }
+        if (startedOutside && dlg && isPointOutsideRect(e.clientX, e.clientY, dlg.getBoundingClientRect())) {
+          pointerDownOutsideRef.current = null;
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+          return;
+        }
+        pointerDownOutsideRef.current = null;
       }}
       className={cn("prism-modal-dialog outline-none", className)}
     >

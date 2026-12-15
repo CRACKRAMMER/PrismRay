@@ -161,6 +161,12 @@ export function ListenerRoutingModal({
         role="dialog"
         aria-modal="true"
         aria-label={tr("settings.listenerPolicyTitle")}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
       >
         <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-[12px] border border-border bg-card text-foreground shadow-2xl">
           <div className="flex items-center justify-between border-b border-border px-5 py-3.5">

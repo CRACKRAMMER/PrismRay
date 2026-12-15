@@ -6,6 +6,7 @@ import { CheckSquare, Copy, CopyPlus, Gauge, Pencil, Play, QrCode, Square, Star,
 import { type NodeConfig } from "../lib/api.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, useIsMobile } from "./ContextInspector.tsx";
+import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 
 export interface NodeContextMenuState {
   x: number;
@@ -106,6 +107,9 @@ export function NodeContextMenu({
 
     const onPointerDown = (e: PointerEvent) => {
       if (el && !el.contains(e.target as Node)) {
+        e.preventDefault();
+        e.stopPropagation();
+        swallowNextClickAfterDismiss(e.clientX, e.clientY);
         onClose();
       }
     };

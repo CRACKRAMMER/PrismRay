@@ -4,6 +4,11 @@ import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useAppStore } from "../store/appStore.ts";
+import {
+  type ClientPoint,
+  isPointOutsideRect,
+  swallowNextClickAfterDismiss,
+} from "../lib/overlayDismiss.ts";
 
 const DRAWER_WIDTH_STORAGE_KEY = "prismray.drawerWidth";
 const DEFAULT_DRAWER_WIDTH = 460;
@@ -68,7 +73,7 @@ export function ContextInspector({
   const { tr } = useAppStore();
   const isMobile = useIsMobile();
   const dlgRef = useRef<HTMLDialogElement | null>(null);
-  const pointerDownOutsideRef = useRef(false);
+  const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
   const headingId = useId();
   const [drawerWidth, setDrawerWidth] = useState<number>(() => loadStoredDrawerWidth());
   const [isResizing, setIsResizing] = useState(false);
@@ -86,7 +91,7 @@ export function ContextInspector({
     const dlg = dlgRef.current;
     if (!dlg) return;
     if (open) {
-      pointerDownOutsideRef.current = false;
+      pointerDownOutsideRef.current = null;
       if (!dlg.open) {
         dlg.showModal();
         // Focus the dialog surface itself instead of auto-focusing the Close button
@@ -94,7 +99,7 @@ export function ContextInspector({
         dlg.focus({ preventScroll: true });
       }
     } else if (dlg.open) {
-      pointerDownOutsideRef.current = false;
+      pointerDownOutsideRef.current = null;
       dlg.close();
     }
   }, [open]);
@@ -139,11 +144,6 @@ export function ContextInspector({
     [drawerWidth, isMobile],
   );
 
-  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
-    const r = dialog.getBoundingClientRect();
-    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-  };
-
   if (!open) return null;
 
   const dialogNode = (
@@ -157,33 +157,55 @@ export function ContextInspector({
           : undefined
       }
       aria-labelledby={headingId}
-      {...({ closedby: "closerequest" } as Record<string, string>)}
+      {...({ closedby: "any" } as Record<string, string>)}
       onCancel={(e) => {
         e.stopPropagation();
       }}
       onClose={(e) => {
         e.stopPropagation();
         if (e.target !== dlgRef.current) return;
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          // Native closedby="any" light-dismiss closes during pointerup; swallow the trailing click.
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         if (dlgRef.current) dlgRef.current.returnValue = "";
         onClose();
       }}
       onPointerDown={(e) => {
         e.stopPropagation();
         const dlg = dlgRef.current;
-        if (e.target !== dlg) {
-          pointerDownOutsideRef.current = false;
+        if (!dlg || e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
           return;
         }
-        pointerDownOutsideRef.current = Boolean(dlg && isPointerOutside(e, dlg));
+        pointerDownOutsideRef.current = isPointOutsideRect(
+          e.clientX,
+          e.clientY,
+          dlg.getBoundingClientRect(),
+        )
+          ? { x: e.clientX, y: e.clientY }
+          : null;
       }}
-      onPointerUp={(e) => {
-        e.stopPropagation();
+      onPointerCancel={() => {
+        pointerDownOutsideRef.current = null;
+      }}
+      onClick={(e) => {
         const dlg = dlgRef.current;
-        if (e.target === dlg && pointerDownOutsideRef.current && dlg && isPointerOutside(e, dlg)) {
-          pointerDownOutsideRef.current = false;
-          dlg.close();
+        const startedOutside = pointerDownOutsideRef.current;
+        if (e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
+          return;
         }
-        pointerDownOutsideRef.current = false;
+        if (startedOutside && dlg && isPointOutsideRect(e.clientX, e.clientY, dlg.getBoundingClientRect())) {
+          pointerDownOutsideRef.current = null;
+          e.preventDefault();
+          e.stopPropagation();
+          dlg.close();
+          return;
+        }
+        pointerDownOutsideRef.current = null;
       }}
     >
       {!isMobile ? (
@@ -268,20 +290,20 @@ export function BottomSheetDialog({
 }) {
   const { tr } = useAppStore();
   const dlgRef = useRef<HTMLDialogElement | null>(null);
-  const pointerDownOutsideRef = useRef(false);
+  const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
   const headingId = useId();
 
   useEffect(() => {
     const dlg = dlgRef.current;
     if (!dlg) return;
     if (open) {
-      pointerDownOutsideRef.current = false;
+      pointerDownOutsideRef.current = null;
       if (!dlg.open) {
         dlg.showModal();
         dlg.focus({ preventScroll: true });
       }
     } else if (dlg.open) {
-      pointerDownOutsideRef.current = false;
+      pointerDownOutsideRef.current = null;
       dlg.close();
     }
   }, [open]);
@@ -294,13 +316,19 @@ export function BottomSheetDialog({
       tabIndex={-1}
       className="bottom-sheet outline-none"
       aria-labelledby={headingId}
-      {...({ closedby: "closerequest" } as Record<string, string>)}
+      {...({ closedby: "any" } as Record<string, string>)}
       onCancel={(e) => {
         e.stopPropagation();
       }}
       onClose={(e) => {
         e.stopPropagation();
         if (e.target !== dlgRef.current) return;
+        const outsidePt = pointerDownOutsideRef.current;
+        pointerDownOutsideRef.current = null;
+        if (outsidePt) {
+          // Swallow trailing synthetic click emitted after backdrop light-dismiss on touch/WebView.
+          swallowNextClickAfterDismiss(outsidePt.x, outsidePt.y);
+        }
         if (dlgRef.current) dlgRef.current.returnValue = "";
         onClose();
       }}
@@ -308,26 +336,35 @@ export function BottomSheetDialog({
         e.stopPropagation();
         const dlg = dlgRef.current;
         if (!dlg || e.target !== dlg) {
-          pointerDownOutsideRef.current = false;
+          pointerDownOutsideRef.current = null;
           return;
         }
-        const r = dlg.getBoundingClientRect();
-        pointerDownOutsideRef.current = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        pointerDownOutsideRef.current = isPointOutsideRect(
+          e.clientX,
+          e.clientY,
+          dlg.getBoundingClientRect(),
+        )
+          ? { x: e.clientX, y: e.clientY }
+          : null;
       }}
-      onPointerUp={(e) => {
-        e.stopPropagation();
+      onPointerCancel={() => {
+        pointerDownOutsideRef.current = null;
+      }}
+      onClick={(e) => {
         const dlg = dlgRef.current;
-        if (!dlg || e.target !== dlg) {
-          pointerDownOutsideRef.current = false;
+        const startedOutside = pointerDownOutsideRef.current;
+        if (e.target !== dlg) {
+          pointerDownOutsideRef.current = null;
           return;
         }
-        const r = dlg.getBoundingClientRect();
-        const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-        if (pointerDownOutsideRef.current && outside) {
-          pointerDownOutsideRef.current = false;
+        if (startedOutside && dlg && isPointOutsideRect(e.clientX, e.clientY, dlg.getBoundingClientRect())) {
+          pointerDownOutsideRef.current = null;
+          e.preventDefault();
+          e.stopPropagation();
           dlg.close();
+          return;
         }
-        pointerDownOutsideRef.current = false;
+        pointerDownOutsideRef.current = null;
       }}
     >
       <div className="pt-2 pb-1 flex justify-center border-b border-border bg-card rounded-t-[12px]">
