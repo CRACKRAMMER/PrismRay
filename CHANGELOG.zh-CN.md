@@ -4,6 +4,14 @@ PrismRay 的所有重要变更均记录于此文件。
 
 > For the English changelog, see [CHANGELOG.md](CHANGELOG.md).
 
+## [1.2.2] - 2026-12-16
+
+### 版本亮点
+- **Android 延迟测速超时、VPN `protect.sock` 与切网 DNS 深度修复**：使用 `Os.dup()` 修复 `ProxyVpnService` 中 `protect.sock` / `owner.sock` 的内核 FD 双重关闭与 GC 误关复用句柄问题，为每个监听实例引入独立退出标志并扩容 `protect` 线程池；在 `MainActivity` 注册进程级 `ConnectivityManager.registerDefaultNetworkCallback` 与切回前台强制刷新，确保未开 VPN 时 Wi-Fi ↔ 蜂窝切网也能实时同步系统 DNS；`androiddns` 新增实现 `net.PacketConn` 的 `failoverUDPConn`，遇到旧网络死 DNS 首包即自动切至备用 DNS 并冷却 30s；`effectiveProtectPath()` / `effectiveOwnerPath()` 改为真实 Unix Socket 拨号探活；禁止 `ProxyVpnService` 退出后后端无头复活 `libsingbox.so`；Android 编译配置不再输出失效的 `type: "local"` DNS；为 `singbox-android` `protectFD()` 增加 2s 拨号超时；移除 `clashapi.Client` 硬编码 15s 超时并优化连接池与空闲连接释放；Android 沙盒测速透传原生环境变量并串行排队以防并发多核撑爆内存。
+- **路由器低内存稳定、`failover` 容差与 `speed_first` 策略组选路升级**：将 `BypassProxyNodesAutoReload` 默认设为关闭，收紧 512 MiB OpenWrt 自动分级内存档位（控制面 `24MiB` / 内核 `48MiB` / `GOGC=50`，配合 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 生效）；将 `failover` 切换容差提升至 `150ms`（保留旧 `1000ms` 兼容防抖）；支持多策略组并发测速动画、上游 `DetourID` 策略组自底向上预探测以及 `speed_first` 专属 `speed_down` 下载测速（移除 `hybrid_score`）；修复 `urltest` / `failover` 策略组在 `speed_first` 测完后被纯延迟重测覆盖的问题（改为直接热切并保持带宽最优节点，故障时自动回退优选）；单节点探测遇到上游 `speed_first` 策略组时改为轻量 `urltest` 探活，避免副作用全量下载测速。
+- **蒙版防穿透与全端输入框清除按钮 `×`**：新增共享 `overlayDismiss` 工具，覆盖 `<ModalDialog>`、`<BottomSheetDialog>`、`<ContextInspector>`、`<RuleEditorModal>`、`<NodeFormModal>`、`<CommandPalette>`、桌面下拉浮层、`<HelpTip>`、`<HoverPopover>`、`<ColorWheelPicker>` 与 `<ListenerRoutingModal>`，补齐原生 `<dialog closedby="any">` `onCancel` 吞点击拦截；修复移动端规则预设弹窗被外层监听拦截不可点与自定义规则拖拽误触滚动的问题；为共享 `<Input>` 新增兼容全版本 Android WebView 与 Windows WebView2 的清除 `×` 按钮（修复 `color-mix` / 高度拉伸 / 软键盘失焦 / 密码眼重叠），修复 `||` 默认值受控框清空弹回、日志窄屏搜索挤压、命令面板移动端空态关闭 `×` 及标签筛选器嵌套按钮问题。
+- **核心清理与备份恢复修复**：修复 `buildSudoKillScript` POSIX 环境变量作用域错误（确保 `PRISMRAY_KILL_CFG` 正确传入 `awk` `ENVIRON` 完成提权孤儿核心清理），并修复 `POST /api/restore` 校验节点中转时未传入既有策略组导致合法备份被拒的问题。
+
 ## [1.2.1] - 2026-12-12
 
 ### 版本亮点
