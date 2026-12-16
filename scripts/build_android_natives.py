@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Stage native Android ELF binaries (libprismray.so, libsingbox.so, libxray.so, libhev-socks5-tunnel.so) into jniLibs."""
+"""Stage native Android core ELF binaries (libsingbox.so, libxray.so, libhev-socks5-tunnel.so) into jniLibs."""
 
 from __future__ import annotations
 
@@ -200,28 +200,12 @@ def download_hevtun(abi: str, version: str, dest: Path, allow_unverified: bool =
     extract_hevtun_from_aar(raw, abi, dest)
 
 
-def build_go_backend(abi: str) -> None:
-    out_path = JNI_LIBS_DIR / abi / "libprismray.so"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["CGO_ENABLED"] = "0"
-    env["GOOS"] = "android"
-    env["GOARCH"] = ABI_MAP[abi]["goarch"]
-    cmd = [
-        "go",
-        "-C",
-        str(BACKEND_DIR),
-        "build",
-        "-trimpath",
-        "-ldflags=-s -w",
-        "-o",
-        str(out_path),
-        "./cmd/server",
-    ]
-    print(f"Building Go backend for Android {abi} -> {out_path}")
-    subprocess.run(cmd, env=env, check=True)
-    verify_elf(out_path)
-    set_exec(out_path)
+def clean_legacy_go_backend(abi: str) -> None:
+    """Remove any stale legacy Go control-plane libprismray.so (v2.0+ embeds prismray-core in libfrontend_lib.so)."""
+    legacy = JNI_LIBS_DIR / abi / "libprismray.so"
+    if legacy.exists():
+        legacy.unlink()
+        print(f"Removed legacy Go backend artifact: {legacy}")
 
 
 def _singbox_android_sources_newer_than(binary: Path) -> bool:
@@ -318,7 +302,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hevtun-bin", type=Path, default=None, help="Explicit libhev-socks5-tunnel.so path (single ABI)")
     parser.add_argument("--download", action="store_true", help="Download missing core binaries from GitHub releases")
     parser.add_argument("--allow-unverified", action="store_true", help="Allow downloads without upstream SHA-256 verification")
-    parser.add_argument("--skip-cores", action="store_true", help="Only build Go backend libprismray.so")
+    parser.add_argument("--skip-cores", action="store_true", help="Skip staging sing-box, xray, and hev-socks5-tunnel cores")
     return parser.parse_args()
 
 
@@ -335,7 +319,7 @@ def main() -> int:
         raise SystemExit("--singbox-bin / --xray-bin / --hevtun-bin can only be used with a single ABI")
 
     for abi in abis:
-        build_go_backend(abi)
+        clean_legacy_go_backend(abi)
         if not args.skip_cores:
             xr_dl = (lambda dest, a=abi: download_xray(a, args.xray_version, dest, allow_unverified=args.allow_unverified)) if args.download else None
             ht_dl = (lambda dest, a=abi: download_hevtun(a, args.hevtun_version, dest, allow_unverified=args.allow_unverified)) if args.download else None

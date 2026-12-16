@@ -37,7 +37,10 @@ class BuildLocalReleaseVersioningTests(unittest.TestCase):
             root = Path(tmp)
             (root / 'frontend/src-tauri').mkdir(parents=True)
             (root / 'frontend/src/lib').mkdir(parents=True)
-            (root / 'backend/internal/api').mkdir(parents=True)
+            (root / 'Cargo.toml').write_text(
+                '[workspace]\nmembers = ["crates/prismray-core"]\n[workspace.package]\nversion = "1.0.1"\n',
+                encoding='utf-8',
+            )
             (root / 'frontend/package.json').write_text('{"name":"x","version":"1.0.1"}\n', encoding='utf-8')
             (root / 'frontend/package-lock.json').write_text(
                 json.dumps({'name': 'x', 'version': '1.0.1', 'packages': {'': {'version': '1.0.1'}}}),
@@ -56,16 +59,15 @@ class BuildLocalReleaseVersioningTests(unittest.TestCase):
                 '"app.version": "v1.0.1",\n"app.version": "v1.0.1",\n',
                 encoding='utf-8',
             )
-            (root / 'backend/internal/api/app_update.go').write_text('const AppVersion = "1.0.1"\n', encoding='utf-8')
 
             updated = blr.bump_repo_version(root, 'v1.0.2')
             self.assertEqual(len(updated), 7)
             self.assertIn('"1.0.2"', (root / 'frontend/package.json').read_text(encoding='utf-8'))
+            self.assertIn('version = "1.0.2"', (root / 'Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('version = "1.0.2"', (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('version = "1.0.2"', (root / 'frontend/src-tauri/Cargo.lock').read_text(encoding='utf-8'))
             self.assertIn('foo = { version = "0.1.0" }', (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('"v1.0.2"', (root / 'frontend/src/lib/i18n.ts').read_text(encoding='utf-8'))
-            self.assertIn('AppVersion = "1.0.2"', (root / 'backend/internal/api/app_update.go').read_text(encoding='utf-8'))
 
     def test_format_versioned_artifact_names(self):
         self.assertEqual(

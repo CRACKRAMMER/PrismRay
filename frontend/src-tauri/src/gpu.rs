@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::OnceLock,
-};
+use std::{fs, path::PathBuf, sync::OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -59,7 +55,11 @@ fn config_file_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            return Some(PathBuf::from(appdata).join("prismray").join("desktop-render.json"));
+            return Some(
+                PathBuf::from(appdata)
+                    .join("prismray")
+                    .join("desktop-render.json"),
+            );
         }
     }
     #[cfg(target_os = "macos")]
@@ -76,12 +76,19 @@ fn config_file_path() -> Option<PathBuf> {
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("prismray").join("desktop-render.json"));
+            return Some(
+                PathBuf::from(xdg)
+                    .join("prismray")
+                    .join("desktop-render.json"),
+            );
         }
     }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config").join("prismray").join("desktop-render.json"))
+    std::env::var("HOME").ok().map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("prismray")
+            .join("desktop-render.json")
+    })
 }
 
 fn load_saved_mode() -> GpuMode {
@@ -98,7 +105,8 @@ fn load_saved_mode() -> GpuMode {
 }
 
 fn save_mode(mode: &GpuMode) -> Result<(), String> {
-    let path = config_file_path().ok_or_else(|| "unable to resolve config directory".to_string())?;
+    let path =
+        config_file_path().ok_or_else(|| "unable to resolve config directory".to_string())?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -245,12 +253,17 @@ pub fn init_gpu_environment() {
         GpuMode::Auto => {
             #[cfg(target_os = "linux")]
             {
-                let predisabled =
-                    std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok().as_deref() == Some("1");
+                let predisabled = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER")
+                    .ok()
+                    .as_deref()
+                    == Some("1");
                 if has_render_node && !predisabled {
                     (
                         true,
-                        format!("自动检测通过：已启用 GPU 硬件加速（{} / {}）", session, vendor),
+                        format!(
+                            "自动检测通过：已启用 GPU 硬件加速（{} / {}）",
+                            session, vendor
+                        ),
                     )
                 } else if predisabled {
                     (
@@ -262,13 +275,19 @@ pub fn init_gpu_environment() {
                     std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
                     (
                         false,
-                        format!("未检测到可用的 /dev/dri/renderD* 渲染节点（{}），已自动切换软件渲染", session),
+                        format!(
+                            "未检测到可用的 /dev/dri/renderD* 渲染节点（{}），已自动切换软件渲染",
+                            session
+                        ),
                     )
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                (true, format!("自动检测通过：系统原生 GPU 加速（{}）", session))
+                (
+                    true,
+                    format!("自动检测通过：系统原生 GPU 加速（{}）", session),
+                )
             }
         }
     };

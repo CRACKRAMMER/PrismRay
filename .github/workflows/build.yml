@@ -39,24 +39,15 @@ jobs:
           - platform: linux-x64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            goos: linux
-            goarch: amd64
             bundles: deb,rpm,appimage
-            extension: ''
           - platform: windows-x64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
-            goos: windows
-            goarch: amd64
             bundles: nsis,msi
-            extension: .exe
           - platform: macos-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
-            goos: darwin
-            goarch: arm64
             bundles: dmg
-            extension: ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     defaults:
@@ -65,7 +56,6 @@ jobs:
     env:
       RUST_TARGET: ${{ matrix.target }}
       BUNDLE_TYPES: ${{ matrix.bundles }}
-      BACKEND_NAME: prismray-server${{ matrix.extension }}
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -85,10 +75,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: |
-            backend/go.sum
-            backend/singbox-android/go.sum
+          go-version-file: backend/singbox-android/go.mod
+          cache-dependency-path: backend/singbox-android/go.sum
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
@@ -101,12 +89,6 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
-      - name: Stage bundled sidecar
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: '0'
-        run: python scripts/build_sidecar.py
       - name: Configure macOS code signing (Developer ID if configured, else ad-hoc)
         if: runner.os == 'macOS'
         env:
@@ -152,7 +134,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri -- build --ci --ignore-version-mismatches --config src-tauri/updater.generated.json --target "$RUST_TARGET" --bundles "$BUNDLE_TYPES" -- --locked
-      - name: Verify Lite AppImage excludes host Wayland client library
+      - name: Verify Lite AppImage excludes host Wayland client library and legacy sidecar
         if: runner.os == 'Linux'
         working-directory: frontend
         run: |
@@ -162,6 +144,11 @@ jobs:
           (cd "$TMP_EXTRACT" && "$OLDPWD/$APPIMAGE_FILE" --appimage-extract >/dev/null)
           if find "$TMP_EXTRACT/squashfs-root/usr/lib" -name 'libwayland-client.so*' | grep -q .; then
             echo "Error: AppImage still bundles libwayland-client.so*" >&2
+            rm -rf "$TMP_EXTRACT"
+            exit 1
+          fi
+          if [ -e "$TMP_EXTRACT/squashfs-root/usr/bin/prismray-server" ]; then
+            echo "Error: AppImage unexpectedly bundles legacy prismray-server sidecar" >&2
             rm -rf "$TMP_EXTRACT"
             exit 1
           fi
@@ -199,6 +186,7 @@ jobs:
           fi
           test -f "$TMP_EXTRACT/squashfs-root/usr/bin/sing-box"
           test -f "$TMP_EXTRACT/squashfs-root/usr/bin/xray"
+          test ! -e "$TMP_EXTRACT/squashfs-root/usr/bin/prismray-server"
           rm -rf "$TMP_EXTRACT"
       - name: Export Full installers
         env:
@@ -303,10 +291,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: |
-            backend/go.sum
-            backend/singbox-android/go.sum
+          go-version-file: backend/singbox-android/go.mod
+          cache-dependency-path: backend/singbox-android/go.sum
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
@@ -341,11 +327,11 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
-      - name: Stage Android native libraries (Go backend, sing-box, Xray)
+      - name: Stage Android core libraries (sing-box, Xray, hev-socks5-tunnel)
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/build_android_natives.py --download --abi arm64-v8a
-      - name: Build Android APK
+        run: python3 scripts/build_android_natives.py --download --abis arm64-v8a
+      - name: Build Android APK (in-process Rust control plane in libfrontend_lib.so)
         working-directory: frontend
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -393,10 +379,10 @@ jobs:
           overwrite: true
 
   headless:
-    name: Package headless Linux Web
+    name: Package headless Linux Web (static musl Rust)
     needs: [checks, version]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -408,10 +394,31 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: |
-            backend/go.sum
-            backend/singbox-android/go.sum
+          go-version-file: backend/singbox-android/go.mod
+          cache-dependency-path: backend/singbox-android/go.sum
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: . -> target
+          key: headless-musl
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.14.1
+      - name: Install cargo-zigbuild
+        run: |
+          TMP_ZB="$(mktemp -d)"
+          ZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.0/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+          curl -fsSL "$ZB_URL" -o "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+          curl -fsSL "${ZB_URL}.sha256" -o "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz.sha256"
+          (cd "$TMP_ZB" && sha256sum -c cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz.sha256)
+          tar -xJf "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" -C "$TMP_ZB"
+          install -Dm755 "$TMP_ZB/cargo-zigbuild" "$HOME/.cargo/bin/cargo-zigbuild"
+          rm -rf "$TMP_ZB"
+          cargo zigbuild --version
       - name: Build production Web frontend
         working-directory: frontend
         run: |

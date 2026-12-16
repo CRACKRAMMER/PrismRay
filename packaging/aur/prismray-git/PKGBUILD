@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 pkgname=prismray-git
-pkgver=1.0.0.r0.g0000000
+pkgver=2.0.0.r0.g0000000
 pkgrel=1
-pkgdesc='Dual-core desktop proxy client (sing-box + Xray) with TUN, Clash API and subscriptions'
+pkgdesc='Dual-core desktop proxy client (Rust control plane + sing-box + Xray) with TUN, Clash API and subscriptions'
 arch=('x86_64' 'aarch64')
 url='https://github.com/CRACKRAMMER/PrismRay'
 license=('MPL-2.0')
@@ -30,9 +30,7 @@ prepare() {
   cd "$srcdir/prismray/frontend"
   npm ci --no-audit --no-fund
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path src-tauri/Cargo.toml
-  cd ../backend
-  go mod download
-  cd singbox-android
+  cd ../backend/singbox-android
   go mod download
 }
 
@@ -41,7 +39,6 @@ build() {
   export RUST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
   export CARGO_TARGET_DIR="$srcdir/target"
   export CGO_ENABLED=0
-  python scripts/build_sidecar.py
   (
     cd backend/singbox-android
     go build -trimpath \
@@ -54,9 +51,9 @@ build() {
 }
 
 check() {
-  cd "$srcdir/prismray/backend"
-  go test ./...
-  cd singbox-android
+  cd "$srcdir/prismray"
+  cargo test --workspace --locked --offline
+  cd backend/singbox-android
   go test -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale" ./...
 }
 
@@ -65,7 +62,6 @@ package() {
   local target
   target="$(rustc -vV | sed -n 's/^host: //p')"
   install -Dm755 "$srcdir/target/$target/release/prismray" "$pkgdir/usr/lib/prismray/prismray"
-  install -Dm755 "frontend/src-tauri/binaries/prismray-server-$target" "$pkgdir/usr/lib/prismray/prismray-server"
   install -Dm755 "$srcdir/sing-box" "$pkgdir/usr/lib/prismray/sing-box"
   install -d "$pkgdir/usr/bin"
   ln -s /usr/lib/prismray/prismray "$pkgdir/usr/bin/prismray"

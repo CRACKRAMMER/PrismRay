@@ -74,11 +74,6 @@ class BuildAppImageTests(unittest.TestCase):
 
             def fake_run(cmd, cwd=None, env=None, check=False, stdout=None, stderr=None, text=None):
                 calls.append((cmd, Path(cwd), env or {}))
-                if cmd[:2] == ["go", "build"]:
-                    out_file = Path(cmd[cmd.index("-o") + 1])
-                    out_file.parent.mkdir(parents=True, exist_ok=True)
-                    out_file.write_text("sidecar")
-                    return subprocess.CompletedProcess(cmd, 0)
                 if cmd[:4] == ["npm", "run", "tauri", "--"]:
                     target = cmd[cmd.index("--target") + 1]
                     bundle_dir = (
@@ -128,14 +123,7 @@ class BuildAppImageTests(unittest.TestCase):
             self.assertEqual(output.stat().st_mode & 0o777, 0o755)
             self.assertEqual(output.read_bytes(), b"ELF-appimage")
 
-            go_cmd, go_cwd, go_env = calls[0]
-            self.assertEqual(go_cwd, root / "backend")
-            self.assertEqual(go_env["CGO_ENABLED"], "0")
-            self.assertEqual(go_env["GOOS"], "linux")
-            self.assertEqual(go_env["GOARCH"], "amd64")
-            self.assertIn("-ldflags=-s -w", go_cmd)
-
-            tauri_cmd, tauri_cwd, tauri_env = calls[1]
+            tauri_cmd, tauri_cwd, tauri_env = calls[0]
             self.assertEqual(tauri_cwd, root / "frontend")
             self.assertEqual(tauri_env["APPIMAGE_EXTRACT_AND_RUN"], "1")
             self.assertEqual(tauri_env["NO_STRIP"], "true")
@@ -144,7 +132,7 @@ class BuildAppImageTests(unittest.TestCase):
             self.assertIn("appimage", tauri_cmd)
             self.assertEqual(tauri_cmd[-2:], ["--", "--locked"])
 
-            extract_cmd, _, _ = calls[2]
+            extract_cmd, _, _ = calls[1]
             self.assertEqual(extract_cmd[1], "--appimage-extract")
 
     def test_ensure_appimage_runtime_reuses_cached_elf(self):

@@ -4,6 +4,14 @@ All notable changes to PrismRay are documented in this file.
 
 > 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [2.0.0] - 2026-12-17
+
+### Highlights
+- **Pure Rust Control Plane (`prismray-core` + `prismray-server`)**: Completely migrated the control plane from Go to pure Rust (`crates/prismray-core` library + `crates/prismray-server` headless binary) while retaining the unified Go `sing-box 1.14.4` wrapper (`backend/singbox-android`), on-demand `Xray-core v26+` coprocessor, and Android C `libhev-socks5-tunnel.so`.
+- **In-Process Desktop & Android Architecture (Zero Control-Plane Subprocesses)**: Embedded `prismray-core` directly inside the Desktop Tauri binary (eliminating the `prismray-server` sidecar process and sharing the biometric HMAC secret in memory) and directly inside Android's `libfrontend_lib.so` via JNI (`PrismRayCoreNative`, eliminating `libprismray.so` child processes across `MainActivity`, `ProxyVpnService`, Quick Settings Tiles, Widgets, and `BootCompletedReceiver`).
+- **OpenWrt / Headless Static `musl` Memory Breakthrough**: Cross-compiled `prismray-server` as a statically linked `aarch64-unknown-linux-musl` binary (~6.3 MiB, down from ~16.4 MiB Go) with ~1.7 MiB anonymous heap RSS (`RssAnon`) and 3 threads on 512 MiB OpenWrt routers—eliminating Go GC pauses and control-plane OOM pressure while staying 100% compatible with [deploy-openwrt.sh](scripts/deploy-openwrt.sh) and [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh).
+- **100% Backward Compatibility & Golden-File Parity**: Verified bit-exact compatibility with existing `v1.2.x` SQLite `v100` databases, Argon2id/AES-256-GCM credentials, encrypted v5 backups, `.appliance.key` / `.device.key` keyrings, `settings.json`, all HTTP/WebSocket APIs, and 33/33 `sing-box` & `Xray` Golden-File compiler fixtures (`sing-box check` verified).
+
 ## [1.2.2] - 2026-12-16
 
 ### Highlights

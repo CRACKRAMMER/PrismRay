@@ -62,6 +62,7 @@ lerna-debug.log*
 # ===========================
 # Frontend - Tauri / Rust
 # ===========================
+/target/
 frontend/src-tauri/target/
 frontend/src-tauri/gen/schemas
 

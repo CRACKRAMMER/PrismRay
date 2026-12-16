@@ -49,6 +49,9 @@ var _ adapter.PlatformInterface = (*androidPlatform)(nil)
 type androidPlatform struct {
 	protectPath    string
 	netIfPath      string
+	ownerPath      string
+	tunFD          int
+	ownerClient    *ownerSockClient
 	networkManager adapter.NetworkManager
 
 	mu               sync.Mutex
@@ -59,9 +62,17 @@ type androidPlatform struct {
 }
 
 func newAndroidPlatform(protectPath, netIfPath string) *androidPlatform {
+	return newAndroidPlatformWithTun(protectPath, netIfPath, "", -1)
+}
+
+func newAndroidPlatformWithTun(protectPath, netIfPath, ownerPath string, tunFD int) *androidPlatform {
+	cleanOwner := strings.TrimSpace(ownerPath)
 	return &androidPlatform{
 		protectPath: strings.TrimSpace(protectPath),
 		netIfPath:   strings.TrimSpace(netIfPath),
+		ownerPath:   cleanOwner,
+		tunFD:       tunFD,
+		ownerClient: newOwnerSockClient(cleanOwner),
 	}
 }
 
@@ -82,11 +93,28 @@ func (p *androidPlatform) AutoDetectInterfaceControl(fd int) error {
 }
 
 func (p *androidPlatform) UsePlatformInterface() bool {
-	return false
+	return p.tunFD >= 0
 }
 
-func (p *androidPlatform) OpenInterface(_ *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
-	return nil, os.ErrInvalid
+func (p *androidPlatform) OpenInterface(options *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
+	if p.tunFD < 0 || options == nil {
+		return nil, os.ErrInvalid
+	}
+	dupFD, err := dupCloexecFD(p.tunFD)
+	if err != nil {
+		return nil, E.Cause(err, "dup android tun fd")
+	}
+	if strings.TrimSpace(options.Name) == "" {
+		options.Name = "tun0"
+	}
+	opts := *options
+	opts.FileDescriptor = dupFD
+	iface, err := tun.New(opts)
+	if err != nil {
+		_ = syscall.Close(dupFD)
+		return nil, err
+	}
+	return iface, nil
 }
 
 func (p *androidPlatform) ProcessPlatformOptions(_ option.TunPlatformOptions) error {
@@ -359,9 +387,31 @@ func (p *androidPlatform) RequestPermissionForWIFIState() error     { return nil
 func (p *androidPlatform) ReadWIFIState(_ context.Context) adapter.WIFIState {
 	return adapter.WIFIState{}
 }
-func (p *androidPlatform) UsePlatformConnectionOwnerFinder() bool { return false }
-func (p *androidPlatform) FindConnectionOwner(_ *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
-	return nil, os.ErrInvalid
+func (p *androidPlatform) UsePlatformConnectionOwnerFinder() bool {
+	return p.ownerPath != ""
+}
+
+func (p *androidPlatform) FindConnectionOwner(req *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
+	if p.ownerClient == nil || req == nil {
+		return nil, os.ErrInvalid
+	}
+	// Skip owner lookup for hijacked DNS queries (UDP port 53) to avoid adding latency to DNS.
+	if req.IpProtocol == syscall.IPPROTO_UDP && req.DestinationPort == 53 {
+		return &adapter.ConnectionOwner{}, nil
+	}
+	pkg := p.ownerClient.LookupCached(
+		int(req.IpProtocol),
+		req.SourceAddress,
+		uint16(req.SourcePort),
+		req.DestinationAddress,
+		uint16(req.DestinationPort),
+	)
+	if pkg == "" {
+		return &adapter.ConnectionOwner{}, nil
+	}
+	return &adapter.ConnectionOwner{
+		AndroidPackageNames: []string{pkg},
+	}, nil
 }
 func (p *androidPlatform) UsePlatformWIFIMonitor() bool  { return false }
 func (p *androidPlatform) UsePlatformNotification() bool { return false }

@@ -4,6 +4,14 @@ PrismRay 的所有重要变更均记录于此文件。
 
 > For the English changelog, see [CHANGELOG.md](CHANGELOG.md).
 
+## [2.0.0] - 2026-12-17
+
+### 版本亮点
+- **纯 Rust 控制面全面重构（`prismray-core` + `prismray-server`）**：控制面由 Go 完整迁移至纯 Rust（`crates/prismray-core` 核心库 + `crates/prismray-server` 无桌面服务程序），同时保留统一的 Go `sing-box 1.14.4` 数据面封装（`backend/singbox-android`）、按需唤醒的 `Xray-core v26+` 协处理器与 Android 原生 C `libhev-socks5-tunnel.so`。
+- **桌面端与 Android 进程内直嵌架构（零控制面子进程）**：桌面端将 `prismray-core` 直接编译嵌入 Tauri 主进程（彻底移除 `prismray-server` sidecar 进程，生物识别 HMAC 密钥进程内直传）；Android 端将 `prismray-core` 编入 `libfrontend_lib.so` 并通过 JNI（`PrismRayCoreNative`）由 `MainActivity`、`ProxyVpnService`、快捷磁贴、桌面小组件与开机自启共享同一进程内核心实例（彻底移除 `libprismray.so` 后台子进程）。
+- **OpenWrt / 无桌面静态 `musl` 极致内存优化**：面向 ARM64 OpenWrt 路由器静态编译 `aarch64-unknown-linux-musl` `prismray-server`（体积约 6.3 MiB，较原 Go 16.4 MiB 缩减超 60%），512 MiB 路由器实测匿名堆内存 `RssAnon` 仅 ~1.7 MiB、3 线程、无 GC 停顿，彻底消除控制面 OOM 压力，并 100% 兼容 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 与 [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)。
+- **100% 向后兼容与 Golden-File 结构等价校验**：完整兼容既有 `v1.2.x` SQLite `v100` 数据库、Argon2id/AES-256-GCM 密文、v5 加密备份、`.appliance.key` / `.device.key` 密钥环、`settings.json` 及全部前后端 HTTP/WebSocket API，并通过 33/33 份 `sing-box` 与 `Xray` Golden-File 编译等价测试及 `sing-box check` 校验。
+
 ## [1.2.2] - 2026-12-16
 
 ### 版本亮点

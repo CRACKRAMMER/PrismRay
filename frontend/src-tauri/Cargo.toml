@@ -1,6 +1,6 @@
 [package]
 name = "prismray"
-version = "1.2.2"
+version = "2.0.0"
 description = "PrismRay dual-core proxy client"
 authors = ["CRACKRAMMER"]
 edition = "2021"
@@ -16,6 +16,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+prismray-core = { path = "../../crates/prismray-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +27,9 @@ serde_json = "1"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-updater = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"

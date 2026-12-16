@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "prismray-server"
+description = "PrismRay headless control-plane server (Linux / OpenWrt / CLI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "prismray-server"
+path = "src/main.rs"
+
+[dependencies]
+prismray-core = { path = "../prismray-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

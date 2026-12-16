@@ -1,7 +1,7 @@
 {
   "name": "prismray-frontend",
   "private": true,
-  "version": "1.2.2",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,7 @@
     "test": "node --test src/lib/v1.test.ts",
     "preview": "vite preview",
     "tauri": "tauri",
-    "desktop:dev": "python3 ../scripts/build_sidecar.py && tauri dev",
+    "desktop:dev": "tauri dev",
     "desktop:appimage": "python3 ../scripts/build_appimage.py"
   },
   "dependencies": {

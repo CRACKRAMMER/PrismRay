@@ -1,0 +1,3748 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures_util::StreamExt;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::Command as TokioCommand;
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Semaphore};
+use zeroize::Zeroizing;
+
+use crate::config::{ListenConfig, Node, Protocol};
+use crate::fileutil;
+use crate::ruleset::{RoutingProfile, RuleSetSpec, TailscaleConfig};
+use crate::singbox::clashapi::ClashClient;
+use crate::singbox::outbounds::{
+    cronet_available, group_auto_tag, group_scoped_node_tag, group_tag, lb_shard_selector_tag,
+    node_tag, BLOCK_OUTBOUND_TAG, LINUX_AUTO_REDIRECT_OUTPUT_MARK,
+};
+use crate::singbox::system_mesh::{SystemTailscaleInfo, SystemZeroTierInfo};
+use crate::singbox::{self, CompileInput, InterfaceDirectSubnet};
+use crate::storage::{canonical_failover_trigger, canonical_group_strategy, Group};
+use crate::tun;
+use crate::version::USER_AGENT;
+use crate::xray::{self, BridgeSpec};
+
+const DEFAULT_LOG_CAPACITY: usize = 2000;
+const DEFAULT_READY_WAIT: Duration = Duration::from_secs(6);
+const PROBE_CONCURRENCY: usize = 16;
+const DEFAULT_SPEED_DOWN_URL: &str = "https://speed.cloudflare.com/__down?bytes=10000000";
+const DEFAULT_SPEED_UP_URL: &str = "https://speed.cloudflare.com/__up";
+const SPEED_BATCH_SIZE: usize = 8;
+const SPEED_CONCURRENCY: usize = 2;
+
+#[derive(Debug, Clone)]
+pub struct OrchestratorOptions {
+    pub work_dir: PathBuf,
+    pub singbox_binary: String,
+    pub xray_binary: String,
+    pub log_capacity: usize,
+    pub ready_timeout: Duration,
+}
+
+impl Default for OrchestratorOptions {
+    fn default() -> Self {
+        Self {
+            work_dir: std::env::temp_dir(),
+            singbox_binary: String::new(),
+            xray_binary: String::new(),
+            log_capacity: DEFAULT_LOG_CAPACITY,
+            ready_timeout: DEFAULT_READY_WAIT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApplyInput {
+    pub nodes: Vec<Node>,
+    pub groups: Vec<Group>,
+    pub listeners: Vec<ListenConfig>,
+    pub routing: RoutingProfile,
+    pub rule_sets: Vec<RuleSetSpec>,
+    pub active_node_id: String,
+    pub active_group_id: String,
+    pub mixed_listen: String,
+    pub mixed_port: i32,
+    pub default_interface: String,
+    pub secondary_nic_subnets: Vec<InterfaceDirectSubnet>,
+    pub tproxy_listen: String,
+    pub tproxy_port: i32,
+    pub router_tun_stack: String,
+    pub dns_listen: String,
+    pub dns_port: i32,
+    pub default_mark: u32,
+    pub clash_api_port: i32,
+    pub clash_api_secret: String,
+    pub enable_tun: bool,
+    pub tun_stack: String,
+    pub multi_nic: bool,
+    pub android_mode: bool,
+    pub protect_path: String,
+    pub owner_path: String,
+    pub android_netif_path: String,
+    pub android_native_tun: bool,
+    pub android_tun_fd: i32,
+    pub android_tun_mtu: i32,
+    pub sudo_password: Option<Zeroizing<Vec<u8>>>,
+    pub high_latency_ms: i32,
+    pub probe_url: String,
+    pub connect_timeout_seconds: i32,
+    pub resolved_node_ips: HashMap<String, Vec<String>>,
+    pub tailscale: Option<TailscaleConfig>,
+    pub tailscale_state_dir: String,
+    pub tailscale_status_path: String,
+    pub system_tailscale: Option<SystemTailscaleInfo>,
+    pub system_zerotier: Option<SystemZeroTierInfo>,
+    pub tun_exclude_interfaces: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OrchestratorStatus {
+    pub running: bool,
+    pub singbox_running: bool,
+    pub xray_running: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub singbox_pid: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub xray_pid: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_group_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_tag: String,
+    pub tun_enabled: bool,
+    pub android_mode: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub mixed_port: i32,
+    #[serde(skip)]
+    pub app_packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub clash_api_port: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub uptime_seconds: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_naive: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_singbox: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_xray: String,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub timestamp: String,
+    pub core: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProbeOptions {
+    pub mode: String,
+    pub test_url: String,
+    pub speed_down_url: String,
+    pub speed_up_url: String,
+    pub local_dns: String,
+    pub android_mode: bool,
+    pub protect_path: String,
+    pub android_netif_path: String,
+    pub default_mark: u32,
+    pub timeout: Duration,
+    pub all_nodes: Vec<Node>,
+    pub all_groups: Vec<Group>,
+    pub group_detour_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProbeResult {
+    pub node_id: String,
+    pub latency_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ping_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub down_speed_mbps: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub up_speed_mbps: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+#[derive(Clone)]
+struct ManagedProc {
+    pid: u32,
+    cfg_path: String,
+    sudo_pass: Option<Zeroizing<Vec<u8>>>,
+    exited_rx: watch::Receiver<Option<Result<i32, String>>>,
+}
+
+impl ManagedProc {
+    fn is_alive(&self) -> bool {
+        self.exited_rx.borrow().is_none()
+    }
+}
+
+type OutboundFailCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+type UnexpectedExitCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+struct InnerState {
+    singbox_binary: String,
+    xray_binary: String,
+    singbox_proc: Option<ManagedProc>,
+    xray_proc: Option<ManagedProc>,
+    running: bool,
+    started_at: Option<Instant>,
+    stopping: bool,
+    topology_hash: String,
+    included_tags: HashSet<String>,
+    group_selections: HashMap<String, String>,
+    lb_shard_targets: HashMap<String, Vec<String>>,
+    active_node_id: String,
+    active_group_id: String,
+    active_tag: String,
+    tun_enabled: bool,
+    android_mode: bool,
+    mixed_port: i32,
+    app_packages: Vec<String>,
+    clash_api_port: i32,
+    clash_api_secret: String,
+    clash: Option<ClashClient>,
+    core_ctrl_addr: String,
+    core_ctrl_token: String,
+    tailscale_status_token: String,
+    skipped_naive: Vec<String>,
+    last_error: String,
+    resolved_sb: String,
+    resolved_xray: String,
+    last_apply_input: Option<ApplyInput>,
+    core_mem_limit: String,
+    core_go_gc: i32,
+    unexpected_exit_fn: Option<UnexpectedExitCallback>,
+}
+
+#[derive(Default)]
+struct TsTelemetry {
+    auth_url: String,
+    last_error: String,
+    updated_at: Option<chrono::DateTime<Utc>>,
+    status_path: String,
+}
+
+pub struct Orchestrator {
+    op_mu: AsyncMutex<()>,
+    work_dir: PathBuf,
+    ready_timeout: Duration,
+    state: RwLock<InnerState>,
+
+    log_mu: Mutex<VecDeque<LogEntry>>,
+    log_cap: usize,
+    log_seq: AtomicU64,
+    log_tx: broadcast::Sender<LogEntry>,
+
+    secrets: RwLock<Vec<String>>,
+    on_outbound_failure: RwLock<Option<OutboundFailCallback>>,
+    last_fail_emit: Mutex<HashMap<String, Instant>>,
+    ts_telemetry: RwLock<TsTelemetry>,
+    android_sandbox_sem: Arc<Semaphore>,
+}
+
+impl Orchestrator {
+    pub fn new(opts: OrchestratorOptions) -> Arc<Self> {
+        let work_dir = if opts.work_dir.as_os_str().is_empty() {
+            std::env::temp_dir()
+        } else {
+            opts.work_dir
+        };
+        let log_cap = if opts.log_capacity == 0 {
+            DEFAULT_LOG_CAPACITY
+        } else {
+            opts.log_capacity
+        };
+        let ready_timeout = if opts.ready_timeout.is_zero() {
+            DEFAULT_READY_WAIT
+        } else {
+            opts.ready_timeout
+        };
+        let (log_tx, _) = broadcast::channel(256);
+
+        Arc::new(Self {
+            op_mu: AsyncMutex::new(()),
+            work_dir,
+            ready_timeout,
+            state: RwLock::new(InnerState {
+                singbox_binary: opts.singbox_binary.trim().to_string(),
+                xray_binary: opts.xray_binary.trim().to_string(),
+                singbox_proc: None,
+                xray_proc: None,
+                running: false,
+                started_at: None,
+                stopping: false,
+                topology_hash: String::new(),
+                included_tags: HashSet::new(),
+                group_selections: HashMap::new(),
+                lb_shard_targets: HashMap::new(),
+                active_node_id: String::new(),
+                active_group_id: String::new(),
+                active_tag: String::new(),
+                tun_enabled: false,
+                android_mode: false,
+                mixed_port: 0,
+                app_packages: Vec::new(),
+                clash_api_port: 0,
+                clash_api_secret: String::new(),
+                clash: None,
+                core_ctrl_addr: String::new(),
+                core_ctrl_token: String::new(),
+                tailscale_status_token: String::new(),
+                skipped_naive: Vec::new(),
+                last_error: String::new(),
+                resolved_sb: String::new(),
+                resolved_xray: String::new(),
+                last_apply_input: None,
+                core_mem_limit: String::new(),
+                core_go_gc: 0,
+                unexpected_exit_fn: None,
+            }),
+            log_mu: Mutex::new(VecDeque::with_capacity(log_cap.min(256))),
+            log_cap,
+            log_seq: AtomicU64::new(0),
+            log_tx,
+            secrets: RwLock::new(Vec::new()),
+            on_outbound_failure: RwLock::new(None),
+            last_fail_emit: Mutex::new(HashMap::new()),
+            ts_telemetry: RwLock::new(TsTelemetry::default()),
+            android_sandbox_sem: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    pub fn set_binaries(&self, singbox_path: &str, xray_path: &str) {
+        let mut st = self.state.write().unwrap();
+        if !singbox_path.trim().is_empty() {
+            st.singbox_binary = singbox_path.trim().to_string();
+        }
+        if !xray_path.trim().is_empty() {
+            st.xray_binary = xray_path.trim().to_string();
+        }
+    }
+
+    pub fn set_core_memory_tuning(&self, mem_limit: &str, gc_percent: i32) {
+        let trimmed = mem_limit.trim();
+        let mut st = self.state.write().unwrap();
+        if st.core_mem_limit != trimmed || st.core_go_gc != gc_percent {
+            st.core_mem_limit = trimmed.to_string();
+            st.core_go_gc = gc_percent;
+            st.topology_hash.clear();
+        }
+    }
+
+    pub fn set_outbound_failure_handler(&self, cb: OutboundFailCallback) {
+        *self.on_outbound_failure.write().unwrap() = Some(cb);
+    }
+
+    pub fn set_unexpected_exit_handler(&self, cb: UnexpectedExitCallback) {
+        self.state.write().unwrap().unexpected_exit_fn = Some(cb);
+    }
+
+    pub fn core_control_endpoint(&self) -> (String, String) {
+        let st = self.state.read().unwrap();
+        if !st.running {
+            return (String::new(), String::new());
+        }
+        (st.core_ctrl_addr.clone(), st.core_ctrl_token.clone())
+    }
+
+    pub fn tailscale_status_token(&self) -> String {
+        let st = self.state.read().unwrap();
+        if !st.running {
+            return String::new();
+        }
+        st.tailscale_status_token.clone()
+    }
+
+    pub fn tailscale_log_telemetry(&self) -> (String, String, Option<chrono::DateTime<Utc>>) {
+        let ts = self.ts_telemetry.read().unwrap();
+        (ts.auth_url.clone(), ts.last_error.clone(), ts.updated_at)
+    }
+
+    fn reset_tailscale_telemetry(&self, status_path: &str) {
+        let prev = {
+            let mut ts = self.ts_telemetry.write().unwrap();
+            let prev = ts.status_path.clone();
+            ts.auth_url.clear();
+            ts.last_error.clear();
+            ts.updated_at = None;
+            ts.status_path = status_path.trim().to_string();
+            prev
+        };
+        if !prev.is_empty() {
+            let _ = std::fs::remove_file(&prev);
+        }
+        if !status_path.is_empty() && status_path != prev {
+            let _ = std::fs::remove_file(status_path);
+        }
+    }
+
+    pub fn resolve_singbox_binary(&self) -> Result<String, String> {
+        let cfg = self.state.read().unwrap().singbox_binary.clone();
+        resolve_binary("sing-box", &cfg, "PRISMRAY_SINGBOX_BINARY", "libsingbox.so")
+    }
+
+    pub fn resolve_xray_binary(&self) -> Result<String, String> {
+        let cfg = self.state.read().unwrap().xray_binary.clone();
+        resolve_binary("xray", &cfg, "PRISMRAY_XRAY_BINARY", "libxray.so")
+    }
+
+    pub fn clash_client(&self) -> Option<ClashClient> {
+        let st = self.state.read().unwrap();
+        if !st.running {
+            return None;
+        }
+        st.clash.clone()
+    }
+
+    pub fn has_loaded_tag(&self, tag: &str) -> bool {
+        let st = self.state.read().unwrap();
+        st.running && st.included_tags.contains(tag)
+    }
+
+    pub fn loaded_tags(&self) -> Vec<String> {
+        let st = self.state.read().unwrap();
+        if !st.running {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = st.included_tags.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn status(&self) -> OrchestratorStatus {
+        let st = self.state.read().unwrap();
+        let sb_up = st.singbox_proc.as_ref().is_some_and(ManagedProc::is_alive);
+        let x_up = st.xray_proc.as_ref().is_some_and(ManagedProc::is_alive);
+        let running = st.running && sb_up;
+        OrchestratorStatus {
+            running,
+            singbox_running: sb_up,
+            xray_running: x_up,
+            singbox_pid: st.singbox_proc.as_ref().map(|p| p.pid).unwrap_or(0),
+            xray_pid: st.xray_proc.as_ref().map(|p| p.pid).unwrap_or(0),
+            active_node_id: st.active_node_id.clone(),
+            active_group_id: st.active_group_id.clone(),
+            active_tag: st.active_tag.clone(),
+            tun_enabled: st.tun_enabled && sb_up,
+            android_mode: st.android_mode,
+            mixed_port: st.mixed_port,
+            app_packages: st.app_packages.clone(),
+            clash_api_port: st.clash_api_port,
+            uptime_seconds: if running {
+                st.started_at
+                    .map(|t| t.elapsed().as_secs() as i64)
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            last_error: st.last_error.clone(),
+            skipped_naive: st.skipped_naive.clone(),
+            resolved_singbox: st.resolved_sb.clone(),
+            resolved_xray: st.resolved_xray.clone(),
+        }
+    }
+
+    pub fn log_history(&self, limit: usize) -> Vec<LogEntry> {
+        let q = self.log_mu.lock().unwrap();
+        let n = if limit > 0 && limit < q.len() {
+            limit
+        } else {
+            q.len()
+        };
+        q.iter().skip(q.len() - n).cloned().collect()
+    }
+
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEntry> {
+        self.log_tx.subscribe()
+    }
+
+    pub fn append_log(&self, core: &str, level: &str, raw_msg: &str) {
+        let mut msg = strip_ansi(raw_msg).trim().to_string();
+        if msg.is_empty() {
+            return;
+        }
+        if core == "sing-box"
+            && msg.contains("initialize package manager")
+            && msg.contains("/data/system/packages.xml")
+        {
+            return;
+        }
+        msg = self.redact_string(&msg);
+        let eff_level = if level.is_empty() {
+            infer_log_level(&msg).to_string()
+        } else {
+            level.to_ascii_lowercase()
+        };
+        if core == "sing-box" {
+            let trimmed = singbox_timestamp_prefix_re()
+                .replace(&msg, "")
+                .trim()
+                .to_string();
+            if !trimmed.is_empty() {
+                msg = trimmed;
+            }
+        }
+        let entry = LogEntry {
+            seq: self.log_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            timestamp: chrono::Local::now().to_rfc3339(),
+            core: core.to_string(),
+            level: eff_level.clone(),
+            message: msg.clone(),
+        };
+        {
+            let mut q = self.log_mu.lock().unwrap();
+            if q.len() >= self.log_cap {
+                q.pop_front();
+            }
+            q.push_back(entry.clone());
+        }
+        let _ = self.log_tx.send(entry);
+
+        if core == "sing-box" {
+            self.inspect_tailscale_log(&eff_level, &msg);
+            if is_outbound_failure_line(&eff_level, &msg) {
+                if let Some(cap) = outbound_node_log_re().captures(&msg) {
+                    if let Some(m) = cap.get(1) {
+                        let tag = m.as_str().to_string();
+                        let allow = {
+                            let mut th = self.last_fail_emit.lock().unwrap();
+                            let now = Instant::now();
+                            if th.len() > 256 {
+                                th.retain(|_, ts| {
+                                    now.duration_since(*ts) < Duration::from_secs(300)
+                                });
+                            }
+                            let ok = th.get(&tag).is_none_or(|prev| {
+                                now.duration_since(*prev) >= Duration::from_millis(500)
+                            });
+                            if ok {
+                                th.insert(tag.clone(), now);
+                            }
+                            ok
+                        };
+                        if allow {
+                            if let Some(cb) = self.on_outbound_failure.read().unwrap().clone() {
+                                let msg_cp = msg;
+                                tokio::spawn(async move {
+                                    cb(tag, msg_cp);
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn inspect_tailscale_log(&self, level: &str, msg: &str) {
+        let low = msg.to_ascii_lowercase();
+        if !low.contains("tailscale") && !low.contains("tsnet") {
+            return;
+        }
+        if let Some(cap) = tailscale_auth_url_re().captures(msg) {
+            if let Some(m) = cap.get(1) {
+                let mut ts = self.ts_telemetry.write().unwrap();
+                ts.auth_url = m.as_str().trim().to_string();
+                ts.updated_at = Some(Utc::now());
+                return;
+            }
+        }
+        if level == "error"
+            || level == "fatal"
+            || low.contains("fatal[")
+            || low.contains("post-start endpoint/tailscale")
+        {
+            let mut ts = self.ts_telemetry.write().unwrap();
+            ts.last_error = msg.to_string();
+            ts.updated_at = Some(Utc::now());
+        }
+    }
+
+    pub async fn apply(self: &Arc<Self>, input: ApplyInput) -> Result<OrchestratorStatus, String> {
+        let _guard = self.op_mu.lock().await;
+        self.apply_locked(input, true).await
+    }
+
+    async fn apply_locked(
+        self: &Arc<Self>,
+        mut input: ApplyInput,
+        allow_rollback: bool,
+    ) -> Result<OrchestratorStatus, String> {
+        self.register_secrets(&input);
+        if input.mixed_port <= 0 {
+            input.mixed_port = 10808;
+        }
+        let sb_bin = match self.resolve_singbox_binary() {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_last_error(&e);
+                return Err(e);
+            }
+        };
+        let include_naive = cronet_available(&sb_bin);
+        let topo_hash = topology_fingerprint(&input, include_naive);
+
+        if self.try_hot_switch(&input, &topo_hash).await {
+            self.state.write().unwrap().last_apply_input = Some(input);
+            return Ok(self.status());
+        }
+
+        if input.clash_api_port <= 0 {
+            input.clash_api_port = free_port()?;
+        }
+        if input.clash_api_secret.trim().is_empty() {
+            input.clash_api_secret = random_hex_secret(16);
+            self.register_literal_secret(&input.clash_api_secret);
+        }
+
+        let mut xray_mark = 0u32;
+        if !input.android_mode && cfg!(target_os = "linux") {
+            if input.enable_tun
+                && input.tproxy_port == 0
+                && input.router_tun_stack.trim().is_empty()
+            {
+                xray_mark = LINUX_AUTO_REDIRECT_OUTPUT_MARK;
+            } else if (input.tproxy_port > 0 || !input.router_tun_stack.trim().is_empty())
+                && input.default_mark != 0
+            {
+                xray_mark = input.default_mark;
+            }
+        }
+
+        let mut xray_specs: Vec<BridgeSpec> = Vec::new();
+        let mut bridge_ports: HashMap<String, i32> = HashMap::new();
+        for n in &input.nodes {
+            if n.id.is_empty() || !n.requires_xray() {
+                continue;
+            }
+            if n.protocol == Protocol::Naive && !include_naive {
+                continue;
+            }
+            let p = free_port()?;
+            bridge_ports.insert(n.id.clone(), p);
+            xray_specs.push(BridgeSpec {
+                node: n.clone(),
+                listen_port: p,
+            });
+        }
+
+        let _ = std::fs::create_dir_all(&self.work_dir);
+
+        let mut xray_bin = String::new();
+        let mut xray_cfg_path = String::new();
+        let mut xray_use_sudo = false;
+        if !xray_specs.is_empty() {
+            xray_bin = match self.resolve_xray_binary() {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!(
+                        "Xray coprocessor required by nodes ({}): {e}",
+                        xray_specs.len()
+                    );
+                    self.set_last_error(&msg);
+                    return Err(msg);
+                }
+            };
+            let mut xray_default_mark = 0u32;
+            if xray_mark != 0 {
+                if tun::has_mark_capability(&xray_bin) {
+                    xray_default_mark = xray_mark;
+                } else if input.sudo_password.as_ref().is_some_and(|p| !p.is_empty()) {
+                    xray_default_mark = xray_mark;
+                    xray_use_sudo = true;
+                }
+            }
+            let xray_iface = if !input.android_mode
+                && (cfg!(target_os = "linux") || cfg!(target_os = "macos"))
+            {
+                input.default_interface.trim()
+            } else {
+                ""
+            };
+            let xray_doc = xray::generate_sidecar_config_with_interface(
+                &xray_specs,
+                map_xray_log_level(&input.routing.log_level),
+                xray_default_mark,
+                xray_iface,
+            )?;
+            let xray_json = xray_doc.to_json().map_err(|e| e.to_string())?;
+            let xp = self.work_dir.join("xray-sidecar.json");
+            fileutil::write_private(&xp, &xray_json).map_err(|e| e.to_string())?;
+            xray_cfg_path = xp.to_string_lossy().into_owned();
+            if let Err(e) =
+                run_preflight(&xray_bin, &["run", "-test", "-config", &xray_cfg_path]).await
+            {
+                let msg = self.redact_string(&format!("xray config check failed: {e}"));
+                self.append_log("xray", "error", &msg);
+                self.set_last_error(&msg);
+                return Err(msg);
+            }
+        }
+
+        let app_packages = if input.android_mode {
+            collect_android_rule_packages(&input.routing)
+        } else {
+            Vec::new()
+        };
+
+        if let Some(ref ts) = input.tailscale {
+            if !ts.auth_key.is_empty() {
+                self.register_literal_secret(&ts.auth_key);
+            }
+        }
+
+        let cache_db_path = self.work_dir.join("cache.db");
+        let compiled = singbox::compile(CompileInput {
+            nodes: input.nodes.clone(),
+            groups: input.groups.clone(),
+            listeners: input.listeners.clone(),
+            routing: input.routing.clone(),
+            rule_sets: input.rule_sets.clone(),
+            active_node_id: input.active_node_id.clone(),
+            active_group_id: input.active_group_id.clone(),
+            mixed_listen: input.mixed_listen.clone(),
+            mixed_port: input.mixed_port,
+            default_interface: input.default_interface.clone(),
+            secondary_nic_subnets: input.secondary_nic_subnets.clone(),
+            tproxy_listen: input.tproxy_listen.clone(),
+            tproxy_port: input.tproxy_port,
+            router_tun_stack: input.router_tun_stack.clone(),
+            dns_listen: input.dns_listen.clone(),
+            dns_port: input.dns_port,
+            default_mark: input.default_mark,
+            clash_api_port: input.clash_api_port,
+            clash_api_secret: input.clash_api_secret.clone(),
+            enable_tun: input.enable_tun,
+            tun_stack: input.tun_stack.clone(),
+            multi_nic: input.multi_nic,
+            android_mode: input.android_mode,
+            protect_path: input.protect_path.clone(),
+            android_native_tun: input.android_native_tun,
+            android_tun_mtu: input.android_tun_mtu,
+            android_app_packages: app_packages.clone(),
+            xray_bridge_ports: bridge_ports,
+            include_naive,
+            cache_file_path: cache_db_path.to_string_lossy().into_owned(),
+            high_latency_ms: input.high_latency_ms,
+            probe_url: input.probe_url.clone(),
+            connect_timeout_seconds: input.connect_timeout_seconds,
+            resolved_node_ips: input.resolved_node_ips.clone(),
+            tailscale: input.tailscale.clone(),
+            tailscale_state_dir: input.tailscale_state_dir.clone(),
+            system_tailscale: input.system_tailscale.clone(),
+            system_zerotier: input.system_zerotier.clone(),
+            tun_exclude_interfaces: input.tun_exclude_interfaces.clone(),
+            ..Default::default()
+        })
+        .map_err(|e| {
+            let msg = self.redact_string(&e);
+            self.set_last_error(&msg);
+            msg
+        })?;
+
+        let sb_cfg_path_buf = self.work_dir.join("sing-box.json");
+        fileutil::write_private(&sb_cfg_path_buf, &compiled.raw).map_err(|e| e.to_string())?;
+        let sb_cfg_path = sb_cfg_path_buf.to_string_lossy().into_owned();
+        if let Err(e) = run_preflight(&sb_bin, &["check", "-c", &sb_cfg_path]).await {
+            let msg = self.redact_string(&format!("sing-box config check failed: {e}"));
+            self.append_log("sing-box", "error", &msg);
+            self.set_last_error(&msg);
+            return Err(msg);
+        }
+
+        let (prev_tun, prev_apply, prev_sudo_pass) = {
+            let st = self.state.read().unwrap();
+            let pa = if st.running {
+                st.last_apply_input.clone()
+            } else {
+                None
+            };
+            let ps = st.singbox_proc.as_ref().and_then(|p| p.sudo_pass.clone());
+            (st.tun_enabled, pa, ps)
+        };
+        let cleanup_sudo = input
+            .sudo_password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .or(prev_sudo_pass.as_deref())
+            .map(|b| b.as_slice())
+            .unwrap_or(&[]);
+
+        // Tear down existing cores cleanly before spawning new topology.
+        self.stop_locked().await;
+        if input.tailscale.as_ref().is_some_and(|t| t.enabled) {
+            self.reset_tailscale_telemetry(&input.tailscale_status_path);
+        } else {
+            self.reset_tailscale_telemetry("");
+        }
+
+        if (input.enable_tun || prev_tun) && !input.android_mode {
+            let _ = tun::cleanup_stale_routes(cleanup_sudo);
+        }
+        if !input.android_mode && (cfg!(target_os = "linux") || cfg!(target_os = "macos")) {
+            cleanup_orphaned_core(&sb_cfg_path, cleanup_sudo);
+            if !xray_cfg_path.is_empty() {
+                cleanup_orphaned_core(&xray_cfg_path, cleanup_sudo);
+            }
+        }
+
+        // Start Xray coprocessor if needed
+        let mut x_proc: Option<ManagedProc> = None;
+        if !xray_specs.is_empty() {
+            let x_res = if xray_use_sudo {
+                let pw = input
+                    .sudo_password
+                    .as_ref()
+                    .map(|p| p.as_slice())
+                    .unwrap_or(&[]);
+                self.spawn_with_sudo(
+                    "xray",
+                    &xray_bin,
+                    &["run", "-config", &xray_cfg_path],
+                    pw,
+                    None,
+                )
+                .await
+            } else {
+                self.spawn_managed(
+                    "xray",
+                    &xray_bin,
+                    &["run", "-config", &xray_cfg_path],
+                    &[],
+                    None,
+                    None,
+                )
+                .await
+            };
+            let mut xp = match x_res {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = self.redact_string(&format!("failed to start xray coprocessor: {e}"));
+                    self.set_last_error(&msg);
+                    if allow_rollback {
+                        if let Some(prev) = prev_apply {
+                            self.rollback_apply(prev).await;
+                        }
+                    }
+                    return Err(msg);
+                }
+            };
+            xp.cfg_path = xray_cfg_path.clone();
+            if let Err(e) = wait_port_or_exit(
+                xray_specs[0].listen_port,
+                Duration::from_secs(3),
+                &mut xp.exited_rx,
+            )
+            .await
+            {
+                terminate_and_wait(&mut xp, Duration::from_secs(2)).await;
+                let msg =
+                    self.redact_string(&format!("xray coprocessor failed to become ready: {e}"));
+                self.append_log("xray", "error", &msg);
+                self.set_last_error(&msg);
+                if allow_rollback {
+                    if let Some(prev) = prev_apply {
+                        self.rollback_apply(prev).await;
+                    }
+                }
+                return Err(msg);
+            }
+            self.append_log(
+                "system",
+                "info",
+                &format!(
+                    "xray v26 coprocessor started for {} node(s)",
+                    xray_specs.len()
+                ),
+            );
+            x_proc = Some(xp);
+        }
+
+        // Prepare sing-box env & optional Android inherited TUN FD=3
+        let mut sb_extra_env: Vec<(String, String)> = Vec::new();
+        let mut inherit_fd: Option<i32> = None;
+        if input.android_mode {
+            if !input.protect_path.trim().is_empty() {
+                sb_extra_env.push((
+                    "PRISMRAY_PROTECT_PATH".into(),
+                    input.protect_path.trim().into(),
+                ));
+            }
+            if !input.owner_path.trim().is_empty() {
+                sb_extra_env.push(("PRISMRAY_OWNER_PATH".into(), input.owner_path.trim().into()));
+            }
+            if !input.android_netif_path.trim().is_empty() {
+                sb_extra_env.push((
+                    "PRISMRAY_ANDROID_NETIF_PATH".into(),
+                    input.android_netif_path.trim().into(),
+                ));
+            }
+            if input.android_native_tun && input.android_tun_fd >= 3 {
+                inherit_fd = Some(input.android_tun_fd);
+                sb_extra_env.push(("PRISMRAY_TUN_FD".into(), "3".into()));
+            }
+        }
+
+        let use_sudo = input.enable_tun
+            && !input.android_mode
+            && (cfg!(target_os = "linux") || cfg!(target_os = "macos"))
+            && !tun::check_privilege(&sb_bin).ready_without_password
+            && input.sudo_password.as_ref().is_some_and(|p| !p.is_empty());
+
+        if !use_sudo {
+            if let Err(e) = std::fs::OpenOptions::new().write(true).open(&cache_db_path) {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    let _ = std::fs::remove_file(&cache_db_path);
+                }
+            }
+        } else {
+            sb_extra_env.push((
+                "PRISMRAY_CACHE_DB_PATH".into(),
+                cache_db_path.to_string_lossy().into_owned(),
+            ));
+        }
+
+        let mut core_ctrl_addr = String::new();
+        let mut core_ctrl_token = String::new();
+        let mut core_ctrl_token_file = Option::<PathBuf>::None;
+        let mut ts_status_token = String::new();
+        if input.tailscale.as_ref().is_some_and(|t| t.enabled) {
+            ts_status_token = random_hex_secret(16);
+            sb_extra_env.push((
+                "PRISMRAY_TAILSCALE_STATUS_TOKEN".into(),
+                ts_status_token.clone(),
+            ));
+            if !input.tailscale_status_path.trim().is_empty() {
+                sb_extra_env.push((
+                    "PRISMRAY_TAILSCALE_STATUS_PATH".into(),
+                    input.tailscale_status_path.trim().into(),
+                ));
+            }
+            if !input.tailscale_state_dir.trim().is_empty() {
+                sb_extra_env.push((
+                    "PRISMRAY_TAILSCALE_STATE_DIR".into(),
+                    input.tailscale_state_dir.trim().into(),
+                ));
+            }
+            if let Ok(ctrl_port) = free_port() {
+                core_ctrl_addr = format!("127.0.0.1:{ctrl_port}");
+                core_ctrl_token = random_hex_secret(32);
+                self.register_literal_secret(&core_ctrl_token);
+                sb_extra_env.push(("PRISMRAY_CORE_CTRL_ADDR".into(), core_ctrl_addr.clone()));
+                if use_sudo {
+                    let tok_path = self
+                        .work_dir
+                        .join(format!(".core-ctrl-{}", random_hex_secret(6)));
+                    if fileutil::write_private(&tok_path, core_ctrl_token.as_bytes()).is_ok() {
+                        sb_extra_env.push((
+                            "PRISMRAY_CORE_CTRL_TOKEN_FILE".into(),
+                            tok_path.to_string_lossy().into_owned(),
+                        ));
+                        core_ctrl_token_file = Some(tok_path);
+                    }
+                } else {
+                    sb_extra_env.push(("PRISMRAY_CORE_CTRL_TOKEN".into(), core_ctrl_token.clone()));
+                }
+            }
+        }
+
+        {
+            let st = self.state.read().unwrap();
+            if !st.core_mem_limit.is_empty() {
+                sb_extra_env.push(("GOMEMLIMIT".into(), st.core_mem_limit.clone()));
+            }
+            if st.core_go_gc > 0 {
+                sb_extra_env.push(("GOGC".into(), st.core_go_gc.to_string()));
+            }
+        }
+
+        let boot_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(8)));
+        let sb_res = if use_sudo {
+            let pw = input
+                .sudo_password
+                .as_ref()
+                .map(|p| p.as_slice())
+                .unwrap_or(&[]);
+            if !sb_extra_env.is_empty() {
+                let mut sudo_args: Vec<String> = sb_extra_env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                sudo_args.push(sb_bin.clone());
+                sudo_args.push("run".into());
+                sudo_args.push("-c".into());
+                sudo_args.push(sb_cfg_path.clone());
+                let refs: Vec<&str> = sudo_args.iter().map(String::as_str).collect();
+                self.spawn_with_sudo(
+                    "sing-box",
+                    "/usr/bin/env",
+                    &refs,
+                    pw,
+                    Some(Arc::clone(&boot_tail)),
+                )
+                .await
+            } else {
+                self.spawn_with_sudo(
+                    "sing-box",
+                    &sb_bin,
+                    &["run", "-c", &sb_cfg_path],
+                    pw,
+                    Some(Arc::clone(&boot_tail)),
+                )
+                .await
+            }
+        } else {
+            self.spawn_managed(
+                "sing-box",
+                &sb_bin,
+                &["run", "-c", &sb_cfg_path],
+                &sb_extra_env,
+                inherit_fd,
+                Some(Arc::clone(&boot_tail)),
+            )
+            .await
+        };
+
+        let mut sb_proc = match sb_res {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(ref tf) = core_ctrl_token_file {
+                    let _ = std::fs::remove_file(tf);
+                }
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                let msg = self.redact_string(&format!("failed to start sing-box: {e}"));
+                self.set_last_error(&msg);
+                if allow_rollback {
+                    if let Some(prev) = prev_apply {
+                        self.rollback_apply(prev).await;
+                    }
+                }
+                return Err(msg);
+            }
+        };
+        sb_proc.cfg_path = sb_cfg_path;
+
+        let clash_client = ClashClient::new(
+            &format!("127.0.0.1:{}", input.clash_api_port),
+            &input.clash_api_secret,
+        );
+        if let Err(e) =
+            wait_clash_ready(&clash_client, self.ready_timeout, &mut sb_proc.exited_rx).await
+        {
+            if let Some(ref tf) = core_ctrl_token_file {
+                let _ = std::fs::remove_file(tf);
+            }
+            terminate_and_wait(&mut sb_proc, Duration::from_secs(2)).await;
+            if let Some(ref mut xp) = x_proc {
+                terminate_and_wait(xp, Duration::from_secs(2)).await;
+            }
+            let detail = {
+                let q = boot_tail.lock().unwrap();
+                let joined: Vec<&str> = q.iter().map(String::as_str).collect();
+                self.redact_string(&joined.join(" | "))
+            };
+            let mut msg = self.redact_string(&format!("sing-box failed to start: {e}"));
+            if !detail.is_empty() {
+                msg = format!("{msg} ({detail})");
+            }
+            self.append_log("sing-box", "error", &msg);
+            self.set_last_error(&msg);
+            if allow_rollback {
+                if let Some(prev) = prev_apply {
+                    self.rollback_apply(prev).await;
+                }
+            }
+            return Err(msg);
+        }
+        if let Some(ref tf) = core_ctrl_token_file {
+            let _ = std::fs::remove_file(tf);
+        }
+
+        // Guard against stale cache.db resurrecting block-out or old selection
+        if !compiled.active_tag.is_empty() {
+            if let Ok(p_resp) = clash_client.get_proxies(Duration::from_secs(3)).await {
+                if let Some(proxy_info) = p_resp.proxies.get("proxy") {
+                    if !proxy_info.now.is_empty() && proxy_info.now != compiled.active_tag {
+                        let _ = clash_client
+                            .select_proxy("proxy", &compiled.active_tag, Duration::from_secs(3))
+                            .await;
+                    }
+                }
+            }
+        }
+
+        let mut sel_map = HashMap::new();
+        for g in &input.groups {
+            let target = desired_group_target_tag(g, &compiled.included_tags);
+            if !target.is_empty() {
+                sel_map.insert(g.id.clone(), target);
+            }
+        }
+
+        let sb_watch = sb_proc.clone();
+        let x_watch = x_proc.clone();
+        {
+            let mut st = self.state.write().unwrap();
+            st.singbox_proc = Some(sb_proc);
+            st.xray_proc = x_proc;
+            st.running = true;
+            st.stopping = false;
+            st.started_at = Some(Instant::now());
+            st.topology_hash = topo_hash;
+            st.included_tags = compiled.included_tags;
+            st.group_selections = sel_map;
+            st.lb_shard_targets = compiled.lb_shard_targets;
+            st.active_node_id = input.active_node_id.clone();
+            st.active_group_id = input.active_group_id.clone();
+            st.active_tag = compiled.active_tag.clone();
+            st.tun_enabled = input.enable_tun;
+            st.android_mode = input.android_mode;
+            st.mixed_port = input.mixed_port;
+            st.app_packages = app_packages;
+            st.clash_api_port = input.clash_api_port;
+            st.clash_api_secret = input.clash_api_secret.clone();
+            st.clash = Some(clash_client);
+            st.core_ctrl_addr = core_ctrl_addr;
+            st.core_ctrl_token = core_ctrl_token;
+            st.tailscale_status_token = ts_status_token;
+            st.skipped_naive = compiled.skipped_naive;
+            st.resolved_sb = sb_bin;
+            st.resolved_xray = xray_bin;
+            st.last_apply_input = Some(input.clone());
+            st.last_error.clear();
+        }
+
+        self.watch_exit(sb_watch, "sing-box");
+        if let Some(xw) = x_watch {
+            self.watch_exit(xw, "xray");
+        }
+
+        self.append_log(
+            "system",
+            "info",
+            &format!(
+                "sing-box active (tag={}, tun={}, mixed={})",
+                compiled.active_tag, input.enable_tun, input.mixed_port
+            ),
+        );
+        Ok(self.status())
+    }
+
+    async fn rollback_apply(self: &Arc<Self>, prev: ApplyInput) {
+        self.append_log(
+            "system",
+            "warn",
+            "新配置启动失败，正在自动回滚并恢复先前运行中的核心配置",
+        );
+        let fut = Box::pin(self.apply_locked(prev, false));
+        match tokio::time::timeout(Duration::from_secs(12), fut).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                self.append_log("system", "error", &format!("自动回滚启动先前配置失败: {e}"))
+            }
+            Err(_) => self.append_log("system", "error", "自动回滚启动先前配置超时"),
+        }
+    }
+
+    async fn try_hot_switch(&self, input: &ApplyInput, new_topo_hash: &str) -> bool {
+        let (running, prev_hash, included, clash, sb_alive, x_alive, prev_selections) = {
+            let st = self.state.read().unwrap();
+            (
+                st.running,
+                st.topology_hash.clone(),
+                st.included_tags.clone(),
+                st.clash.clone(),
+                st.singbox_proc.as_ref().is_some_and(ManagedProc::is_alive),
+                st.xray_proc
+                    .as_ref()
+                    .map(ManagedProc::is_alive)
+                    .unwrap_or(true),
+                st.group_selections.clone(),
+            )
+        };
+        if !running || prev_hash != new_topo_hash || !sb_alive || !x_alive {
+            return false;
+        }
+        let Some(clash) = clash else {
+            return false;
+        };
+
+        let target_tag = if !input.active_group_id.is_empty()
+            && included.contains(&group_tag(&input.active_group_id))
+        {
+            group_tag(&input.active_group_id)
+        } else if !input.active_node_id.is_empty()
+            && included.contains(&node_tag(&input.active_node_id))
+        {
+            node_tag(&input.active_node_id)
+        } else {
+            return false;
+        };
+
+        let mut next_selections = HashMap::new();
+        for g in &input.groups {
+            let desired = desired_group_target_tag(g, &included);
+            if desired.is_empty() {
+                continue;
+            }
+            next_selections.insert(g.id.clone(), desired.clone());
+            if prev_selections.get(&g.id).map(String::as_str) == Some(desired.as_str()) {
+                continue;
+            }
+            let gtag = group_tag(&g.id);
+            if !included.contains(&gtag) || !included.contains(&desired) {
+                continue;
+            }
+            if clash
+                .select_proxy(&gtag, &desired, Duration::from_secs(3))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        if clash
+            .select_proxy("proxy", &target_tag, Duration::from_secs(3))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+
+        {
+            let mut st = self.state.write().unwrap();
+            st.active_node_id = input.active_node_id.clone();
+            st.active_group_id = input.active_group_id.clone();
+            st.active_tag = target_tag.clone();
+            st.group_selections = next_selections;
+            st.last_error.clear();
+        }
+        self.append_log(
+            "system",
+            "info",
+            &format!(
+                "hot-switched active outbound to {target_tag} via Clash API without restarting TUN"
+            ),
+        );
+        true
+    }
+
+    pub async fn hot_switch(&self, selector_tag: &str, target_tag: &str) -> Result<(), String> {
+        let _guard = self.op_mu.lock().await;
+        let (running, clash, included) = {
+            let st = self.state.read().unwrap();
+            (st.running, st.clash.clone(), st.included_tags.clone())
+        };
+        let clash = clash
+            .filter(|_| running)
+            .ok_or("proxy core is not running")?;
+        if !included.contains(selector_tag) || !included.contains(target_tag) {
+            return Err(format!(
+                "selector {selector_tag:?} or target {target_tag:?} not loaded in active topology"
+            ));
+        }
+        clash
+            .select_proxy(selector_tag, target_tag, Duration::from_secs(5))
+            .await?;
+
+        let mut st = self.state.write().unwrap();
+        if selector_tag == "proxy" {
+            st.active_tag = target_tag.to_string();
+            if let Some(nid) = target_tag.strip_prefix("node-") {
+                st.active_node_id = nid.to_string();
+                st.active_group_id.clear();
+            } else if let Some(gid) = target_tag.strip_prefix("group-") {
+                st.active_group_id = gid.to_string();
+                st.active_node_id.clear();
+            }
+        } else if selector_tag.starts_with("group-") && !selector_tag.ends_with("-auto") {
+            let gid = selector_tag.strip_prefix("group-").unwrap();
+            st.group_selections
+                .insert(gid.to_string(), target_tag.to_string());
+        }
+        Ok(())
+    }
+
+    pub async fn probe_group_delay(
+        &self,
+        group_tag_str: &str,
+        test_url: &str,
+        timeout_ms: i32,
+    ) -> Result<HashMap<String, i32>, String> {
+        let (running, clash, has_tag) = {
+            let st = self.state.read().unwrap();
+            (
+                st.running,
+                st.clash.clone(),
+                st.included_tags.contains(group_tag_str),
+            )
+        };
+        let clash = clash
+            .filter(|_| running)
+            .ok_or("proxy core is not running")?;
+        if !has_tag {
+            return Err(format!(
+                "group {group_tag_str:?} not loaded in active topology"
+            ));
+        }
+        clash
+            .probe_group_delay(group_tag_str, test_url, timeout_ms)
+            .await
+    }
+
+    pub async fn probe_proxy_delay(
+        &self,
+        tag: &str,
+        test_url: &str,
+        timeout_ms: i32,
+    ) -> Result<i32, String> {
+        let (running, clash, has_tag) = {
+            let st = self.state.read().unwrap();
+            (st.running, st.clash.clone(), st.included_tags.contains(tag))
+        };
+        let clash = clash
+            .filter(|_| running)
+            .ok_or("proxy core is not running")?;
+        if !has_tag {
+            return Err(format!("proxy {tag:?} not loaded in active topology"));
+        }
+        clash.probe_delay(tag, test_url, timeout_ms).await
+    }
+
+    pub async fn set_lb_shards_blocked(&self, group_id: &str, blocked: bool) {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return;
+        }
+        let (clash, included, targets) = {
+            let st = self.state.read().unwrap();
+            if !st.running {
+                return;
+            }
+            (
+                st.clash.clone(),
+                st.included_tags.clone(),
+                st.lb_shard_targets.get(gid).cloned().unwrap_or_default(),
+            )
+        };
+        let Some(clash) = clash else { return };
+        for (i, member_tag) in targets.iter().enumerate() {
+            let sel_tag = lb_shard_selector_tag(gid, i);
+            let desired = if blocked {
+                BLOCK_OUTBOUND_TAG
+            } else {
+                member_tag.as_str()
+            };
+            if included.contains(&sel_tag) && included.contains(desired) {
+                let _ = clash
+                    .select_proxy(&sel_tag, desired, Duration::from_secs(3))
+                    .await;
+            }
+        }
+    }
+
+    pub async fn restore_all_lb_shards(&self) {
+        let (clash, included, snapshot) = {
+            let st = self.state.read().unwrap();
+            if !st.running {
+                return;
+            }
+            (
+                st.clash.clone(),
+                st.included_tags.clone(),
+                st.lb_shard_targets.clone(),
+            )
+        };
+        let Some(clash) = clash else { return };
+        for (gid, targets) in snapshot {
+            for (i, member_tag) in targets.iter().enumerate() {
+                let sel_tag = lb_shard_selector_tag(&gid, i);
+                if included.contains(&sel_tag) && included.contains(member_tag) {
+                    let _ = clash
+                        .select_proxy(&sel_tag, member_tag, Duration::from_secs(3))
+                        .await;
+                }
+            }
+        }
+    }
+
+    pub async fn resolve_live_group_selection(&self, group_tag_str: &str) -> String {
+        let Some(client) = self.clash_client() else {
+            return String::new();
+        };
+        let trimmed = group_tag_str.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let Ok(res) = client.get_proxies(Duration::from_millis(400)).await else {
+            return String::new();
+        };
+        let mut curr = trimmed.to_string();
+        let mut seen = HashSet::new();
+        for _ in 0..6 {
+            if !seen.insert(curr.clone()) {
+                break;
+            }
+            match res.proxies.get(&curr) {
+                Some(info) if !info.now.trim().is_empty() => curr = info.now.trim().to_string(),
+                _ => break,
+            }
+        }
+        if curr == trimmed {
+            String::new()
+        } else {
+            curr
+        }
+    }
+
+    pub async fn resolve_all_group_selections(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Some(client) = self.clash_client() else {
+            return out;
+        };
+        let Ok(res) = client.get_proxies(Duration::from_millis(450)).await else {
+            return out;
+        };
+        for tag in res.proxies.keys() {
+            if !tag.starts_with("group-") || tag.ends_with("-auto") || tag.contains("--via-") {
+                continue;
+            }
+            let mut curr = tag.clone();
+            let mut seen = HashSet::new();
+            for _ in 0..6 {
+                if !seen.insert(curr.clone()) {
+                    break;
+                }
+                match res.proxies.get(&curr) {
+                    Some(info) if !info.now.trim().is_empty() => curr = info.now.trim().to_string(),
+                    _ => break,
+                }
+            }
+            if let Some(rest) = curr.strip_prefix("node-") {
+                let nid = rest.split("--via-").next().unwrap_or("");
+                if !nid.is_empty() {
+                    out.insert(
+                        tag.strip_prefix("group-").unwrap().to_string(),
+                        nid.to_string(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    pub fn notify_android_network_changed(&self) {
+        #[cfg(unix)]
+        {
+            let st = self.state.read().unwrap();
+            if st.android_mode {
+                if let Some(ref proc) = st.singbox_proc {
+                    if proc.pid > 1 {
+                        unsafe {
+                            libc::kill(proc.pid as libc::pid_t, libc::SIGUSR1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn stop(&self) {
+        let _guard = self.op_mu.lock().await;
+        self.stop_locked().await;
+    }
+
+    async fn stop_locked(&self) {
+        self.reset_tailscale_telemetry("");
+        let (mut sb_proc, mut x_proc, was_running) = {
+            let mut st = self.state.write().unwrap();
+            let was = st.running;
+            st.stopping = true;
+            st.running = false;
+            st.clash = None;
+            st.topology_hash.clear();
+            st.included_tags.clear();
+            st.lb_shard_targets.clear();
+            st.tun_enabled = false;
+            st.active_tag.clear();
+            st.app_packages.clear();
+            (st.singbox_proc.take(), st.xray_proc.take(), was)
+        };
+        if let Some(ref mut sb) = sb_proc {
+            terminate_and_wait(sb, Duration::from_secs(5)).await;
+        }
+        if let Some(ref mut x) = x_proc {
+            terminate_and_wait(x, Duration::from_secs(2)).await;
+        }
+        if was_running {
+            self.append_log("system", "info", "proxy cores stopped");
+        }
+    }
+
+    fn watch_exit(self: &Arc<Self>, proc: ManagedProc, core: &'static str) {
+        let orch = Arc::clone(self);
+        let mut rx = proc.exited_rx.clone();
+        let pid = proc.pid;
+        tokio::spawn(async move {
+            let exit_res = loop {
+                if let Some(res) = rx.borrow().clone() {
+                    break res;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            };
+            let (should_notify, last_err, exit_fn) = {
+                let mut st = orch.state.write().unwrap();
+                let expected_stop = st.stopping;
+                let is_current = match core {
+                    "sing-box" => st.singbox_proc.as_ref().is_some_and(|p| p.pid == pid),
+                    _ => st.xray_proc.as_ref().is_some_and(|p| p.pid == pid),
+                };
+                if is_current && !expected_stop {
+                    if core == "sing-box" {
+                        st.running = false;
+                        st.singbox_proc = None;
+                        st.tun_enabled = false;
+                        st.clash = None;
+                    } else {
+                        st.xray_proc = None;
+                    }
+                    st.last_error = match exit_res {
+                        Ok(0) => format!("{core} exited unexpectedly"),
+                        Ok(code) => format!("{core} exited unexpectedly: exit status {code}"),
+                        Err(e) => orch.redact_string(&format!("{core} exited unexpectedly: {e}")),
+                    };
+                }
+                (
+                    is_current && !expected_stop,
+                    st.last_error.clone(),
+                    st.unexpected_exit_fn.clone(),
+                )
+            };
+            if should_notify {
+                orch.append_log(core, "error", &last_err);
+                if let Some(cb) = exit_fn {
+                    cb(core.to_string());
+                }
+            }
+        });
+    }
+
+    pub async fn probe_nodes_with_options(
+        self: &Arc<Self>,
+        nodes: &[Node],
+        opts: ProbeOptions,
+    ) -> HashMap<String, ProbeResult> {
+        let mode = normalize_probe_mode(&opts.mode);
+        let test_url = if opts.test_url.trim().is_empty() {
+            "https://www.gstatic.com/generate_204"
+        } else {
+            opts.test_url.trim()
+        };
+        let speed_down_url = if opts.speed_down_url.trim().is_empty() {
+            DEFAULT_SPEED_DOWN_URL
+        } else {
+            opts.speed_down_url.trim()
+        };
+        let speed_up_url = if opts.speed_up_url.trim().is_empty() {
+            DEFAULT_SPEED_UP_URL
+        } else {
+            opts.speed_up_url.trim()
+        };
+        let timeout = if opts.timeout.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            opts.timeout
+        };
+        let timeout_ms = (timeout.as_millis() as i32).max(1);
+
+        let mut results: HashMap<String, ProbeResult> = HashMap::with_capacity(nodes.len());
+        let mut seen = HashSet::new();
+        let mut valid_nodes: Vec<Node> = Vec::new();
+        for n in nodes {
+            if n.id.is_empty() || !seen.insert(n.id.clone()) {
+                continue;
+            }
+            if let Err(e) = n.validate() {
+                results.insert(
+                    n.id.clone(),
+                    ProbeResult {
+                        node_id: n.id.clone(),
+                        latency_ms: -1,
+                        ping_ms: -1,
+                        mode: mode.to_string(),
+                        error: e,
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+            valid_nodes.push(n.clone());
+        }
+        if valid_nodes.is_empty() {
+            return results;
+        }
+
+        let mut ping_map: HashMap<String, i64> = HashMap::new();
+        if mode == "ping" || mode == "full" {
+            let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+            let mut handles = Vec::with_capacity(valid_nodes.len());
+            for n in &valid_nodes {
+                let sem_c = Arc::clone(&sem);
+                let node_c = n.clone();
+                let orch_c = Arc::clone(self);
+                let mode_s = mode.to_string();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire().await.ok();
+                    let res = dial_tcp_ping(&node_c, timeout).await;
+                    (node_c.id, res, mode_s, orch_c)
+                }));
+            }
+            for h in handles {
+                if let Ok((nid, res, mode_s, orch_c)) = h.await {
+                    match res {
+                        Ok(ms) => {
+                            ping_map.insert(nid.clone(), ms);
+                            if mode == "ping" {
+                                results.insert(
+                                    nid.clone(),
+                                    ProbeResult {
+                                        node_id: nid,
+                                        latency_ms: ms,
+                                        ping_ms: ms,
+                                        mode: mode_s,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            ping_map.insert(nid.clone(), -1);
+                            if mode == "ping" {
+                                results.insert(
+                                    nid.clone(),
+                                    ProbeResult {
+                                        node_id: nid,
+                                        latency_ms: -1,
+                                        ping_ms: -1,
+                                        mode: mode_s,
+                                        error: orch_c.redact_string(&e),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if mode == "ping" {
+                return results;
+            }
+        }
+
+        let mut urls_to_check = vec![test_url];
+        if matches!(mode, "speed" | "speed_down" | "full") && !speed_down_url.is_empty() {
+            urls_to_check.push(speed_down_url);
+        }
+        if matches!(mode, "speed" | "full") && !speed_up_url.is_empty() {
+            urls_to_check.push(speed_up_url);
+        }
+        for raw_u in urls_to_check {
+            let ok = url::Url::parse(raw_u).is_ok_and(|u| {
+                u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty())
+            });
+            if !ok {
+                for n in &valid_nodes {
+                    results.insert(
+                        n.id.clone(),
+                        ProbeResult {
+                            node_id: n.id.clone(),
+                            latency_ms: -1,
+                            mode: mode.to_string(),
+                            error: "probe URL must use HTTPS".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                return results;
+            }
+        }
+
+        let sb_bin = match self.resolve_singbox_binary() {
+            Ok(b) => b,
+            Err(e) => {
+                for n in &valid_nodes {
+                    results.insert(
+                        n.id.clone(),
+                        ProbeResult {
+                            node_id: n.id.clone(),
+                            latency_ms: -1,
+                            ping_ms: ping_map.get(&n.id).copied().unwrap_or(0),
+                            mode: mode.to_string(),
+                            error: e.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                return results;
+            }
+        };
+        let include_naive = cronet_available(&sb_bin);
+        let mut filtered: Vec<Node> = Vec::new();
+        for n in valid_nodes {
+            if n.protocol == Protocol::Naive && !include_naive {
+                results.insert(
+                    n.id.clone(),
+                    ProbeResult {
+                        node_id: n.id.clone(),
+                        latency_ms: -1,
+                        ping_ms: ping_map.get(&n.id).copied().unwrap_or(0),
+                        mode: mode.to_string(),
+                        error: "libcronet is unavailable for NaiveProxy node".into(),
+                        ..Default::default()
+                    },
+                );
+            } else {
+                filtered.push(n);
+            }
+        }
+        if filtered.is_empty() {
+            return results;
+        }
+
+        let local_dns = if opts.local_dns.trim().is_empty() {
+            "223.5.5.5"
+        } else {
+            opts.local_dns.trim()
+        };
+        let group_detour_id = opts.group_detour_id.trim();
+
+        if matches!(mode, "speed" | "speed_down" | "full") {
+            for chunk in filtered.chunks(SPEED_BATCH_SIZE) {
+                let batch = self
+                    .probe_speed_batch(
+                        &sb_bin,
+                        include_naive,
+                        chunk,
+                        &opts.all_nodes,
+                        &opts.all_groups,
+                        group_detour_id,
+                        mode,
+                        test_url,
+                        speed_down_url,
+                        speed_up_url,
+                        local_dns,
+                        opts.android_mode,
+                        &opts.protect_path,
+                        &opts.android_netif_path,
+                        opts.default_mark,
+                        timeout,
+                    )
+                    .await;
+                for mut r in batch {
+                    if let Some(&p) = ping_map.get(&r.node_id) {
+                        r.ping_ms = p;
+                    }
+                    results.insert(r.node_id.clone(), r);
+                }
+            }
+            return results;
+        }
+
+        // Default urltest mode: live Clash API fast path + single sandbox batch
+        let mut live_nodes: Vec<Node> = Vec::new();
+        let mut sandbox_nodes: Vec<Node> = Vec::new();
+        let live_client = self.clash_client();
+        if let Some(ref client) = live_client {
+            if group_detour_id.is_empty() {
+                if let Ok(proxies_res) = client.get_proxies(Duration::from_secs(2)).await {
+                    for n in filtered {
+                        if proxies_res.proxies.contains_key(&node_tag(&n.id)) {
+                            live_nodes.push(n);
+                        } else {
+                            sandbox_nodes.push(n);
+                        }
+                    }
+                } else {
+                    sandbox_nodes = filtered;
+                }
+            } else {
+                sandbox_nodes = filtered;
+            }
+        } else {
+            sandbox_nodes = filtered;
+        }
+
+        let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+        let mut live_handles = Vec::new();
+        if let Some(client) = live_client {
+            for n in live_nodes {
+                let sem_c = Arc::clone(&sem);
+                let client_c = client.clone();
+                let orch_c = Arc::clone(self);
+                let url_s = test_url.to_string();
+                live_handles.push(tokio::spawn(async move {
+                    let _permit = sem_c.acquire().await.ok();
+                    match client_c
+                        .probe_delay(&node_tag(&n.id), &url_s, timeout_ms)
+                        .await
+                    {
+                        Ok(d) => ProbeResult {
+                            node_id: n.id,
+                            latency_ms: d as i64,
+                            mode: "urltest".into(),
+                            ..Default::default()
+                        },
+                        Err(e) => ProbeResult {
+                            node_id: n.id,
+                            latency_ms: -1,
+                            mode: "urltest".into(),
+                            error: orch_c.redact_string(&e),
+                            ..Default::default()
+                        },
+                    }
+                }));
+            }
+        }
+
+        let sandbox_results = if !sandbox_nodes.is_empty() {
+            self.probe_in_single_sandbox(
+                &sb_bin,
+                include_naive,
+                &sandbox_nodes,
+                &opts.all_nodes,
+                &opts.all_groups,
+                group_detour_id,
+                test_url,
+                local_dns,
+                opts.android_mode,
+                &opts.protect_path,
+                &opts.android_netif_path,
+                opts.default_mark,
+                timeout_ms,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+
+        for h in live_handles {
+            if let Ok(r) = h.await {
+                results.insert(r.node_id.clone(), r);
+            }
+        }
+        for mut r in sandbox_results {
+            r.mode = "urltest".into();
+            results.insert(r.node_id.clone(), r);
+        }
+        results
+    }
+
+    fn make_temp_dir(&self, prefix: &str) -> Result<PathBuf, String> {
+        let base = self.work_dir.join("tmp");
+        let _ = std::fs::create_dir_all(&base);
+        let dir = base.join(format!(
+            "{prefix}{}-{}",
+            std::process::id(),
+            random_hex_secret(4)
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_in_single_sandbox(
+        self: &Arc<Self>,
+        sb_bin: &str,
+        include_naive: bool,
+        nodes: &[Node],
+        all_nodes: &[Node],
+        all_groups: &[Group],
+        group_detour_id: &str,
+        test_url: &str,
+        local_dns: &str,
+        android_mode: bool,
+        protect_path: &str,
+        android_netif_path: &str,
+        default_mark: u32,
+        timeout_ms: i32,
+    ) -> Vec<ProbeResult> {
+        let fail_all = |msg: String| -> Vec<ProbeResult> {
+            nodes
+                .iter()
+                .map(|n| ProbeResult {
+                    node_id: n.id.clone(),
+                    latency_ms: -1,
+                    error: msg.clone(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        let _android_permit = if android_mode {
+            match self.android_sandbox_sem.acquire().await {
+                Ok(p) => Some(p),
+                Err(e) => return fail_all(e.to_string()),
+            }
+        } else {
+            None
+        };
+
+        let tmp_dir = match self.make_temp_dir("prismray-probe-") {
+            Ok(d) => d,
+            Err(e) => return fail_all(e),
+        };
+        let _cleanup = TempDirGuard(tmp_dir.clone());
+
+        let (compile_nodes, mut compile_groups) =
+            expand_detour_dependencies(nodes, all_nodes, all_groups, group_detour_id);
+        const SYN_PROBE_GROUP_ID: &str = "probe-group-detour";
+        if !group_detour_id.is_empty() {
+            compile_groups.push(Group {
+                id: SYN_PROBE_GROUP_ID.into(),
+                name: "probe-group".into(),
+                strategy: "selector".into(),
+                node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+                detour_id: group_detour_id.into(),
+                ..Default::default()
+            });
+        }
+
+        let mut xray_specs = Vec::new();
+        let mut bridge_ports = HashMap::new();
+        for n in &compile_nodes {
+            if n.requires_xray() {
+                match free_port() {
+                    Ok(p) => {
+                        bridge_ports.insert(n.id.clone(), p);
+                        xray_specs.push(BridgeSpec {
+                            node: n.clone(),
+                            listen_port: p,
+                        });
+                    }
+                    Err(e) => return fail_all(e),
+                }
+            }
+        }
+
+        let mut x_proc = None;
+        if !xray_specs.is_empty() {
+            let xray_bin = match self.resolve_xray_binary() {
+                Ok(b) => b,
+                Err(e) => return fail_all(format!("Xray binary missing for probe: {e}")),
+            };
+            let x_doc = match xray::generate_probe_config(&xray_specs) {
+                Ok(d) => d,
+                Err(e) => return fail_all(e),
+            };
+            let x_json = match x_doc.to_json() {
+                Ok(j) => j,
+                Err(e) => return fail_all(e.to_string()),
+            };
+            let x_cfg = tmp_dir.join("xray-probe.json");
+            if let Err(e) = fileutil::write_private(&x_cfg, &x_json) {
+                return fail_all(e.to_string());
+            }
+            let mut xp = match self
+                .spawn_managed(
+                    "xray-probe",
+                    &xray_bin,
+                    &["run", "-config", x_cfg.to_string_lossy().as_ref()],
+                    &[],
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => return fail_all(e),
+            };
+            if let Err(e) = wait_port_or_exit(
+                xray_specs[0].listen_port,
+                Duration::from_secs(3),
+                &mut xp.exited_rx,
+            )
+            .await
+            {
+                terminate_and_wait(&mut xp, Duration::from_secs(2)).await;
+                return fail_all(format!("probe xray failed: {e}"));
+            }
+            x_proc = Some(xp);
+        }
+
+        let (clash_port, mixed_port) = match (free_port(), free_port()) {
+            (Ok(c), Ok(m)) => (c, m),
+            (Err(e), _) | (_, Err(e)) => {
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                return fail_all(e);
+            }
+        };
+        let clash_secret = random_hex_secret(12);
+        let compiled = match singbox::compile(CompileInput {
+            nodes: compile_nodes,
+            groups: compile_groups,
+            active_node_id: nodes[0].id.clone(),
+            mixed_port,
+            clash_api_port: clash_port,
+            clash_api_secret: clash_secret.clone(),
+            enable_tun: false,
+            android_mode,
+            protect_path: protect_path.into(),
+            default_mark,
+            routing: RoutingProfile {
+                mode: "rule".into(),
+                domain_strategy: "prefer_ipv4".into(),
+                local_dns: local_dns.into(),
+                remote_dns: "https://1.1.1.1/dns-query".into(),
+                log_level: "error".into(),
+                ..RoutingProfile::default_profile()
+            },
+            xray_bridge_ports: bridge_ports,
+            include_naive,
+            ..Default::default()
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                return fail_all(e);
+            }
+        };
+
+        let sb_cfg = tmp_dir.join("sing-box-probe.json");
+        if let Err(e) = fileutil::write_private(&sb_cfg, &compiled.raw) {
+            if let Some(ref mut xp) = x_proc {
+                terminate_and_wait(xp, Duration::from_secs(2)).await;
+            }
+            return fail_all(e.to_string());
+        }
+        let mut extra_env =
+            android_sandbox_extra_env(android_mode, protect_path, android_netif_path);
+        extra_env.push(("TMPDIR".into(), tmp_dir.to_string_lossy().into_owned()));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(8)));
+        let mut sb_proc = match self
+            .spawn_managed(
+                "sing-box-probe",
+                sb_bin,
+                &["run", "-c", sb_cfg.to_string_lossy().as_ref()],
+                &extra_env,
+                None,
+                Some(Arc::clone(&stderr_tail)),
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                return fail_all(e);
+            }
+        };
+
+        let sandbox_clash = ClashClient::new(&format!("127.0.0.1:{clash_port}"), &clash_secret);
+        let ready = wait_clash_ready(
+            &sandbox_clash,
+            Duration::from_secs(5),
+            &mut sb_proc.exited_rx,
+        )
+        .await;
+        if let Err(e) = ready {
+            terminate_and_wait(&mut sb_proc, Duration::from_secs(2)).await;
+            if let Some(ref mut xp) = x_proc {
+                terminate_and_wait(xp, Duration::from_secs(2)).await;
+            }
+            let detail = {
+                let q = stderr_tail.lock().unwrap();
+                self.redact_string(&q.iter().cloned().collect::<Vec<_>>().join(" | "))
+            };
+            return fail_all(if detail.is_empty() {
+                format!("probe sing-box failed: {e}")
+            } else {
+                format!("probe sing-box failed: {e} ({detail})")
+            });
+        }
+
+        let proxies_res = match sandbox_clash.get_proxies(Duration::from_secs(5)).await {
+            Ok(p) => p,
+            Err(e) => {
+                terminate_and_wait(&mut sb_proc, Duration::from_secs(2)).await;
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                return fail_all(e);
+            }
+        };
+
+        let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+        let mut handles = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            let mut tag = node_tag(&n.id);
+            if !group_detour_id.is_empty() {
+                let scoped = group_scoped_node_tag(&n.id, SYN_PROBE_GROUP_ID);
+                if proxies_res.proxies.contains_key(&scoped) {
+                    tag = scoped;
+                }
+            }
+            if !proxies_res.proxies.contains_key(&tag) {
+                let nid = n.id.clone();
+                handles.push(tokio::spawn(async move {
+                    ProbeResult {
+                        node_id: nid,
+                        latency_ms: -1,
+                        error: format!("tag {tag} does not expose Clash delay probing"),
+                        ..Default::default()
+                    }
+                }));
+                continue;
+            }
+            let sem_c = Arc::clone(&sem);
+            let clash_c = sandbox_clash.clone();
+            let orch_c = Arc::clone(self);
+            let nid = n.id.clone();
+            let url_s = test_url.to_string();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                match clash_c.probe_delay(&tag, &url_s, timeout_ms).await {
+                    Ok(d) => ProbeResult {
+                        node_id: nid,
+                        latency_ms: d as i64,
+                        ..Default::default()
+                    },
+                    Err(e) => ProbeResult {
+                        node_id: nid,
+                        latency_ms: -1,
+                        error: orch_c.redact_string(&e),
+                        ..Default::default()
+                    },
+                }
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(r) = h.await {
+                out.push(r);
+            }
+        }
+        terminate_and_wait(&mut sb_proc, Duration::from_secs(2)).await;
+        if let Some(ref mut xp) = x_proc {
+            terminate_and_wait(xp, Duration::from_secs(2)).await;
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_speed_batch(
+        self: &Arc<Self>,
+        sb_bin: &str,
+        include_naive: bool,
+        nodes: &[Node],
+        all_nodes: &[Node],
+        all_groups: &[Group],
+        group_detour_id: &str,
+        mode: &str,
+        test_url: &str,
+        down_url: &str,
+        up_url: &str,
+        local_dns: &str,
+        android_mode: bool,
+        protect_path: &str,
+        android_netif_path: &str,
+        default_mark: u32,
+        timeout: Duration,
+    ) -> Vec<ProbeResult> {
+        let fail_all = |msg: String| -> Vec<ProbeResult> {
+            nodes
+                .iter()
+                .map(|n| ProbeResult {
+                    node_id: n.id.clone(),
+                    latency_ms: -1,
+                    mode: mode.to_string(),
+                    error: msg.clone(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        let _android_permit = if android_mode {
+            match self.android_sandbox_sem.acquire().await {
+                Ok(p) => Some(p),
+                Err(e) => return fail_all(e.to_string()),
+            }
+        } else {
+            None
+        };
+
+        let tmp_dir = match self.make_temp_dir("prismray-speed-") {
+            Ok(d) => d,
+            Err(e) => return fail_all(e),
+        };
+        let _cleanup = TempDirGuard(tmp_dir.clone());
+
+        let (compile_nodes, mut compile_groups) =
+            expand_detour_dependencies(nodes, all_nodes, all_groups, group_detour_id);
+        let mut xray_specs = Vec::new();
+        let mut bridge_ports = HashMap::new();
+        for n in &compile_nodes {
+            if n.requires_xray() {
+                match free_port() {
+                    Ok(p) => {
+                        bridge_ports.insert(n.id.clone(), p);
+                        xray_specs.push(BridgeSpec {
+                            node: n.clone(),
+                            listen_port: p,
+                        });
+                    }
+                    Err(e) => return fail_all(e),
+                }
+            }
+        }
+
+        let mut x_proc = None;
+        if !xray_specs.is_empty() {
+            let xray_bin = match self.resolve_xray_binary() {
+                Ok(b) => b,
+                Err(e) => return fail_all(format!("Xray binary missing for speed test: {e}")),
+            };
+            let x_doc = match xray::generate_probe_config(&xray_specs) {
+                Ok(d) => d,
+                Err(e) => return fail_all(e),
+            };
+            let x_json = match x_doc.to_json() {
+                Ok(j) => j,
+                Err(e) => return fail_all(e.to_string()),
+            };
+            let x_cfg = tmp_dir.join("xray-speed.json");
+            if let Err(e) = fileutil::write_private(&x_cfg, &x_json) {
+                return fail_all(e.to_string());
+            }
+            let mut xp = match self
+                .spawn_managed(
+                    "xray-speed",
+                    &xray_bin,
+                    &["run", "-config", x_cfg.to_string_lossy().as_ref()],
+                    &[],
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => return fail_all(e),
+            };
+            if let Err(e) = wait_port_or_exit(
+                xray_specs[0].listen_port,
+                Duration::from_secs(3),
+                &mut xp.exited_rx,
+            )
+            .await
+            {
+                terminate_and_wait(&mut xp, Duration::from_secs(2)).await;
+                return fail_all(format!("speed xray failed: {e}"));
+            }
+            x_proc = Some(xp);
+        }
+
+        let (clash_port, mixed_port) = match (free_port(), free_port()) {
+            (Ok(c), Ok(m)) => (c, m),
+            (Err(e), _) | (_, Err(e)) => {
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                return fail_all(e);
+            }
+        };
+
+        let mut node_ports = HashMap::new();
+        let mut listeners = Vec::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            let lp = match free_port() {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(ref mut xp) = x_proc {
+                        terminate_and_wait(xp, Duration::from_secs(2)).await;
+                    }
+                    return fail_all(e);
+                }
+            };
+            node_ports.insert(n.id.clone(), lp);
+            let mut lis = ListenConfig {
+                id: format!("spd-{i}"),
+                name: format!("speed-{}", n.id),
+                protocol: "mixed".into(),
+                address: "127.0.0.1".into(),
+                port: lp,
+                enabled: true,
+                ..Default::default()
+            };
+            if !group_detour_id.is_empty() {
+                let syn_id = format!("probe-spd-detour-{i}");
+                compile_groups.push(Group {
+                    id: syn_id.clone(),
+                    name: format!("probe-{}", n.id),
+                    strategy: "selector".into(),
+                    node_ids: vec![n.id.clone()],
+                    selected_node_id: n.id.clone(),
+                    detour_id: group_detour_id.into(),
+                    ..Default::default()
+                });
+                lis.target_group_id = syn_id;
+            } else {
+                lis.node_ids = vec![n.id.clone()];
+            }
+            listeners.push(lis);
+        }
+
+        let clash_secret = random_hex_secret(12);
+        let compiled = match singbox::compile(CompileInput {
+            nodes: compile_nodes,
+            groups: compile_groups,
+            listeners,
+            active_node_id: nodes[0].id.clone(),
+            mixed_port,
+            clash_api_port: clash_port,
+            clash_api_secret: clash_secret.clone(),
+            enable_tun: false,
+            android_mode,
+            protect_path: protect_path.into(),
+            default_mark,
+            routing: RoutingProfile {
+                mode: "rule".into(),
+                domain_strategy: "prefer_ipv4".into(),
+                local_dns: local_dns.into(),
+                remote_dns: "https://1.1.1.1/dns-query".into(),
+                webrtc_mode: "direct".into(),
+                log_level: "error".into(),
+                ..RoutingProfile::default_profile()
+            },
+            xray_bridge_ports: bridge_ports,
+            include_naive,
+            ..Default::default()
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                return fail_all(e);
+            }
+        };
+
+        let sb_cfg = tmp_dir.join("sing-box-speed.json");
+        if let Err(e) = fileutil::write_private(&sb_cfg, &compiled.raw) {
+            if let Some(ref mut xp) = x_proc {
+                terminate_and_wait(xp, Duration::from_secs(2)).await;
+            }
+            return fail_all(e.to_string());
+        }
+        let mut extra_env =
+            android_sandbox_extra_env(android_mode, protect_path, android_netif_path);
+        extra_env.push(("TMPDIR".into(), tmp_dir.to_string_lossy().into_owned()));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(8)));
+        let mut sb_proc = match self
+            .spawn_managed(
+                "sing-box-speed",
+                sb_bin,
+                &["run", "-c", sb_cfg.to_string_lossy().as_ref()],
+                &extra_env,
+                None,
+                Some(Arc::clone(&stderr_tail)),
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(ref mut xp) = x_proc {
+                    terminate_and_wait(xp, Duration::from_secs(2)).await;
+                }
+                return fail_all(e);
+            }
+        };
+
+        let sandbox_clash = ClashClient::new(&format!("127.0.0.1:{clash_port}"), &clash_secret);
+        if let Err(e) = wait_clash_ready(
+            &sandbox_clash,
+            Duration::from_secs(5),
+            &mut sb_proc.exited_rx,
+        )
+        .await
+        {
+            terminate_and_wait(&mut sb_proc, Duration::from_secs(2)).await;
+            if let Some(ref mut xp) = x_proc {
+                terminate_and_wait(xp, Duration::from_secs(2)).await;
+            }
+            return fail_all(format!("speed sandbox failed: {e}"));
+        }
+
+        let sem = Arc::new(Semaphore::new(SPEED_CONCURRENCY));
+        let mut handles = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            let sem_c = Arc::clone(&sem);
+            let orch_c = Arc::clone(self);
+            let nid = n.id.clone();
+            let port = node_ports[&nid];
+            let mode_s = mode.to_string();
+            let test_u = test_url.to_string();
+            let down_u = down_url.to_string();
+            let up_u = up_url.to_string();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let mut res = ProbeResult {
+                    node_id: nid,
+                    mode: mode_s.clone(),
+                    ..Default::default()
+                };
+                let proxy = match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        res.latency_ms = -1;
+                        res.error = e.to_string();
+                        return res;
+                    }
+                };
+                let client = match reqwest::Client::builder()
+                    .proxy(proxy)
+                    .user_agent(USER_AGENT)
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        res.latency_ms = -1;
+                        res.error = e.to_string();
+                        return res;
+                    }
+                };
+
+                if mode_s == "full" || mode_s == "speed_down" {
+                    let t0 = Instant::now();
+                    match client.get(&test_u).timeout(timeout).send().await {
+                        Ok(resp) => {
+                            let _ = resp.bytes().await;
+                            res.latency_ms = (t0.elapsed().as_millis() as i64).max(1);
+                        }
+                        Err(e) => {
+                            res.latency_ms = -1;
+                            res.error = orch_c.redact_string(&e.to_string());
+                        }
+                    }
+                }
+                if mode_s == "speed_down" && !res.error.is_empty() && res.latency_ms < 0 {
+                    return res;
+                }
+
+                // Download throughput (up to 4s active transfer)
+                let dl_timeout = timeout.max(Duration::from_secs(6));
+                if let Ok(resp) = client.get(&down_u).timeout(dl_timeout).send().await {
+                    let start = Instant::now();
+                    let mut total_bytes: u64 = 0;
+                    let mut stream = resp.bytes_stream();
+                    let deadline = start + Duration::from_secs(4);
+                    while Instant::now() < deadline && total_bytes < (25 << 20) {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(rem, stream.next()).await {
+                            Ok(Some(Ok(chunk))) => total_bytes += chunk.len() as u64,
+                            _ => break,
+                        }
+                    }
+                    let elapsed = start.elapsed();
+                    if total_bytes > 0 && elapsed > Duration::from_millis(20) {
+                        res.down_speed_mbps = round_mbps(total_bytes, elapsed);
+                    }
+                } else if res.error.is_empty() && (mode_s != "speed_down" || res.latency_ms <= 0) {
+                    res.latency_ms = -1;
+                    res.error = "download speed probe failed".into();
+                }
+
+                if mode_s != "speed_down" {
+                    let payload = vec![0u8; 2 << 20];
+                    let ul_start = Instant::now();
+                    if let Ok(resp) = client
+                        .post(&up_u)
+                        .timeout(timeout.max(Duration::from_secs(6)))
+                        .header("Content-Type", "application/octet-stream")
+                        .body(payload)
+                        .send()
+                        .await
+                    {
+                        let _ = resp.bytes().await;
+                        res.up_speed_mbps = round_mbps(2 << 20, ul_start.elapsed());
+                    }
+                }
+                res
+            }));
+        }
+
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(r) = h.await {
+                out.push(r);
+            }
+        }
+        terminate_and_wait(&mut sb_proc, Duration::from_secs(2)).await;
+        if let Some(ref mut xp) = x_proc {
+            terminate_and_wait(xp, Duration::from_secs(2)).await;
+        }
+        out
+    }
+
+    async fn spawn_with_sudo(
+        self: &Arc<Self>,
+        core: &'static str,
+        bin: &str,
+        args: &[&str],
+        password: &[u8],
+        tail: Option<Arc<Mutex<VecDeque<String>>>>,
+    ) -> Result<ManagedProc, String> {
+        let mut sudo_args: Vec<String> = ["-S", "-k", "-p", "", "--", bin]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        sudo_args.extend(args.iter().map(|s| s.to_string()));
+        let refs: Vec<&str> = sudo_args.iter().map(String::as_str).collect();
+        let mut pw_line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+        pw_line.extend_from_slice(password);
+        pw_line.push(b'\n');
+
+        let mut proc = self
+            .spawn_inner(core, "sudo", &refs, Some(&pw_line), &[], None, tail)
+            .await?;
+        proc.sudo_pass = Some(Zeroizing::new(password.to_vec()));
+        Ok(proc)
+    }
+
+    async fn spawn_managed(
+        self: &Arc<Self>,
+        core: &'static str,
+        bin: &str,
+        args: &[&str],
+        extra_env: &[(String, String)],
+        inherit_fd: Option<i32>,
+        tail: Option<Arc<Mutex<VecDeque<String>>>>,
+    ) -> Result<ManagedProc, String> {
+        self.spawn_inner(core, bin, args, None, extra_env, inherit_fd, tail)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_inner(
+        self: &Arc<Self>,
+        core: &'static str,
+        bin: &str,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        extra_env: &[(String, String)],
+        inherit_fd: Option<i32>,
+        tail: Option<Arc<Mutex<VecDeque<String>>>>,
+    ) -> Result<ManagedProc, String> {
+        let mut cmd = TokioCommand::new(bin);
+        cmd.args(args);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        // Build clean environment
+        cmd.env_clear();
+        for (k, v) in std::env::vars() {
+            if k.starts_with("PRISMRAY_BIOMETRIC_") {
+                continue;
+            }
+            cmd.env(&k, &v);
+        }
+        if cfg!(target_os = "android") {
+            cmd.env("GOGC", "200");
+            let limit = if core.to_ascii_lowercase().contains("xray") {
+                "96MiB"
+            } else {
+                "160MiB"
+            };
+            cmd.env("GOMEMLIMIT", limit);
+        } else {
+            if let Ok(lim) = std::env::var("PRISMRAY_CORE_GOMEMLIMIT") {
+                if !lim.trim().is_empty() {
+                    cmd.env("GOMEMLIMIT", lim.trim());
+                }
+            }
+            if let Ok(gc) = std::env::var("PRISMRAY_CORE_GOGC") {
+                if !gc.trim().is_empty() {
+                    cmd.env("GOGC", gc.trim());
+                }
+            }
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        #[cfg(unix)]
+        let mut dup_fd: i32 = -1;
+        #[cfg(unix)]
+        {
+            if let Some(raw_fd) = inherit_fd {
+                let d = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
+                if d < 0 {
+                    return Err(format!(
+                        "failed to duplicate android tun fd {raw_fd}: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                dup_fd = d;
+            }
+            let fd_to_bind = dup_fd;
+            unsafe {
+                cmd.pre_exec(move || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        libc::setpgid(0, 0);
+                    }
+                    if fd_to_bind >= 0 {
+                        if fd_to_bind != 3 {
+                            if libc::dup2(fd_to_bind, 3) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        } else {
+                            // Clear FD_CLOEXEC if dup_fd already happened to be 3
+                            libc::fcntl(3, libc::F_SETFD, 0);
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = inherit_fd;
+
+        let spawn_res = cmd.spawn();
+        #[cfg(unix)]
+        if dup_fd >= 0 {
+            unsafe {
+                libc::close(dup_fd);
+            }
+        }
+        let mut child = spawn_res.map_err(|e| format!("spawn {bin}: {e}"))?;
+        let pid = child.id().unwrap_or(0);
+
+        #[cfg(target_os = "linux")]
+        if pid > 0 {
+            if let Ok(raw_adj) = std::env::var("PRISMRAY_CORE_OOM_SCORE_ADJ") {
+                if let Ok(adj) = raw_adj.trim().parse::<i32>() {
+                    if (-1000..=1000).contains(&adj) {
+                        let _ =
+                            std::fs::write(format!("/proc/{pid}/oom_score_adj"), adj.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(data) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(data).await;
+                let _ = stdin.shutdown().await;
+            }
+        }
+
+        let is_log_core = core == "sing-box" || core == "xray";
+        if let Some(stdout) = child.stdout.take() {
+            let orch = Arc::clone(self);
+            let tail_c = tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(ref t) = tail_c {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            let mut q = t.lock().unwrap();
+                            if q.len() >= 8 {
+                                q.pop_front();
+                            }
+                            q.push_back(trimmed.to_string());
+                        }
+                    }
+                    if is_log_core {
+                        orch.append_log(core, "", &line);
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let orch = Arc::clone(self);
+            let tail_c = tail;
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(ref t) = tail_c {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            let mut q = t.lock().unwrap();
+                            if q.len() >= 8 {
+                                q.pop_front();
+                            }
+                            q.push_back(trimmed.to_string());
+                        }
+                    }
+                    if is_log_core {
+                        orch.append_log(core, "", &line);
+                    }
+                }
+            });
+        }
+
+        let (exited_tx, exited_rx) = watch::channel(None);
+        tokio::spawn(async move {
+            let res = match child.wait().await {
+                Ok(status) => Ok(status.code().unwrap_or(-1)),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = exited_tx.send(Some(res));
+        });
+
+        Ok(ManagedProc {
+            pid,
+            cfg_path: String::new(),
+            sudo_pass: None,
+            exited_rx,
+        })
+    }
+
+    fn set_last_error(&self, msg: &str) {
+        self.state.write().unwrap().last_error = msg.to_string();
+    }
+
+    fn register_secrets(&self, input: &ApplyInput) {
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        let mut add = |s: &str| {
+            if s.len() >= 4 && seen.insert(s.to_string()) {
+                list.push(s.to_string());
+            }
+        };
+        add(&input.clash_api_secret);
+        if let Some(ref ts) = input.tailscale {
+            add(&ts.auth_key);
+        }
+        for l in &input.listeners {
+            add(&l.password);
+        }
+        for n in &input.nodes {
+            for cand in [
+                &n.uuid,
+                &n.password,
+                &n.private_key,
+                &n.pre_shared_key,
+                &n.obfs_password,
+                &n.short_id,
+                &n.vless_encryption,
+            ] {
+                add(cand);
+            }
+        }
+        list.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        *self.secrets.write().unwrap() = list;
+    }
+
+    fn register_literal_secret(&self, s: &str) {
+        if s.len() < 4 {
+            return;
+        }
+        let mut g = self.secrets.write().unwrap();
+        if !g.iter().any(|x| x == s) {
+            g.push(s.to_string());
+            g.sort_by_key(|x| std::cmp::Reverse(x.len()));
+        }
+    }
+
+    pub fn redact_string(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for sec in self.secrets.read().unwrap().iter() {
+            if !sec.is_empty() && out.contains(sec.as_str()) {
+                out = out.replace(sec.as_str(), "[REDACTED]");
+            }
+        }
+        out = uuid_re().replace_all(&out, "[REDACTED-UUID]").into_owned();
+        out = kv_secret_re()
+            .replace_all(&out, "${1}[REDACTED]")
+            .into_owned();
+        out
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ansi_escape_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").unwrap()
+    })
+}
+
+fn bare_sgr_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[(?:\d{1,3}(?:;\d{1,3})*)m").unwrap())
+}
+
+fn outbound_node_log_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:outbound|endpoint)/[a-zA-Z0-9_-]+\[((?:node-|group-)[^\]]+)\]").unwrap()
+    })
+}
+
+fn tailscale_auth_url_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"Waiting for authentication:\s*(https?://\S+)").unwrap())
+}
+
+fn singbox_timestamp_prefix_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:[+-]\d{4}\s+)?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\s+",
+        )
+        .unwrap()
+    })
+}
+
+fn uuid_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+            .unwrap()
+    })
+}
+
+fn kv_secret_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)((?:password|secret|token|private_key|pre_shared_key)=)([^\s&"']+)"#)
+            .unwrap()
+    })
+}
+
+pub fn strip_ansi(s: &str) -> String {
+    let s1 = ansi_escape_re().replace_all(s, "");
+    bare_sgr_re().replace_all(&s1, "").into_owned()
+}
+
+fn infer_log_level(msg: &str) -> &'static str {
+    let upper = msg.to_ascii_uppercase();
+    if upper.contains("FATAL")
+        || upper.contains("PANIC")
+        || upper.contains("ERROR")
+        || upper.contains("[ERR]")
+    {
+        "error"
+    } else if upper.contains("WARN") {
+        "warn"
+    } else if upper.contains("DEBUG") || upper.contains("TRACE") {
+        "debug"
+    } else {
+        "info"
+    }
+}
+
+fn is_outbound_failure_line(level: &str, msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("i/o timeout")
+        || low.contains("context deadline exceeded")
+        || low.contains("connection refused")
+        || low.contains("network is unreachable")
+        || low.contains("no route to host")
+        || low.contains("handshake failure")
+    {
+        return true;
+    }
+    if low.contains("dial ")
+        && (low.contains("connection reset by peer")
+            || low.contains("unexpected eof")
+            || low.contains("broken pipe")
+            || low.contains("closed network connection"))
+    {
+        return true;
+    }
+    level == "error" && (low.contains("dial ") || low.contains("timeout"))
+}
+
+fn desired_group_target_tag(g: &Group, included: &HashSet<String>) -> String {
+    match canonical_group_strategy(&g.strategy).as_str() {
+        "selector" => {
+            if g.selected_node_id.is_empty() {
+                return String::new();
+            }
+            if !g.detour_id.trim().is_empty() {
+                let scoped = group_scoped_node_tag(&g.selected_node_id, &g.id);
+                if included.contains(&scoped) {
+                    return scoped;
+                }
+            }
+            let ntag = node_tag(&g.selected_node_id);
+            if included.contains(&ntag) {
+                ntag
+            } else {
+                String::new()
+            }
+        }
+        "urltest" | "failover" => {
+            if g.manual_pin && !g.selected_node_id.is_empty() {
+                if !g.detour_id.trim().is_empty() {
+                    let scoped = group_scoped_node_tag(&g.selected_node_id, &g.id);
+                    if included.contains(&scoped) {
+                        return scoped;
+                    }
+                }
+                let ntag = node_tag(&g.selected_node_id);
+                if included.contains(&ntag) {
+                    return ntag;
+                }
+            }
+            let auto_tag = group_auto_tag(&g.id);
+            if included.contains(&auto_tag) {
+                auto_tag
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn collect_android_rule_packages(routing: &RoutingProfile) -> Vec<String> {
+    if !routing.custom_rules_enabled_or_default() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for cr in &routing.custom_rules {
+        if !cr.enabled {
+            continue;
+        }
+        for pkg in &cr.package_name {
+            let clean = pkg.trim();
+            if !clean.is_empty() && seen.insert(clean.to_string()) {
+                out.push(clean.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn android_sandbox_extra_env(
+    android_mode: bool,
+    protect_path: &str,
+    android_netif_path: &str,
+) -> Vec<(String, String)> {
+    if !android_mode {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !protect_path.trim().is_empty() {
+        out.push(("PRISMRAY_PROTECT_PATH".into(), protect_path.trim().into()));
+    }
+    if !android_netif_path.trim().is_empty() {
+        out.push((
+            "PRISMRAY_ANDROID_NETIF_PATH".into(),
+            android_netif_path.trim().into(),
+        ));
+    }
+    out
+}
+
+fn normalize_probe_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ping" | "tcp" => "ping",
+        "speed_down" | "download" => "speed_down",
+        "speed" | "bandwidth" => "speed",
+        "full" | "all" => "full",
+        _ => "urltest",
+    }
+}
+
+async fn dial_tcp_ping(n: &Node, timeout: Duration) -> Result<i64, String> {
+    let host = n.address.trim();
+    if host.is_empty() || n.port < 1 {
+        return Err("invalid node address".into());
+    }
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{}", n.port)
+    } else {
+        format!("{host}:{}", n.port)
+    };
+    let start = Instant::now();
+    tokio::time::timeout(timeout, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| "tcp ping timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok((start.elapsed().as_millis() as i64).max(1))
+}
+
+fn round_mbps(bytes: u64, d: Duration) -> f64 {
+    let sec = d.as_secs_f64();
+    if sec <= 0.0 || bytes == 0 {
+        return 0.0;
+    }
+    let mbps = (bytes as f64) * 8.0 / sec / 1e6;
+    (mbps * 100.0).round() / 100.0
+}
+
+fn expand_detour_dependencies(
+    targets: &[Node],
+    all_nodes: &[Node],
+    all_groups: &[Group],
+    group_detour_id: &str,
+) -> (Vec<Node>, Vec<Group>) {
+    if all_nodes.is_empty() && all_groups.is_empty() {
+        return (targets.to_vec(), Vec::new());
+    }
+    let mut node_by_id: HashMap<&str, &Node> = HashMap::new();
+    for n in all_nodes {
+        if !n.id.is_empty() {
+            node_by_id.insert(&n.id, n);
+        }
+    }
+    for n in targets {
+        if !n.id.is_empty() {
+            node_by_id.insert(&n.id, n);
+        }
+    }
+    let group_by_id: HashMap<&str, &Group> = all_groups
+        .iter()
+        .filter(|g| !g.id.is_empty())
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+
+    let mut inc_nodes = Vec::new();
+    let mut seen_nodes = HashSet::new();
+    let mut inc_groups = Vec::new();
+    let mut seen_groups = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_node(
+        n: &Node,
+        depth: usize,
+        node_by_id: &HashMap<&str, &Node>,
+        group_by_id: &HashMap<&str, &Group>,
+        inc_nodes: &mut Vec<Node>,
+        seen_nodes: &mut HashSet<String>,
+        inc_groups: &mut Vec<Group>,
+        seen_groups: &mut HashSet<String>,
+    ) {
+        if n.id.is_empty() || depth > 8 || !seen_nodes.insert(n.id.clone()) {
+            return;
+        }
+        inc_nodes.push(n.clone());
+        let d = n.detour_id.trim();
+        if d.is_empty() {
+            return;
+        }
+        if let Some(&g) = group_by_id.get(d) {
+            add_group(
+                g,
+                depth + 1,
+                node_by_id,
+                group_by_id,
+                inc_nodes,
+                seen_nodes,
+                inc_groups,
+                seen_groups,
+            );
+        } else if let Some(&relay) = node_by_id.get(d) {
+            if relay.validate().is_ok() {
+                add_node(
+                    relay,
+                    depth + 1,
+                    node_by_id,
+                    group_by_id,
+                    inc_nodes,
+                    seen_nodes,
+                    inc_groups,
+                    seen_groups,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_group(
+        g: &Group,
+        depth: usize,
+        node_by_id: &HashMap<&str, &Node>,
+        group_by_id: &HashMap<&str, &Group>,
+        inc_nodes: &mut Vec<Node>,
+        seen_nodes: &mut HashSet<String>,
+        inc_groups: &mut Vec<Group>,
+        seen_groups: &mut HashSet<String>,
+    ) {
+        if g.id.is_empty() || depth > 8 || !seen_groups.insert(g.id.clone()) {
+            return;
+        }
+        inc_groups.push(g.clone());
+        let gd = g.detour_id.trim();
+        if !gd.is_empty() {
+            if let Some(&rg) = group_by_id.get(gd) {
+                add_group(
+                    rg,
+                    depth + 1,
+                    node_by_id,
+                    group_by_id,
+                    inc_nodes,
+                    seen_nodes,
+                    inc_groups,
+                    seen_groups,
+                );
+            } else if let Some(&rn) = node_by_id.get(gd) {
+                if rn.validate().is_ok() {
+                    add_node(
+                        rn,
+                        depth + 1,
+                        node_by_id,
+                        group_by_id,
+                        inc_nodes,
+                        seen_nodes,
+                        inc_groups,
+                        seen_groups,
+                    );
+                }
+            }
+        }
+        for mid in &g.node_ids {
+            if let Some(&m) = node_by_id.get(mid.as_str()) {
+                if m.validate().is_ok() {
+                    add_node(
+                        m,
+                        depth + 1,
+                        node_by_id,
+                        group_by_id,
+                        inc_nodes,
+                        seen_nodes,
+                        inc_groups,
+                        seen_groups,
+                    );
+                }
+            }
+        }
+    }
+
+    for n in targets {
+        add_node(
+            n,
+            0,
+            &node_by_id,
+            &group_by_id,
+            &mut inc_nodes,
+            &mut seen_nodes,
+            &mut inc_groups,
+            &mut seen_groups,
+        );
+    }
+    let gd = group_detour_id.trim();
+    if !gd.is_empty() {
+        if let Some(&rg) = group_by_id.get(gd) {
+            add_group(
+                rg,
+                1,
+                &node_by_id,
+                &group_by_id,
+                &mut inc_nodes,
+                &mut seen_nodes,
+                &mut inc_groups,
+                &mut seen_groups,
+            );
+        } else if let Some(&rn) = node_by_id.get(gd) {
+            if rn.validate().is_ok() {
+                add_node(
+                    rn,
+                    1,
+                    &node_by_id,
+                    &group_by_id,
+                    &mut inc_nodes,
+                    &mut seen_nodes,
+                    &mut inc_groups,
+                    &mut seen_groups,
+                );
+            }
+        }
+    }
+    (inc_nodes, inc_groups)
+}
+
+pub fn resolve_binary(
+    name: &str,
+    configured: &str,
+    env_var: &str,
+    android_so_name: &str,
+) -> Result<String, String> {
+    let check_file = |p: &Path| -> Option<String> {
+        if p.as_os_str().is_empty() {
+            return None;
+        }
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if abs.is_file() {
+            Some(abs.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    };
+
+    if !android_so_name.is_empty() {
+        if let Ok(native_dir) = std::env::var("PRISMRAY_NATIVE_LIB_DIR") {
+            let trimmed = native_dir.trim();
+            if !trimmed.is_empty() {
+                if let Some(p) = check_file(&Path::new(trimmed).join(android_so_name)) {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    if !configured.trim().is_empty() {
+        if let Some(p) = check_file(Path::new(configured.trim())) {
+            return Ok(p);
+        }
+    }
+    if !env_var.is_empty() {
+        if let Ok(val) = std::env::var(env_var) {
+            if let Some(p) = check_file(Path::new(val.trim())) {
+                return Ok(p);
+            }
+        }
+    }
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.to_path_buf());
+            dirs.push(exe_dir.join("binaries"));
+            dirs.push(exe_dir.join("cores"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.clone());
+        dirs.push(cwd.join("cores"));
+        dirs.push(cwd.join("backend").join("cores"));
+    }
+    if cfg!(target_os = "linux") {
+        dirs.push(PathBuf::from("/usr/lib/prismray-server"));
+        dirs.push(PathBuf::from("/usr/lib/prismray"));
+    }
+
+    let mut candidates = vec![name.to_string()];
+    if cfg!(target_os = "windows") {
+        candidates.insert(0, format!("{name}.exe"));
+    }
+    for dir in &dirs {
+        for c in &candidates {
+            if let Some(p) = check_file(&dir.join(c)) {
+                return Ok(p);
+            }
+        }
+        // Versioned layouts like cores/<name>/v*/<name>
+        let sub = dir.join(name);
+        if let Ok(rd) = std::fs::read_dir(&sub) {
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+            entries.sort();
+            for entry in entries.into_iter().rev() {
+                for c in &candidates {
+                    if let Some(p) = check_file(&entry.join(c)) {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for c in &candidates {
+                if let Some(p) = check_file(&dir.join(c)) {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+
+    Err(format!("{name} binary not found"))
+}
+
+async fn run_preflight(bin: &str, args: &[&str]) -> Result<(), String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        TokioCommand::new(bin).args(args).output(),
+    )
+    .await
+    .map_err(|_| format!("{bin} preflight timed out"))?
+    .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let mut combined = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if combined.is_empty() {
+            combined = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+        if combined.is_empty() {
+            combined = format!("exit status {:?}", out.status.code());
+        }
+        return Err(combined);
+    }
+    Ok(())
+}
+
+async fn wait_port_or_exit(
+    port: i32,
+    timeout: Duration,
+    exited_rx: &mut watch::Receiver<Option<Result<i32, String>>>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    loop {
+        if let Some(res) = exited_rx.borrow().clone() {
+            return match res {
+                Ok(code) => Err(format!("process exited: exit status {code}")),
+                Err(e) => Err(format!("process exited: {e}")),
+            };
+        }
+        if tokio::time::timeout(Duration::from_millis(150), TcpStream::connect(addr))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {addr}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_clash_ready(
+    client: &ClashClient,
+    timeout: Duration,
+    exited_rx: &mut watch::Receiver<Option<Result<i32, String>>>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(res) = exited_rx.borrow().clone() {
+            return match res {
+                Ok(code) => Err(format!("sing-box exited: exit status {code}")),
+                Err(e) => Err(format!("sing-box exited: {e}")),
+            };
+        }
+        match client.get_proxies(Duration::from_millis(400)).await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("Clash API unreachable: {e}"));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+}
+
+async fn terminate_and_wait(proc: &mut ManagedProc, grace: Duration) {
+    if !proc.is_alive() {
+        return;
+    }
+    if let Some(ref pw) = proc.sudo_pass {
+        if !pw.is_empty() {
+            sudo_kill(pw, "TERM", proc.pid, &proc.cfg_path);
+        }
+    } else {
+        signal_managed_pid(proc.pid, false);
+    }
+
+    let wait_grace = tokio::time::timeout(grace, async {
+        while proc.exited_rx.borrow().is_none() {
+            if proc.exited_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+
+    if wait_grace.is_err() && proc.is_alive() {
+        if let Some(ref pw) = proc.sudo_pass {
+            if !pw.is_empty() {
+                sudo_kill(pw, "KILL", proc.pid, &proc.cfg_path);
+            }
+        } else {
+            signal_managed_pid(proc.pid, true);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while proc.exited_rx.borrow().is_none() {
+                if proc.exited_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+    proc.sudo_pass = None;
+}
+
+fn signal_managed_pid(pid: u32, force: bool) {
+    #[cfg(unix)]
+    if pid > 1 {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        unsafe {
+            #[cfg(not(target_os = "linux"))]
+            {
+                if libc::kill(-(pid as libc::pid_t), sig) == 0 {
+                    return;
+                }
+            }
+            libc::kill(pid as libc::pid_t, sig);
+        }
+    }
+    #[cfg(windows)]
+    if pid > 0 {
+        let mut args = vec!["/PID".to_string(), pid.to_string(), "/T".to_string()];
+        if force {
+            args.push("/F".to_string());
+        }
+        let _ = std::process::Command::new("taskkill").args(&args).output();
+    }
+}
+
+pub fn build_sudo_kill_script(sig: &str, pid: u32, cfg_path: &str) -> String {
+    let clean_sig = match sig
+        .trim()
+        .trim_start_matches('-')
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "KILL" => "KILL",
+        "INT" => "INT",
+        "HUP" => "HUP",
+        _ => "TERM",
+    };
+    let cfg_env = if cfg_path.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "PRISMRAY_KILL_CFG={} ",
+            tun::quote_shell_token(cfg_path.trim())
+        )
+    };
+    format!(
+        r#"self=$$; pids=$(ps -eo pid=,ppid=,pgid=,args= 2>/dev/null | {cfg_env}awk -v root={pid} -v self="$self" -v gopid={} '{{ p=$1+0; pp=$2+0; pg=$3+0; if (p<=1) next; ppid[p]=pp; pgid[p]=pg; args[p]=$0; all[++n]=p; if (root>1 && pg==root && p!=root) seed[p]=1; }} END {{ my_sudo=ppid[self]; if (root>1) {{ seed[root]=1; changed=1; while (changed) {{ changed=0; for (i=1;i<=n;i++) {{ p=all[i]; if (!seed[p] && seed[ppid[p]]) {{ seed[p]=1; changed=1; }} }} }} }} cfg=ENVIRON["PRISMRAY_KILL_CFG"]; if (cfg!="") {{ for (i=1;i<=n;i++) {{ p=all[i]; if (p==self || p==my_sudo || p==gopid || ppid[p]==self) continue; a=args[p]; if (index(a, cfg)>0 && (index(a, "sing-box")>0 || index(a, "xray")>0) && index(a, "PRISMRAY_KILL_CFG")==0) seed[p]=1; }} }} for (i=1;i<=n;i++) {{ p=all[i]; if (seed[p] && p!=root && p!=self && p!=my_sudo && p!=gopid && ppid[p]!=self) print p; }} if (root>1 && root!=self && root!=my_sudo && root!=gopid) print root; }}' ); for p in $pids; do kill -s {clean_sig} "$p" 2>/dev/null || true; done"#,
+        std::process::id()
+    )
+}
+
+fn sudo_kill(password: &[u8], sig: &str, pid: u32, cfg_path: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        if password.is_empty() || (pid == 0 && cfg_path.trim().is_empty()) {
+            return;
+        }
+        let script = build_sudo_kill_script(sig, pid, cfg_path);
+        if let Ok(mut child) = std::process::Command::new("sudo")
+            .args(["-S", "-k", "-p", "", "--", "/bin/sh", "-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let mut buf = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+                buf.extend_from_slice(password);
+                buf.push(b'\n');
+                let _ = stdin.write_all(&buf);
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (password, sig, pid, cfg_path);
+    }
+}
+
+pub fn parse_orphaned_core_pids(
+    ps_output: &str,
+    cfg_path: &str,
+    self_pid: u32,
+    parent_pid: u32,
+) -> Vec<u32> {
+    let cfg = cfg_path.trim();
+    if cfg.is_empty() {
+        return Vec::new();
+    }
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
+    for line in ps_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(idx) = trimmed.find(|c: char| c.is_whitespace()) else {
+            continue;
+        };
+        let Ok(pid) = trimmed[..idx].parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid || pid == parent_pid || !seen.insert(pid) {
+            continue;
+        }
+        let args = &trimmed[idx..];
+        if !args.contains(cfg) {
+            continue;
+        }
+        if !args.contains("sing-box") && !args.contains("xray") {
+            continue;
+        }
+        if args.contains("PRISMRAY_KILL_CFG") {
+            continue;
+        }
+        pids.push(pid);
+    }
+    pids
+}
+
+fn find_orphaned_core_pids(cfg_path: &str) -> Vec<u32> {
+    #[cfg(unix)]
+    {
+        if cfg_path.trim().is_empty() {
+            return Vec::new();
+        }
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-eo", "pid=,args="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let ppid = unsafe { libc::getppid() as u32 };
+        parse_orphaned_core_pids(
+            &String::from_utf8_lossy(&out.stdout),
+            cfg_path,
+            std::process::id(),
+            ppid,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cfg_path;
+        Vec::new()
+    }
+}
+
+fn cleanup_orphaned_core(cfg_path: &str, sudo_pass: &[u8]) {
+    #[cfg(unix)]
+    {
+        let pids = find_orphaned_core_pids(cfg_path);
+        if pids.is_empty() {
+            return;
+        }
+        let mut need_sudo = false;
+        for p in pids {
+            if unsafe { libc::kill(p as libc::pid_t, libc::SIGTERM) } != 0 {
+                need_sudo = true;
+            }
+        }
+        if need_sudo && !sudo_pass.is_empty() {
+            sudo_kill(sudo_pass, "TERM", 0, cfg_path);
+        }
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if find_orphaned_core_pids(cfg_path).is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let remaining = find_orphaned_core_pids(cfg_path);
+        if remaining.is_empty() {
+            return;
+        }
+        let mut need_sudo_kill = false;
+        for p in remaining {
+            if unsafe { libc::kill(p as libc::pid_t, libc::SIGKILL) } != 0 {
+                need_sudo_kill = true;
+            }
+        }
+        if need_sudo_kill && !sudo_pass.is_empty() {
+            sudo_kill(sudo_pass, "KILL", 0, cfg_path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cfg_path, sudo_pass);
+    }
+}
+
+pub fn free_port() -> Result<i32, String> {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = l.local_addr().map_err(|e| e.to_string())?.port();
+    Ok(port as i32)
+}
+
+pub fn random_hex_secret(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut buf);
+    hex::encode(buf)
+}
+
+fn map_xray_log_level(sb_level: &str) -> &'static str {
+    match sb_level.trim().to_ascii_lowercase().as_str() {
+        "trace" | "debug" => "debug",
+        "info" => "info",
+        "error" | "fatal" | "panic" => "error",
+        _ => "warning",
+    }
+}
+
+fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
+    #[derive(Serialize)]
+    struct FpGroup<'a> {
+        id: &'a str,
+        strategy: String,
+        filter: &'a str,
+        tolerance_ms: i32,
+        interval: &'a str,
+        failover_trigger: String,
+        high_latency_ms: i32,
+        load_balance_shards: i32,
+        detour_id: &'a str,
+        sort_order: i32,
+        node_ids: &'a [String],
+    }
+
+    let nodes: Vec<Node> = input
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut cp = n.clone();
+            cp.name.clear();
+            cp.user_alias.clear();
+            cp.favorite = false;
+            cp.latency = if cp.latency < 0 { -1 } else { 0 };
+            cp.ping_ms = 0;
+            cp.down_speed_mbps = 0.0;
+            cp.up_speed_mbps = 0.0;
+            cp.sub_id.clear();
+            cp.group.clear();
+            cp.tags.clear();
+            cp
+        })
+        .collect();
+
+    let mut active_lb_group_id = String::new();
+    let groups: Vec<FpGroup<'_>> = input
+        .groups
+        .iter()
+        .map(|g| {
+            let strat = canonical_group_strategy(&g.strategy);
+            if g.id == input.active_group_id && strat == "loadbalance" {
+                active_lb_group_id = g.id.clone();
+            }
+            FpGroup {
+                id: &g.id,
+                strategy: strat,
+                filter: &g.filter,
+                tolerance_ms: g.tolerance_ms,
+                interval: &g.interval,
+                failover_trigger: canonical_failover_trigger(&g.failover_trigger).to_string(),
+                high_latency_ms: g.high_latency_ms,
+                load_balance_shards: g.load_balance_shards,
+                detour_id: &g.detour_id,
+                sort_order: g.sort_order,
+                node_ids: &g.node_ids,
+            }
+        })
+        .collect();
+
+    let mut sorted_resolved: std::collections::BTreeMap<&String, &Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (k, v) in &input.resolved_node_ips {
+        sorted_resolved.insert(k, v);
+    }
+
+    let payload = serde_json::json!({
+        "nodes": nodes,
+        "groups": groups,
+        "listeners": input.listeners,
+        "routing": input.routing,
+        "rule_sets": input.rule_sets,
+        "active_lb_group_id": active_lb_group_id,
+        "high_latency_ms": input.high_latency_ms,
+        "probe_url": input.probe_url,
+        "connect_timeout_seconds": input.connect_timeout_seconds,
+        "resolved_node_ips": sorted_resolved,
+        "mixed_listen": input.mixed_listen,
+        "mixed_port": input.mixed_port,
+        "default_interface": input.default_interface,
+        "secondary_nic_subnets": input.secondary_nic_subnets,
+        "tproxy_listen": input.tproxy_listen,
+        "tproxy_port": input.tproxy_port,
+        "router_tun_stack": input.router_tun_stack,
+        "dns_listen": input.dns_listen,
+        "dns_port": input.dns_port,
+        "default_mark": input.default_mark,
+        "enable_tun": input.enable_tun,
+        "tun_stack": input.tun_stack,
+        "multi_nic": input.multi_nic,
+        "android_mode": input.android_mode,
+        "protect_path": input.protect_path,
+        "owner_path": input.owner_path,
+        "android_native_tun": input.android_native_tun,
+        "android_tun_mtu": input.android_tun_mtu,
+        "include_naive": include_naive,
+        "tailscale": input.tailscale,
+        "tailscale_state_dir": input.tailscale_state_dir,
+        "system_tailscale": input.system_tailscale,
+        "system_zerotier": input.system_zerotier,
+        "tun_exclude_interfaces": input.tun_exclude_interfaces,
+    });
+    let raw = serde_json::to_vec(&payload).unwrap_or_default();
+    hex::encode(Sha256::digest(&raw))
+}

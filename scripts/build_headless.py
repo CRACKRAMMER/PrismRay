@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Build a portable Linux headless server + static Web UI archive."""
+"""Build a portable Linux headless Rust server + unified sing-box + static Web UI archive."""
 import argparse
 import os
 import pathlib
@@ -8,6 +8,60 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+
+RUST_TARGET_MAP = {
+    ('linux', 'amd64'): 'x86_64-unknown-linux-musl',
+    ('linux', 'arm64'): 'aarch64-unknown-linux-musl',
+    ('windows', 'amd64'): 'x86_64-pc-windows-msvc',
+    ('darwin', 'arm64'): 'aarch64-apple-darwin',
+}
+
+
+def _host_rust_target() -> str:
+    out = subprocess.check_output(['rustc', '-vV'], text=True)
+    for line in out.splitlines():
+        if line.startswith('host: '):
+            return line.split(': ', 1)[1].strip()
+    return ''
+
+
+def _build_rust_server(root: pathlib.Path, goos: str, goarch: str, dest: pathlib.Path) -> None:
+    rust_target = RUST_TARGET_MAP.get((goos, goarch))
+    if not rust_target:
+        raise ValueError(f'Unsupported headless target ({goos}, {goarch})')
+
+    use_zigbuild = goos == 'linux' and shutil.which('cargo-zigbuild') is not None and shutil.which('zig') is not None
+    if use_zigbuild:
+        cmd = [
+            'cargo',
+            'zigbuild',
+            '--release',
+            '--locked',
+            '--target',
+            rust_target,
+            '-p',
+            'prismray-server',
+        ]
+    else:
+        cmd = [
+            'cargo',
+            'build',
+            '--release',
+            '--locked',
+            '--target',
+            rust_target,
+            '-p',
+            'prismray-server',
+        ]
+    subprocess.run(cmd, cwd=root, check=True)
+
+    ext = '.exe' if goos == 'windows' else ''
+    built = root / 'target' / rust_target / 'release' / f'prismray-server{ext}'
+    if not built.is_file():
+        raise FileNotFoundError(f'Missing compiled Rust server binary: {built}')
+    shutil.copy2(built, dest)
+    if goos != 'windows':
+        dest.chmod(0o755)
 
 
 def build_headless(
@@ -56,14 +110,7 @@ def build_headless(
 
         binary_name = 'prismray-server.exe' if goos == 'windows' else 'prismray-server'
         binary = staging / binary_name
-        subprocess.run(
-            ['go', 'build', '-trimpath', '-ldflags=-s -w', '-o', str(binary), './cmd/server'],
-            cwd=root / 'backend',
-            env=env,
-            check=True,
-        )
-        if goos != 'windows':
-            binary.chmod(0o755)
+        _build_rust_server(root, goos, goarch, binary)
 
         singbox_dir = root / 'backend' / 'singbox-android'
         if (singbox_dir / 'go.mod').is_file():

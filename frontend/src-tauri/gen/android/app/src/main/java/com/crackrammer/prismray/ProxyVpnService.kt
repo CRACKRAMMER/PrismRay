@@ -765,7 +765,7 @@ class ProxyVpnService : VpnService() {
 
         // Ensure Go backend is online (supports BOOT_COMPLETED, Always-on VPN, and cold-start widget toggles).
         if (!AndroidBackendLauncher.ensureBackendRunning(this, timeoutMs = 8000L)) {
-            val msg = "本地后台服务未能就绪 (libprismray.so 启动超时)"
+            val msg = "本地后台服务未能就绪 (PrismRay Core 启动超时)"
             Log.e(TAG, msg)
             failVpnStart(msg, notifyBackend = false, expectedGen = startGen)
             return
@@ -1020,7 +1020,7 @@ class ProxyVpnService : VpnService() {
                 failVpnStart(msg, notifyBackend = true, expectedGen = startGen)
                 return
             }
-            Log.i(TAG, "Started Go tun2socks fallback engine (mtu=$tunMtu, per-app rules active)")
+            Log.i(TAG, "Started sing-box native TUN engine (mtu=$tunMtu, per-app rules active)")
         }
 
         isVpnRunning = true

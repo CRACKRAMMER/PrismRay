@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MPL-2.0
+[workspace]
+resolver = "2"
+members = [
+    "crates/prismray-core",
+    "crates/prismray-server",
+]
+exclude = [
+    "frontend/src-tauri",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["CRACKRAMMER"]
+repository = "https://github.com/CRACKRAMMER/PrismRay"
+
+[profile.release]
+strip = true
+lto = "fat"
+opt-level = "z"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,1967 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::Json;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use url::Url;
+
+use crate::auth::MODE_ANDROID;
+use crate::config::models::Node;
+use crate::orchestrator::{ProbeOptions, ProbeResult};
+use crate::singbox::clashapi::ClashClient;
+use crate::singbox::outbounds::{
+    group_auto_tag, group_scoped_node_tag, group_tag, node_tag, BLOCK_OUTBOUND_TAG,
+};
+use crate::storage::{canonical_group_strategy, Group};
+
+use super::groups::{
+    effective_group_auto_failover, effective_group_failover_trigger,
+    effective_group_high_latency_ms,
+};
+use super::{ApiError, ApiServer};
+
+pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_SPEED_DOWN_URL: &str = "https://speed.cloudflare.com/__down?bytes=10000000";
+pub const DEFAULT_SPEED_UP_URL: &str = "https://speed.cloudflare.com/__up";
+pub const DEFAULT_HIGH_LATENCY_MS: i32 = 800;
+pub const DEFAULT_CONNECT_TIMEOUT_SEC: i32 = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthSettings {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub speed_down_url: String,
+    #[serde(default)]
+    pub speed_up_url: String,
+    #[serde(default)]
+    pub interval_seconds: i32,
+    #[serde(default)]
+    pub connect_timeout_seconds: i32,
+    #[serde(default)]
+    pub tolerance_ms: i32,
+    #[serde(default)]
+    pub high_latency_ms: i32,
+    #[serde(default)]
+    pub priority_rule: String,
+    #[serde(default)]
+    pub failover: bool,
+    #[serde(default)]
+    pub recover: bool,
+}
+
+impl Default for HealthSettings {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_PROBE_URL.into(),
+            speed_down_url: DEFAULT_SPEED_DOWN_URL.into(),
+            speed_up_url: DEFAULT_SPEED_UP_URL.into(),
+            interval_seconds: 120,
+            connect_timeout_seconds: DEFAULT_CONNECT_TIMEOUT_SEC,
+            tolerance_ms: 50,
+            high_latency_ms: DEFAULT_HIGH_LATENCY_MS,
+            priority_rule: "latency_first".into(),
+            failover: true,
+            recover: true,
+        }
+    }
+}
+
+pub fn normalize_priority_rule(raw: &str) -> &'static str {
+    if raw.trim() == "speed_first" {
+        "speed_first"
+    } else {
+        "latency_first"
+    }
+}
+
+pub fn normalize_probe_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ping" | "tcp" => "ping",
+        "speed_down" | "download" => "speed_down",
+        "speed" | "bandwidth" => "speed",
+        "full" | "all" => "full",
+        _ => "urltest",
+    }
+}
+
+pub fn validate_https_probe_url(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_PROBE_URL.into());
+    }
+    let u = Url::parse(trimmed).map_err(|_| "health test url must use https://".to_string())?;
+    if !u.scheme().eq_ignore_ascii_case("https") || u.host_str().unwrap_or("").is_empty() {
+        return Err("health test url must use https://".into());
+    }
+    Ok(u.to_string())
+}
+
+pub fn validate_optional_https_url(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let u = Url::parse(trimmed).map_err(|_| "speed test url must use https://".to_string())?;
+    if !u.scheme().eq_ignore_ascii_case("https") || u.host_str().unwrap_or("").is_empty() {
+        return Err("speed test url must use https://".into());
+    }
+    Ok(u.to_string())
+}
+
+pub fn base_node_id_from_tag(tag: &str) -> String {
+    let s = tag.trim().strip_prefix("node-").unwrap_or(tag.trim());
+    match s.find("--via-") {
+        Some(idx) if idx > 0 => s[..idx].to_string(),
+        _ => s.to_string(),
+    }
+}
+
+pub fn compute_probe_timeout_ms(mut connect_timeout_sec: i32, detour_hops: i32) -> i32 {
+    if !(2..=15).contains(&connect_timeout_sec) {
+        connect_timeout_sec = DEFAULT_CONNECT_TIMEOUT_SEC;
+    }
+    let mut ms = (connect_timeout_sec * 1000 + 2000).max(6500);
+    if detour_hops > 0 {
+        ms += detour_hops * 3500;
+    }
+    ms.min(18_000)
+}
+
+fn detour_chain_hops_for_target(
+    target_id: &str,
+    node_map: &HashMap<&str, &Node>,
+    group_map: &HashMap<&str, &Group>,
+    visited: &mut HashSet<String>,
+    depth: i32,
+) -> i32 {
+    let tid = target_id.trim();
+    if tid.is_empty() || depth > 6 || visited.contains(tid) {
+        return 0;
+    }
+    visited.insert(tid.to_string());
+    let res = if let Some(g) = group_map.get(tid) {
+        let gd = g.detour_id.trim();
+        let group_hops = if !gd.is_empty() {
+            1 + detour_chain_hops_for_target(gd, node_map, group_map, visited, depth + 1)
+        } else {
+            0
+        };
+        let mut max_sub = group_hops;
+        for mid in &g.node_ids {
+            if let Some(n) = node_map.get(mid.as_str()) {
+                let nd = n.detour_id.trim();
+                if !nd.is_empty() {
+                    let member_hops = 1 + detour_chain_hops_for_target(
+                        nd,
+                        node_map,
+                        group_map,
+                        visited,
+                        depth + 1,
+                    );
+                    let total = if !gd.is_empty() && nd != gd {
+                        group_hops + member_hops
+                    } else {
+                        member_hops
+                    };
+                    if total > max_sub {
+                        max_sub = total;
+                    }
+                }
+            }
+        }
+        max_sub
+    } else if let Some(n) = node_map.get(tid) {
+        let nd = n.detour_id.trim();
+        if !nd.is_empty() {
+            1 + detour_chain_hops_for_target(nd, node_map, group_map, visited, depth + 1)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    visited.remove(tid);
+    res
+}
+
+pub fn detour_chain_hops_for_node(
+    node_id: &str,
+    group_id: &str,
+    nodes: &[Node],
+    groups: &[Group],
+) -> i32 {
+    let node_map: HashMap<&str, &Node> = nodes
+        .iter()
+        .filter(|n| !n.id.is_empty())
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let group_map: HashMap<&str, &Group> = groups
+        .iter()
+        .filter(|g| !g.id.is_empty())
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+    let mut visited = HashSet::new();
+    let mut hops = detour_chain_hops_for_target(node_id, &node_map, &group_map, &mut visited, 0);
+    let gid = group_id.trim();
+    if !gid.is_empty() {
+        if let Some(g) = group_map.get(gid) {
+            let gd = g.detour_id.trim();
+            if !gd.is_empty() {
+                let mut v2 = HashSet::new();
+                hops += 1 + detour_chain_hops_for_target(gd, &node_map, &group_map, &mut v2, 0);
+            }
+        }
+    }
+    hops.min(6)
+}
+
+pub fn detour_chain_hops_for_group(g: &Group, nodes: &[Node], groups: &[Group]) -> i32 {
+    let node_map: HashMap<&str, &Node> = nodes
+        .iter()
+        .filter(|n| !n.id.is_empty())
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let mut group_map: HashMap<&str, &Group> = groups
+        .iter()
+        .filter(|grp| !grp.id.is_empty())
+        .map(|grp| (grp.id.as_str(), grp))
+        .collect();
+    if !g.id.is_empty() {
+        group_map.insert(g.id.as_str(), g);
+    }
+    let mut visited = HashSet::new();
+    detour_chain_hops_for_target(&g.id, &node_map, &group_map, &mut visited, 0).min(6)
+}
+
+pub fn collect_upstream_detour_groups(
+    active_node_id: &str,
+    active_group_id: &str,
+    nodes: &[Node],
+    groups: &[Group],
+) -> Vec<Group> {
+    let node_map: HashMap<&str, &Node> = nodes
+        .iter()
+        .filter(|n| !n.id.is_empty())
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let group_map: HashMap<&str, &Group> = groups
+        .iter()
+        .filter(|g| !g.id.is_empty())
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+
+    let mut ordered = Vec::new();
+    let mut added = HashSet::new();
+    let mut visiting = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        id: &str,
+        include_group: bool,
+        depth: i32,
+        node_map: &HashMap<&str, &Node>,
+        group_map: &HashMap<&str, &Group>,
+        ordered: &mut Vec<Group>,
+        added: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+    ) {
+        let tid = id.trim();
+        if tid.is_empty() || depth > 6 || visiting.contains(tid) {
+            return;
+        }
+        visiting.insert(tid.to_string());
+        if let Some(g) = group_map.get(tid) {
+            if !g.detour_id.trim().is_empty() {
+                walk(
+                    &g.detour_id,
+                    true,
+                    depth + 1,
+                    node_map,
+                    group_map,
+                    ordered,
+                    added,
+                    visiting,
+                );
+            }
+            for mid in &g.node_ids {
+                if let Some(m) = node_map.get(mid.as_str()) {
+                    if !m.detour_id.trim().is_empty() {
+                        walk(
+                            &m.detour_id,
+                            true,
+                            depth + 1,
+                            node_map,
+                            group_map,
+                            ordered,
+                            added,
+                            visiting,
+                        );
+                    }
+                }
+            }
+            if include_group && added.insert(g.id.clone()) {
+                ordered.push((*g).clone());
+            }
+        } else if let Some(n) = node_map.get(tid) {
+            if !n.detour_id.trim().is_empty() {
+                walk(
+                    &n.detour_id,
+                    true,
+                    depth + 1,
+                    node_map,
+                    group_map,
+                    ordered,
+                    added,
+                    visiting,
+                );
+            }
+        }
+        visiting.remove(tid);
+    }
+
+    if !active_group_id.trim().is_empty() {
+        walk(
+            active_group_id,
+            false,
+            0,
+            &node_map,
+            &group_map,
+            &mut ordered,
+            &mut added,
+            &mut visiting,
+        );
+    } else if !active_node_id.trim().is_empty() {
+        walk(
+            active_node_id,
+            false,
+            0,
+            &node_map,
+            &group_map,
+            &mut ordered,
+            &mut added,
+            &mut visiting,
+        );
+    }
+    ordered
+}
+
+fn outage_backoff_duration(attempt: i32, android_mode: bool) -> Duration {
+    match attempt {
+        i if i <= 1 => Duration::from_secs(30),
+        2 => Duration::from_secs(60),
+        _ => {
+            if android_mode {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(120)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct KillSwitchState {
+    pub intended_active_tag: String,
+    pub kill_switch_tripped: bool,
+    pub kill_switch_failures: i32,
+    pub kill_switch_reason: String,
+    pub outage_active: bool,
+    pub outage_all_timed_out: bool,
+    pub recovery_attempt: i32,
+    pub next_recovery_probe_at: Option<Instant>,
+    pub next_recovery_probe_utc: Option<DateTime<Utc>>,
+    pub last_kill_switch_check: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutageSnapshot {
+    pub tripped: bool,
+    pub outage_active: bool,
+    pub all_timed_out: bool,
+    pub reason: String,
+    pub intended_tag: String,
+    pub attempt: i32,
+    pub next_probe_utc: Option<DateTime<Utc>>,
+}
+
+impl ApiServer {
+    pub fn health_settings(&self) -> Result<HealthSettings, String> {
+        let mut v = HealthSettings::default();
+        if let Some(stored) = self
+            .store
+            .get_setting::<HealthSettings>("health.settings")
+            .map_err(|e| e.to_string())?
+        {
+            v = stored;
+            if v.interval_seconds < 15 {
+                v.interval_seconds = 120;
+            }
+        }
+        if !(2..=15).contains(&v.connect_timeout_seconds) {
+            v.connect_timeout_seconds = DEFAULT_CONNECT_TIMEOUT_SEC;
+        }
+        if v.url.trim().is_empty() {
+            v.url = DEFAULT_PROBE_URL.into();
+        }
+        if v.speed_down_url.trim().is_empty() {
+            v.speed_down_url = DEFAULT_SPEED_DOWN_URL.into();
+        }
+        if v.speed_up_url.trim().is_empty() {
+            v.speed_up_url = DEFAULT_SPEED_UP_URL.into();
+        }
+        if v.tolerance_ms <= 0 {
+            v.tolerance_ms = 50;
+        }
+        if !(100..=10_000).contains(&v.high_latency_ms) {
+            v.high_latency_ms = DEFAULT_HIGH_LATENCY_MS;
+        }
+        v.priority_rule = normalize_priority_rule(&v.priority_rule).to_string();
+        Ok(v)
+    }
+
+    pub fn set_kill_switch_baseline(&self, active_tag: &str) {
+        let mut ks = self.ks_mu.write().unwrap();
+        if !active_tag.is_empty() && active_tag != BLOCK_OUTBOUND_TAG && active_tag != "direct" {
+            ks.intended_active_tag = active_tag.to_string();
+        }
+        ks.kill_switch_tripped = false;
+        ks.outage_active = false;
+        ks.outage_all_timed_out = false;
+        ks.kill_switch_failures = 0;
+        ks.recovery_attempt = 0;
+        ks.next_recovery_probe_at = None;
+        ks.next_recovery_probe_utc = None;
+        ks.kill_switch_reason.clear();
+    }
+
+    pub fn set_kill_switch_tripped(&self, intended_tag: &str, reason: &str) {
+        let mut ks = self.ks_mu.write().unwrap();
+        if !intended_tag.is_empty()
+            && intended_tag != BLOCK_OUTBOUND_TAG
+            && intended_tag != "direct"
+        {
+            ks.intended_active_tag = intended_tag.to_string();
+        }
+        ks.kill_switch_tripped = true;
+        ks.outage_active = true;
+        ks.kill_switch_reason = reason.to_string();
+    }
+
+    fn record_outage_backoff(
+        &self,
+        intended_tag: &str,
+        reason: &str,
+        tripped: bool,
+        all_timed_out: bool,
+    ) -> (i32, Duration) {
+        let mut ks = self.ks_mu.write().unwrap();
+        if !intended_tag.is_empty()
+            && intended_tag != BLOCK_OUTBOUND_TAG
+            && intended_tag != "direct"
+        {
+            ks.intended_active_tag = intended_tag.to_string();
+        }
+        ks.outage_active = true;
+        ks.outage_all_timed_out = all_timed_out;
+        ks.kill_switch_tripped = tripped;
+        ks.kill_switch_reason = reason.to_string();
+        ks.recovery_attempt += 1;
+        let attempt = ks.recovery_attempt;
+        let delay = outage_backoff_duration(attempt, self.is_android_power_mode());
+        ks.next_recovery_probe_at = Some(Instant::now() + delay);
+        ks.next_recovery_probe_utc =
+            Some(Utc::now() + chrono::Duration::seconds(delay.as_secs() as i64));
+        (attempt, delay)
+    }
+
+    pub fn clear_kill_switch(&self) {
+        let mut ks = self.ks_mu.write().unwrap();
+        *ks = KillSwitchState::default();
+    }
+
+    pub fn kill_switch_snapshot(&self) -> (bool, String, String) {
+        let ks = self.ks_mu.read().unwrap();
+        (
+            ks.kill_switch_tripped,
+            ks.kill_switch_reason.clone(),
+            ks.intended_active_tag.clone(),
+        )
+    }
+
+    pub fn outage_snapshot(&self) -> OutageSnapshot {
+        let ks = self.ks_mu.read().unwrap();
+        OutageSnapshot {
+            tripped: ks.kill_switch_tripped,
+            outage_active: ks.outage_active,
+            all_timed_out: ks.outage_all_timed_out,
+            reason: ks.kill_switch_reason.clone(),
+            intended_tag: ks.intended_active_tag.clone(),
+            attempt: ks.recovery_attempt,
+            next_probe_utc: ks.next_recovery_probe_utc,
+        }
+    }
+
+    fn reset_kill_switch_failures(&self) -> bool {
+        let mut ks = self.ks_mu.write().unwrap();
+        let was_outage = ks.kill_switch_tripped || ks.outage_active;
+        ks.kill_switch_failures = 0;
+        ks.recovery_attempt = 0;
+        ks.next_recovery_probe_at = None;
+        ks.next_recovery_probe_utc = None;
+        ks.outage_active = false;
+        ks.outage_all_timed_out = false;
+        if ks.kill_switch_tripped || was_outage {
+            ks.kill_switch_tripped = false;
+            ks.kill_switch_reason.clear();
+        }
+        was_outage
+    }
+
+    fn increment_kill_switch_failures(&self) -> i32 {
+        let mut ks = self.ks_mu.write().unwrap();
+        ks.kill_switch_failures += 1;
+        ks.kill_switch_failures
+    }
+
+    fn persist_group_delay_results(&self, delays: &HashMap<String, i32>) -> (String, i32) {
+        let mut best_tag = String::new();
+        let mut best_delay = 0i32;
+        for (tag, &d) in delays {
+            if d <= 0 {
+                continue;
+            }
+            if best_delay == 0 || d < best_delay {
+                best_delay = d;
+                best_tag = tag.clone();
+            }
+            if tag.starts_with("node-") {
+                let nid = base_node_id_from_tag(tag);
+                if !nid.is_empty() {
+                    let _ = self.store.update_latency(&nid, d);
+                }
+            }
+        }
+        (best_tag, best_delay)
+    }
+
+    pub async fn find_healthy_selector_peer_with_timeout(
+        &self,
+        g: &Group,
+        test_url: &str,
+        mut timeout_ms: i32,
+        clash: &ClashClient,
+    ) -> (String, String, i32) {
+        if g.node_ids.is_empty() {
+            return (String::new(), String::new(), 0);
+        }
+        if timeout_ms <= 0 {
+            timeout_ms = compute_probe_timeout_ms(DEFAULT_CONNECT_TIMEOUT_SEC, 0);
+        }
+        let orch = self.ensure_orchestrator();
+        let mut cands = Vec::with_capacity(g.node_ids.len());
+        for nid in &g.node_ids {
+            let mut tag = node_tag(nid);
+            if !g.detour_id.trim().is_empty() {
+                let scoped = group_scoped_node_tag(nid, &g.id);
+                if orch.has_loaded_tag(&scoped) {
+                    tag = scoped;
+                }
+            }
+            if orch.has_loaded_tag(&tag) {
+                cands.push((nid.clone(), tag));
+            }
+        }
+        if cands.is_empty() {
+            return (String::new(), String::new(), 0);
+        }
+        let sem = Arc::new(Semaphore::new(6));
+        let mut tasks = Vec::with_capacity(cands.len());
+        for (nid, tag) in cands {
+            let sem_c = Arc::clone(&sem);
+            let clash_c = clash.clone();
+            let store_c = Arc::clone(&self.store);
+            let url_c = test_url.to_string();
+            tasks.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire_owned().await.ok();
+                match clash_c.probe_delay(&tag, &url_c, timeout_ms).await {
+                    Ok(d) if d > 0 => {
+                        let _ = store_c.update_latency(&nid, d);
+                        Some((nid, tag, d))
+                    }
+                    _ => {
+                        let _ = store_c.update_latency(&nid, -1);
+                        None
+                    }
+                }
+            }));
+        }
+        let mut best_nid = String::new();
+        let mut best_tag = String::new();
+        let mut best_delay = 0i32;
+        for t in tasks {
+            if let Ok(Some((nid, tag, d))) = t.await {
+                if best_delay == 0 || d < best_delay {
+                    best_delay = d;
+                    best_nid = nid;
+                    best_tag = tag;
+                }
+            }
+        }
+        (best_nid, best_tag, best_delay)
+    }
+
+    pub async fn probe_group_with_fallback(
+        &self,
+        g: &Group,
+        g_tag: &str,
+        test_url: &str,
+        timeout_ms: i32,
+        clash: Option<&ClashClient>,
+    ) -> (String, i32) {
+        let Some(client) = clash else {
+            return (String::new(), 0);
+        };
+        if !g_tag.is_empty() && self.ensure_orchestrator().has_loaded_tag(g_tag) {
+            if let Ok(Ok(delays)) = tokio::time::timeout(
+                Duration::from_millis((timeout_ms + 2500) as u64),
+                client.probe_group_delay(g_tag, test_url, timeout_ms),
+            )
+            .await
+            {
+                if !delays.is_empty() {
+                    let (bt, bd) = self.persist_group_delay_results(&delays);
+                    if bd > 0 {
+                        return (bt, bd);
+                    }
+                }
+            }
+        }
+        if !g.node_ids.is_empty() {
+            if let Ok((_, bt, bd)) = tokio::time::timeout(
+                Duration::from_millis((timeout_ms + 2500) as u64),
+                self.find_healthy_selector_peer_with_timeout(g, test_url, timeout_ms, client),
+            )
+            .await
+            {
+                if bd > 0 {
+                    return (bt, bd);
+                }
+            }
+        }
+        (String::new(), 0)
+    }
+
+    pub async fn revert_pinned_group_to_auto(&self, group_id: &str, reason: &str) -> bool {
+        if group_id.trim().is_empty() {
+            return false;
+        }
+        let Ok(groups) = self.store.list_groups() else {
+            return false;
+        };
+        for g in groups {
+            if g.id != group_id {
+                continue;
+            }
+            let strat = canonical_group_strategy(&g.strategy);
+            if (strat != "urltest" && strat != "failover")
+                || (!g.manual_pin && g.selected_node_id.trim().is_empty())
+            {
+                return false;
+            }
+            if self.store.set_group_selection(&g.id, "", false).is_err() {
+                return false;
+            }
+            let orch = self.ensure_orchestrator();
+            if orch
+                .hot_switch(&group_tag(&g.id), &group_auto_tag(&g.id))
+                .await
+                .is_ok()
+            {
+                orch.append_log(
+                    "system",
+                    "warn",
+                    &format!("策略组「{}」{}，已自动切回自动优选模式", g.name, reason),
+                );
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    pub async fn probe_upstream_detour_groups(
+        &self,
+        active_node_id: &str,
+        active_group_id: &str,
+        test_url: &str,
+        hs: &HealthSettings,
+        clash: Option<&ClashClient>,
+    ) {
+        let Some(client) = clash else {
+            return;
+        };
+        let all_nodes = self.store.list_nodes();
+        let Ok(all_groups) = self.store.list_groups() else {
+            return;
+        };
+        let upstream = collect_upstream_detour_groups(
+            active_node_id,
+            active_group_id,
+            &all_nodes,
+            &all_groups,
+        );
+        if upstream.is_empty() {
+            return;
+        }
+        let orch = self.ensure_orchestrator();
+        for ug in upstream {
+            let hops = detour_chain_hops_for_group(&ug, &all_nodes, &all_groups);
+            let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
+            match canonical_group_strategy(&ug.strategy).as_str() {
+                "urltest" | "failover" => {
+                    if ug.manual_pin && !ug.selected_node_id.trim().is_empty() {
+                        let pin_tag = group_tag(&ug.id);
+                        if matches!(
+                            client.probe_delay(&pin_tag, test_url, timeout_ms).await,
+                            Ok(d) if d > 0
+                        ) {
+                            continue;
+                        }
+                        let _ = self
+                            .revert_pinned_group_to_auto(&ug.id, "前置中转手动锁定节点不可达")
+                            .await;
+                    }
+                    let _ = self
+                        .probe_group_with_fallback(
+                            &ug,
+                            &group_auto_tag(&ug.id),
+                            test_url,
+                            timeout_ms,
+                            Some(client),
+                        )
+                        .await;
+                }
+                "selector" => {
+                    if effective_group_auto_failover(&ug, hs.failover) && ug.node_ids.len() > 1 {
+                        if matches!(
+                            client.probe_delay(&group_tag(&ug.id), test_url, timeout_ms).await,
+                            Ok(d) if d > 0
+                        ) {
+                            continue;
+                        }
+                        let (best_nid, best_tag, best_delay) = self
+                            .find_healthy_selector_peer_with_timeout(
+                                &ug, test_url, timeout_ms, client,
+                            )
+                            .await;
+                        if best_delay > 0 {
+                            let _ = self.store.set_group_selection(&ug.id, &best_nid, false);
+                            let _ = orch.hot_switch(&group_tag(&ug.id), &best_tag).await;
+                            orch.append_log(
+                                "system",
+                                "warn",
+                                &format!(
+                                    "前置中转组「{}」主节点不可达，已自动切换至 {} ({}ms)",
+                                    ug.name, best_tag, best_delay
+                                ),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn maybe_recover_outage_from_manual_probe(
+        self: &Arc<Self>,
+        results: &HashMap<String, ProbeResult>,
+    ) {
+        if results.is_empty() {
+            return;
+        }
+        let snap = self.outage_snapshot();
+        if !snap.tripped && !snap.outage_active {
+            return;
+        }
+        let orch = self.ensure_orchestrator();
+        let st = orch.status();
+        if !st.running {
+            return;
+        }
+        let rs = self.runtime_state();
+        let mut target_tag = snap.intended_tag;
+        if target_tag.is_empty() && st.active_tag != BLOCK_OUTBOUND_TAG && st.active_tag != "direct"
+        {
+            target_tag = st.active_tag.clone();
+        }
+        if target_tag.is_empty() || target_tag == BLOCK_OUTBOUND_TAG || target_tag == "direct" {
+            return;
+        }
+
+        let mut healthy_active = false;
+        let mut healthy_node_id = String::new();
+        let mut healthy_delay = 0i64;
+        if !rs.active_group_id.is_empty() {
+            if let Ok(groups) = self.store.list_groups() {
+                if let Some(g) = groups.into_iter().find(|g| g.id == rs.active_group_id) {
+                    for nid in g.node_ids {
+                        if let Some(res) = results.get(&nid) {
+                            if res.error.is_empty()
+                                && res.latency_ms > 0
+                                && (!healthy_active || res.latency_ms < healthy_delay)
+                            {
+                                healthy_active = true;
+                                healthy_node_id = nid;
+                                healthy_delay = res.latency_ms;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !rs.active_node_id.is_empty() {
+            if let Some(res) = results.get(&rs.active_node_id) {
+                if res.error.is_empty() && res.latency_ms > 0 {
+                    healthy_active = true;
+                    healthy_node_id = rs.active_node_id.clone();
+                    healthy_delay = res.latency_ms;
+                }
+            }
+        }
+
+        if healthy_active {
+            let was_outage = self.reset_kill_switch_failures();
+            let need_switch = was_outage
+                || st.active_tag == BLOCK_OUTBOUND_TAG
+                || (st.active_tag == "direct" && target_tag != "direct");
+            if need_switch && orch.hot_switch("proxy", &target_tag).await.is_ok() {
+                orch.restore_all_lb_shards().await;
+                self.set_kill_switch_baseline(&target_tag);
+                orch.append_log(
+                    "system",
+                    "info",
+                    &format!(
+                        "手动测速确认可用节点 {} ({}ms)，已自动清除异常态并恢复 {}",
+                        node_tag(&healthy_node_id),
+                        healthy_delay,
+                        target_tag
+                    ),
+                );
+            }
+            return;
+        }
+
+        let all_nodes = self.store.list_nodes();
+        let all_groups = self.store.list_groups().unwrap_or_default();
+        for ug in collect_upstream_detour_groups(
+            &rs.active_node_id,
+            &rs.active_group_id,
+            &all_nodes,
+            &all_groups,
+        ) {
+            for nid in ug.node_ids {
+                if let Some(res) = results.get(&nid) {
+                    if res.error.is_empty() && res.latency_ms > 0 {
+                        let s_bg = Arc::clone(self);
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(20),
+                                s_bg.evaluate_outage_once(),
+                            )
+                            .await;
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn maintain_kill_switch(&self) {
+        let orch = self.ensure_orchestrator();
+        let st = orch.status();
+        let android_passive = self.is_android_power_mode();
+        let now = Instant::now();
+        {
+            let mut ks = self.ks_mu.write().unwrap();
+            let in_outage = ks.outage_active || ks.kill_switch_tripped;
+            let failing = ks.kill_switch_failures > 0;
+            if in_outage {
+                if st.running {
+                    if let Some(next_at) = ks.next_recovery_probe_at {
+                        if now < next_at {
+                            return;
+                        }
+                    }
+                }
+            } else if failing {
+                let interval = if android_passive {
+                    Duration::from_secs(20)
+                } else {
+                    Duration::from_secs(15)
+                };
+                if st.running {
+                    if let Some(last) = ks.last_kill_switch_check {
+                        if now.saturating_duration_since(last) < interval {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                if android_passive && st.running {
+                    return;
+                }
+                let healthy_interval = if self.is_openwrt_router_mode() {
+                    Duration::from_secs(180)
+                } else {
+                    Duration::from_secs(60)
+                };
+                if st.running {
+                    if let Some(last) = ks.last_kill_switch_check {
+                        if now.saturating_duration_since(last) < healthy_interval {
+                            return;
+                        }
+                    }
+                }
+            }
+            ks.last_kill_switch_check = Some(now);
+        }
+        self.evaluate_outage_once().await;
+    }
+
+    pub async fn try_evaluate_outage_once(&self) {
+        let Ok(_eval_guard) = self.outage_eval_mu.try_lock() else {
+            return;
+        };
+        let skip = {
+            let ks = self.ks_mu.read().unwrap();
+            let in_outage = ks.outage_active || ks.kill_switch_tripped;
+            in_outage
+                && ks
+                    .next_recovery_probe_at
+                    .map(|t| Instant::now() < t)
+                    .unwrap_or(false)
+        };
+        if skip {
+            return;
+        }
+        self.evaluate_outage_once_locked().await;
+    }
+
+    pub async fn evaluate_outage_once(&self) {
+        let _eval_guard = self.outage_eval_mu.lock().await;
+        self.evaluate_outage_once_locked().await;
+    }
+
+    async fn evaluate_outage_once_locked(&self) {
+        let Ok(profile) = self.routing_profile() else {
+            return;
+        };
+        let rs = self.runtime_state();
+        let orch = self.ensure_orchestrator();
+        let st = orch.status();
+        let outage_pol = profile.effective_outage_policy();
+
+        if !rs.want_running || profile.mode == "direct" {
+            let snap = self.outage_snapshot();
+            if snap.tripped || snap.outage_active {
+                if rs.want_running && st.running && !snap.intended_tag.is_empty() {
+                    let _ = orch.hot_switch("proxy", &snap.intended_tag).await;
+                    orch.restore_all_lb_shards().await;
+                }
+                self.clear_kill_switch();
+            }
+            return;
+        }
+
+        if !st.running {
+            if self.mode() == MODE_ANDROID && self.effective_protect_path().is_empty() {
+                self.set_want_running_state(false);
+                return;
+            }
+            let rec_err = {
+                let _op = self.op_mu.lock().await;
+                if self.runtime_state().want_running && !orch.status().running {
+                    self.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+                        .await
+                        .err()
+                } else {
+                    None
+                }
+            };
+            if let Some(err) = rec_err {
+                if outage_pol == "kill_switch" {
+                    self.record_outage_backoff(
+                        "",
+                        "代理核心异常退出，Kill Switch 已激活防直连保护",
+                        true,
+                        false,
+                    );
+                    orch.append_log(
+                        "system",
+                        "error",
+                        &format!(
+                            "Kill Switch active after unexpected core exit: {}",
+                            err.message
+                        ),
+                    );
+                }
+            }
+            return;
+        }
+
+        let (_, _, intended) = self.kill_switch_snapshot();
+        let mut probe_tag = intended;
+        if probe_tag.is_empty() && st.active_tag != BLOCK_OUTBOUND_TAG && st.active_tag != "direct"
+        {
+            probe_tag = st.active_tag.clone();
+        }
+        if probe_tag.is_empty() || probe_tag == BLOCK_OUTBOUND_TAG || probe_tag == "direct" {
+            if st.active_tag == BLOCK_OUTBOUND_TAG && outage_pol == "kill_switch" {
+                self.record_outage_backoff(
+                    "",
+                    "无可用代理出站，Kill Switch 已阻断代理流量防止直连泄漏",
+                    true,
+                    true,
+                );
+            }
+            return;
+        }
+        let Some(clash) = orch.clash_client() else {
+            return;
+        };
+
+        let hs = self.health_settings().unwrap_or_default();
+        let test_url = if hs.url.trim().is_empty() {
+            DEFAULT_PROBE_URL.to_string()
+        } else {
+            hs.url.trim().to_string()
+        };
+
+        let restore_healthy = |detail_tag: String, delay: i32| {
+            let probe_tag_c = probe_tag.clone();
+            let active_tag_c = st.active_tag.clone();
+            let orch_c = Arc::clone(&orch);
+            async move {
+                let was_outage = self.reset_kill_switch_failures();
+                let need_switch = was_outage
+                    || active_tag_c == BLOCK_OUTBOUND_TAG
+                    || (active_tag_c == "direct" && probe_tag_c != "direct");
+                if need_switch && orch_c.hot_switch("proxy", &probe_tag_c).await.is_ok() {
+                    orch_c.restore_all_lb_shards().await;
+                    self.set_kill_switch_baseline(&probe_tag_c);
+                    orch_c.append_log(
+                        "system",
+                        "info",
+                        &format!(
+                            "代理连接已自动恢复：主代理已切回 {probe_tag_c}（可用节点 {detail_tag}，{delay}ms）"
+                        ),
+                    );
+                }
+            }
+        };
+
+        let all_nodes = self.store.list_nodes();
+        let all_groups = self.store.list_groups().unwrap_or_default();
+        let active_group = if !rs.active_group_id.is_empty() {
+            all_groups
+                .iter()
+                .find(|g| g.id == rs.active_group_id)
+                .cloned()
+        } else {
+            None
+        };
+
+        self.probe_upstream_detour_groups(
+            &rs.active_node_id,
+            &rs.active_group_id,
+            &test_url,
+            &hs,
+            Some(&clash),
+        )
+        .await;
+
+        let mut all_group_timed_out = false;
+        if let Some(ref ag) = active_group {
+            let group_hops = detour_chain_hops_for_group(ag, &all_nodes, &all_groups);
+            let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, group_hops);
+            match canonical_group_strategy(&ag.strategy).as_str() {
+                "urltest" | "failover" => {
+                    if ag.manual_pin || !ag.selected_node_id.trim().is_empty() {
+                        if let Ok(delay) =
+                            clash.probe_delay(&probe_tag, &test_url, timeout_ms).await
+                        {
+                            if delay > 0 {
+                                restore_healthy(probe_tag.clone(), delay).await;
+                                return;
+                            }
+                        }
+                        let _ = self
+                            .revert_pinned_group_to_auto(&ag.id, "探测到当前选定节点不可达")
+                            .await;
+                    }
+                    let auto_tag = group_auto_tag(&ag.id);
+                    let (best_tag, best_delay) = self
+                        .probe_group_with_fallback(
+                            ag,
+                            &auto_tag,
+                            &test_url,
+                            timeout_ms,
+                            Some(&clash),
+                        )
+                        .await;
+                    if best_delay > 0 {
+                        restore_healthy(best_tag, best_delay).await;
+                        return;
+                    }
+                    all_group_timed_out = true;
+                }
+                "selector" => {
+                    if let Ok(delay) = clash.probe_delay(&probe_tag, &test_url, timeout_ms).await {
+                        if delay > 0 {
+                            restore_healthy(probe_tag.clone(), delay).await;
+                            return;
+                        }
+                    }
+                    if effective_group_auto_failover(ag, hs.failover) && ag.node_ids.len() > 1 {
+                        let (best_nid, best_tag, best_delay) = self
+                            .find_healthy_selector_peer_with_timeout(
+                                ag, &test_url, timeout_ms, &clash,
+                            )
+                            .await;
+                        if best_delay > 0 {
+                            let _ = self.store.set_group_selection(&ag.id, &best_nid, false);
+                            let _ = orch.hot_switch(&group_tag(&ag.id), &best_tag).await;
+                            orch.append_log(
+                                "system",
+                                "warn",
+                                &format!(
+                                    "策略组「{}」主节点不可达，已自动故障切换至 {} ({}ms)",
+                                    ag.name, best_tag, best_delay
+                                ),
+                            );
+                            restore_healthy(best_tag, best_delay).await;
+                            return;
+                        }
+                        all_group_timed_out = true;
+                    }
+                }
+                _ => {
+                    let (best_tag, best_delay) = self
+                        .probe_group_with_fallback(
+                            ag,
+                            &group_tag(&ag.id),
+                            &test_url,
+                            timeout_ms,
+                            Some(&clash),
+                        )
+                        .await;
+                    if best_delay > 0 {
+                        restore_healthy(best_tag, best_delay).await;
+                        return;
+                    }
+                    all_group_timed_out = true;
+                }
+            }
+        } else {
+            let node_hops =
+                detour_chain_hops_for_node(&rs.active_node_id, "", &all_nodes, &all_groups);
+            let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, node_hops);
+            if let Ok(delay) = clash.probe_delay(&probe_tag, &test_url, timeout_ms).await {
+                if delay > 0 {
+                    restore_healthy(probe_tag.clone(), delay).await;
+                    return;
+                }
+            }
+        }
+
+        let failures = self.increment_kill_switch_failures();
+        if failures < 2 {
+            return;
+        }
+
+        match outage_pol {
+            "kill_switch" => {
+                let (was_tripped, _, _) = self.kill_switch_snapshot();
+                let reason = format!(
+                    "当前代理出站 ({probe_tag}) 全部节点连续探测不可达，Kill Switch 已阻断代理流量并持续后台自动复测"
+                );
+                let (attempt, delay) =
+                    self.record_outage_backoff(&probe_tag, &reason, true, all_group_timed_out);
+                if !was_tripped {
+                    orch.append_log(
+                        "system",
+                        "error",
+                        &format!(
+                            "{reason}（第 {attempt} 次复测将于 {}s 后执行）",
+                            delay.as_secs()
+                        ),
+                    );
+                    let _ = orch.hot_switch("proxy", BLOCK_OUTBOUND_TAG).await;
+                    if let Some(gid) = probe_tag.strip_prefix("group-") {
+                        orch.set_lb_shards_blocked(gid, true).await;
+                    }
+                    let _ = clash.close_all_connections(Duration::from_secs(3)).await;
+                } else {
+                    orch.append_log(
+                        "system",
+                        "warn",
+                        &format!(
+                            "全组自动复测第 {attempt} 次仍全部超时，将在 {}s 后继续探测恢复",
+                            delay.as_secs()
+                        ),
+                    );
+                }
+            }
+            "direct_fallback" => {
+                let was_outage = self.outage_snapshot().outage_active;
+                let reason = format!(
+                    "当前代理出站 ({probe_tag}) 全部节点不可达，已按兜底策略临时回落直连，后台持续自动复测恢复中"
+                );
+                let (attempt, delay) =
+                    self.record_outage_backoff(&probe_tag, &reason, false, all_group_timed_out);
+                if st.active_tag != "direct" {
+                    let _ = orch.hot_switch("proxy", "direct").await;
+                    orch.restore_all_lb_shards().await;
+                }
+                if !was_outage {
+                    orch.append_log(
+                        "system",
+                        "warn",
+                        &format!("{reason}（下次复测：{}s 后）", delay.as_secs()),
+                    );
+                } else {
+                    orch.append_log(
+                        "system",
+                        "warn",
+                        &format!(
+                            "直连兜底中：第 {attempt} 次全组自动复测仍超时，{}s 后重试",
+                            delay.as_secs()
+                        ),
+                    );
+                }
+            }
+            _ => {
+                let snap = self.outage_snapshot();
+                let reason = format!(
+                    "当前代理出站 ({probe_tag}) 全部节点不可达，保持当前策略组重试并由后台持续自动复测"
+                );
+                let (attempt, delay) =
+                    self.record_outage_backoff(&probe_tag, &reason, false, all_group_timed_out);
+                if snap.tripped || st.active_tag == BLOCK_OUTBOUND_TAG {
+                    let _ = orch.hot_switch("proxy", &probe_tag).await;
+                    orch.restore_all_lb_shards().await;
+                }
+                if !snap.outage_active {
+                    orch.append_log(
+                        "system",
+                        "warn",
+                        &format!("{reason}（下次复测：{}s 后）", delay.as_secs()),
+                    );
+                } else {
+                    orch.append_log(
+                        "system",
+                        "warn",
+                        &format!(
+                            "持续重试中：第 {attempt} 次全组自动复测仍超时，{}s 后重试",
+                            delay.as_secs()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn probe_group_member_smart(
+        &self,
+        g: &Group,
+        node: &Node,
+        test_url: &str,
+    ) -> Result<i64, String> {
+        let orch = self.ensure_orchestrator();
+        let mut tag = node_tag(&node.id);
+        if !g.detour_id.trim().is_empty() {
+            let scoped = group_scoped_node_tag(&node.id, &g.id);
+            if orch.has_loaded_tag(&scoped) {
+                tag = scoped;
+            }
+        }
+        if orch.has_loaded_tag(&tag) {
+            let hs = self.health_settings().unwrap_or_default();
+            let all_nodes = self.store.list_nodes();
+            let all_groups = self.store.list_groups().unwrap_or_default();
+            let hops = detour_chain_hops_for_node(&node.id, &g.id, &all_nodes, &all_groups);
+            let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
+            match orch.probe_proxy_delay(&tag, test_url, timeout_ms).await {
+                Ok(d) if d > 0 => {
+                    let _ = self.store.update_latency(&node.id, d);
+                    return Ok(d as i64);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = self.store.update_latency(&node.id, -1);
+                    return Err(e);
+                }
+            }
+        }
+        self.probe_single_node(node, test_url).await
+    }
+
+    async fn refresh_listener_health(&self, v: &HealthSettings) -> Result<(), String> {
+        let listeners = self.store.list_listeners();
+        let mut needed = Vec::new();
+        let mut seen = HashSet::new();
+        for l in listeners {
+            if !l.enabled {
+                continue;
+            }
+            for id in l.node_ids {
+                if seen.insert(id.clone()) {
+                    if let Some(n) = self.store.get_node(&id) {
+                        needed.push(n);
+                    }
+                }
+            }
+        }
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let all_nodes = self.store.list_nodes();
+        let all_groups = self.store.list_groups().unwrap_or_default();
+        let (local_dns, android_mode, protect_path, android_netif_path, default_mark) =
+            self.probe_env_options();
+        let results = self
+            .ensure_orchestrator()
+            .probe_nodes_with_options(
+                &needed,
+                ProbeOptions {
+                    mode: "urltest".into(),
+                    test_url: v.url.clone(),
+                    local_dns,
+                    android_mode,
+                    protect_path,
+                    android_netif_path,
+                    default_mark,
+                    timeout: Duration::from_millis(compute_probe_timeout_ms(
+                        v.connect_timeout_seconds,
+                        1,
+                    ) as u64),
+                    all_nodes,
+                    all_groups,
+                    ..Default::default()
+                },
+            )
+            .await;
+        for n in &needed {
+            if let Some(res) = results.get(&n.id) {
+                if res.error.is_empty() && res.latency_ms >= 0 {
+                    let _ = self.store.update_latency(&n.id, res.latency_ms as i32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn maintain_health(self: &Arc<Self>) {
+        let Ok(mut v) = self.health_settings() else {
+            return;
+        };
+        if v.interval_seconds < 15 {
+            v.interval_seconds = 120;
+        }
+        {
+            let mut last_h = self.last_health_mu.lock().unwrap();
+            if let Some(ts) = *last_h {
+                if ts.elapsed() < Duration::from_secs(v.interval_seconds as u64) {
+                    return;
+                }
+            }
+            *last_h = Some(Instant::now());
+        }
+        match self.refresh_listener_health(&v).await {
+            Ok(()) => self.set_listener_health_state(""),
+            Err(e) => self.set_listener_health_state(&e),
+        }
+
+        let rs = self.runtime_state();
+        if !rs.want_running {
+            return;
+        }
+        let running = self.ensure_orchestrator().status().running;
+        if v.recover
+            && !running
+            && (!rs.active_node_id.is_empty() || !rs.active_group_id.is_empty())
+        {
+            if self.mode() == MODE_ANDROID && self.effective_protect_path().is_empty() {
+                self.set_want_running_state(false);
+                return;
+            }
+            let _op = self.op_mu.lock().await;
+            let cur = self.runtime_state();
+            if !cur.active_group_id.is_empty() {
+                let _ = self
+                    .reconcile_runtime("", &cur.active_group_id, cur.tun_enabled)
+                    .await;
+            } else if !cur.active_node_id.is_empty()
+                && self.store.get_node(&cur.active_node_id).is_some()
+            {
+                let _ = self
+                    .reconcile_runtime(&cur.active_node_id, "", cur.tun_enabled)
+                    .await;
+            }
+        }
+
+        if !rs.active_group_id.is_empty() {
+            if let Ok(groups) = self.store.list_groups() {
+                if let Some(g) = groups.into_iter().find(|g| g.id == rs.active_group_id) {
+                    let strat = canonical_group_strategy(&g.strategy);
+                    if strat == "urltest" || strat == "failover" {
+                        if g.selected_node_id.trim().is_empty() {
+                            let snap = self.outage_snapshot();
+                            if snap.tripped || snap.outage_active {
+                                self.evaluate_outage_once().await;
+                            }
+                            return;
+                        }
+                        let Some(pinned) = self.store.get_node(&g.selected_node_id) else {
+                            let _ = self
+                                .revert_pinned_group_to_auto(&g.id, "当前选定节点已不存在")
+                                .await;
+                            return;
+                        };
+                        let trigger = effective_group_failover_trigger(&g);
+                        let high_lat_ms = effective_group_high_latency_ms(&g, &v);
+                        match self.probe_group_member_smart(&g, &pinned, &v.url).await {
+                            Ok(lat) if lat > 0 => {
+                                if trigger == "unavailable_only" || lat < high_lat_ms {
+                                    return;
+                                }
+                                let _ = self
+                                    .revert_pinned_group_to_auto(
+                                        &g.id,
+                                        &format!("延迟过高 ({lat}ms ≥ {high_lat_ms}ms)"),
+                                    )
+                                    .await;
+                            }
+                            _ => {
+                                let _ = self.revert_pinned_group_to_auto(&g.id, "不可达").await;
+                            }
+                        }
+                        return;
+                    }
+                    if !effective_group_auto_failover(&g, v.failover) {
+                        return;
+                    }
+                    let _ = self
+                        .probe_and_reorder_group(&rs.active_group_id, "urltest", "", &v, false)
+                        .await;
+                }
+            }
+            return;
+        }
+
+        if !v.failover || rs.active_node_id.is_empty() {
+            return;
+        }
+        let Some(active_node) = self.store.get_node(&rs.active_node_id) else {
+            return;
+        };
+        if self.probe_single_node(&active_node, &v.url).await.is_ok() {
+            return;
+        }
+        let all_nodes = self.store.list_nodes();
+        let candidates: Vec<Node> = all_nodes
+            .iter()
+            .filter(|n| n.id != rs.active_node_id)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let all_groups = self.store.list_groups().unwrap_or_default();
+        let (local_dns, android_mode, protect_path, android_netif_path, default_mark) =
+            self.probe_env_options();
+        let results = self
+            .ensure_orchestrator()
+            .probe_nodes_with_options(
+                &candidates,
+                ProbeOptions {
+                    mode: "urltest".into(),
+                    test_url: v.url.clone(),
+                    local_dns,
+                    android_mode,
+                    protect_path,
+                    android_netif_path,
+                    default_mark,
+                    timeout: Duration::from_millis(compute_probe_timeout_ms(
+                        v.connect_timeout_seconds,
+                        1,
+                    ) as u64),
+                    all_nodes,
+                    all_groups,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let mut best: Option<Node> = None;
+        let mut best_ms = i64::MAX;
+        for c in candidates {
+            if let Some(res) = results.get(&c.id) {
+                if res.error.is_empty() && res.latency_ms >= 0 {
+                    let _ = self.store.update_latency(&c.id, res.latency_ms as i32);
+                    if res.latency_ms < best_ms {
+                        best_ms = res.latency_ms;
+                        best = Some(c);
+                    }
+                }
+            }
+        }
+        if let Some(best_node) = best {
+            let _op = self.op_mu.lock().await;
+            let _ = self
+                .reconcile_runtime(&best_node.id, "", self.runtime_state().tun_enabled)
+                .await;
+        }
+    }
+
+    fn try_claim_group_fast_probe(&self, group_id: &str, cooldown: Duration) -> bool {
+        let now = Instant::now();
+        let mut fail = self.fail_mu.lock().unwrap();
+        if fail.group_fast_probe_at.len() > 128 {
+            fail.group_fast_probe_at
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+        }
+        if let Some(last) = fail.group_fast_probe_at.get(group_id) {
+            if now.saturating_duration_since(*last) < cooldown {
+                return false;
+            }
+        }
+        fail.group_fast_probe_at.insert(group_id.to_string(), now);
+        true
+    }
+
+    pub async fn handle_outbound_failure_event(
+        self: Arc<Self>,
+        outbound_tag: String,
+        err_line: String,
+    ) {
+        let raw_tag = outbound_tag.trim().to_string();
+        if raw_tag.is_empty() {
+            return;
+        }
+        let hs = self.health_settings().unwrap_or_default();
+        let test_url = if hs.url.trim().is_empty() {
+            DEFAULT_PROBE_URL.to_string()
+        } else {
+            hs.url.trim().to_string()
+        };
+        let orch = self.ensure_orchestrator();
+
+        // Fast path 1: direct urltest group failure
+        if let Some(group_id) = raw_tag
+            .strip_prefix("group-")
+            .and_then(|s| s.strip_suffix("-auto"))
+        {
+            if group_id.is_empty()
+                || !self.try_claim_group_fast_probe(group_id, Duration::from_secs(12))
+            {
+                return;
+            }
+            let all_nodes = self.store.list_nodes();
+            let all_groups = self.store.list_groups().unwrap_or_default();
+            let target_grp = all_groups.iter().find(|g| g.id == group_id).cloned();
+            let hops = target_grp
+                .as_ref()
+                .map(|g| detour_chain_hops_for_group(g, &all_nodes, &all_groups))
+                .unwrap_or(0);
+            let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
+            let clash = orch.clash_client();
+            if let Some(ref g) = target_grp {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis((timeout_ms + 5000) as u64),
+                    self.probe_upstream_detour_groups("", &g.id, &test_url, &hs, clash.as_ref()),
+                )
+                .await;
+                let (best_tag, best_delay) = self
+                    .probe_group_with_fallback(g, &raw_tag, &test_url, timeout_ms, clash.as_ref())
+                    .await;
+                if best_delay > 0 {
+                    orch.append_log(
+                        "system",
+                        "info",
+                        &format!(
+                            "检测到策略组超时，已立即并发快测切换至可用节点 {best_tag} ({best_delay}ms)"
+                        ),
+                    );
+                    return;
+                }
+            } else if let Ok(delays) = orch
+                .probe_group_delay(&raw_tag, &test_url, timeout_ms)
+                .await
+            {
+                let (best_tag, best_delay) = self.persist_group_delay_results(&delays);
+                if best_delay > 0 {
+                    orch.append_log(
+                        "system",
+                        "info",
+                        &format!(
+                            "检测到策略组超时，已立即并发快测切换至可用节点 {best_tag} ({best_delay}ms)"
+                        ),
+                    );
+                    return;
+                }
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_millis((timeout_ms + 6000) as u64),
+                self.try_evaluate_outage_once(),
+            )
+            .await;
+            return;
+        }
+
+        let node_id = base_node_id_from_tag(&raw_tag);
+        if node_id.is_empty() {
+            return;
+        }
+        let is_deadline_timeout = err_line
+            .to_ascii_lowercase()
+            .contains("context deadline exceeded");
+
+        let now = Instant::now();
+        {
+            let mut fail = self.fail_mu.lock().unwrap();
+            if fail.node_fail_times.len() > 256 {
+                fail.node_fail_times.retain(|_, times| {
+                    times
+                        .last()
+                        .map(|t| now.saturating_duration_since(*t) < Duration::from_secs(300))
+                        .unwrap_or(false)
+                });
+            }
+            if fail.node_fast_probe_at.len() > 256 {
+                fail.node_fast_probe_at
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+            }
+            {
+                let entry = fail.node_fail_times.entry(raw_tag.clone()).or_default();
+                entry.retain(|ts| now.saturating_duration_since(*ts) < Duration::from_secs(15));
+                entry.push(now);
+                let threshold = if is_deadline_timeout { 1 } else { 2 };
+                if entry.len() < threshold {
+                    return;
+                }
+            }
+            if let Some(last_probe) = fail.node_fast_probe_at.get(&raw_tag) {
+                if now.saturating_duration_since(*last_probe) < Duration::from_secs(12) {
+                    return;
+                }
+            }
+            fail.node_fast_probe_at.insert(raw_tag.clone(), now);
+            if let Some(entry) = fail.node_fail_times.get_mut(&raw_tag) {
+                entry.clear();
+            }
+        }
+
+        let Ok(groups) = self.store.list_groups() else {
+            return;
+        };
+        let rs = self.runtime_state();
+        let mut unpinned_auto_groups = Vec::new();
+        let mut pinned_auto_groups = Vec::new();
+        let mut failover_selector_groups = Vec::new();
+        let mut loadbalance_groups = Vec::new();
+        for g in &groups {
+            let strat = canonical_group_strategy(&g.strategy);
+            if (strat == "urltest" || strat == "failover")
+                && (g.manual_pin || !g.selected_node_id.trim().is_empty())
+                && g.selected_node_id == node_id
+            {
+                pinned_auto_groups.push(g.clone());
+            } else if (strat == "urltest" || strat == "failover")
+                && !g.manual_pin
+                && g.selected_node_id.trim().is_empty()
+                && g.node_ids.iter().any(|mid| mid == &node_id)
+            {
+                unpinned_auto_groups.push(g.clone());
+            } else if strat == "selector"
+                && g.selected_node_id == node_id
+                && effective_group_auto_failover(g, hs.failover)
+            {
+                failover_selector_groups.push(g.clone());
+            } else if strat == "loadbalance" && g.node_ids.iter().any(|mid| mid == &node_id) {
+                loadbalance_groups.push(g.clone());
+            }
+        }
+
+        let is_active_single_node =
+            rs.want_running && rs.active_group_id.is_empty() && rs.active_node_id == node_id;
+        if unpinned_auto_groups.is_empty()
+            && pinned_auto_groups.is_empty()
+            && failover_selector_groups.is_empty()
+            && loadbalance_groups.is_empty()
+            && !is_active_single_node
+        {
+            return;
+        }
+
+        let all_nodes = self.store.list_nodes();
+        let clash = orch.clash_client();
+        let mut all_timed_out_triggered = false;
+        for g in &unpinned_auto_groups {
+            if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(12)) {
+                continue;
+            }
+            let auto_tag = group_auto_tag(&g.id);
+            if orch.has_loaded_tag(&auto_tag) {
+                let hops = detour_chain_hops_for_group(g, &all_nodes, &groups);
+                let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis((timeout_ms + 5000) as u64),
+                    self.probe_upstream_detour_groups("", &g.id, &test_url, &hs, clash.as_ref()),
+                )
+                .await;
+                let (best_tag, best_delay) = self
+                    .probe_group_with_fallback(g, &auto_tag, &test_url, timeout_ms, clash.as_ref())
+                    .await;
+                if best_delay > 0 {
+                    if best_tag == raw_tag {
+                        orch.append_log(
+                            "system",
+                            "info",
+                            &format!(
+                                "节点 {raw_tag} 拨号超时，策略组「{}」复测确认其已恢复可用 ({best_delay}ms)",
+                                g.name
+                            ),
+                        );
+                    } else {
+                        orch.append_log(
+                            "system",
+                            "info",
+                            &format!(
+                                "节点 {raw_tag} 拨号超时，策略组「{}」已自动快测切换至 {best_tag} ({best_delay}ms)",
+                                g.name
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                let _ = self.store.update_latency(&node_id, -1);
+                if g.id == rs.active_group_id {
+                    all_timed_out_triggered = true;
+                }
+            }
+        }
+        if all_timed_out_triggered {
+            let _ = tokio::time::timeout(Duration::from_secs(22), self.try_evaluate_outage_once())
+                .await;
+            return;
+        }
+
+        if pinned_auto_groups.is_empty()
+            && failover_selector_groups.is_empty()
+            && loadbalance_groups.is_empty()
+            && !is_active_single_node
+        {
+            return;
+        }
+
+        let node_hops =
+            detour_chain_hops_for_node(&node_id, &rs.active_group_id, &all_nodes, &groups);
+        let node_timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, node_hops);
+        if node_hops > 0 && clash.is_some() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis((node_timeout_ms + 4000) as u64),
+                self.probe_upstream_detour_groups(&node_id, "", &test_url, &hs, clash.as_ref()),
+            )
+            .await;
+        }
+
+        let mut unreachable = true;
+        let mut measured_ms = 0i64;
+        if orch.has_loaded_tag(&raw_tag) {
+            if let Ok(d) = orch
+                .probe_proxy_delay(&raw_tag, &test_url, node_timeout_ms)
+                .await
+            {
+                if d > 0 {
+                    unreachable = false;
+                    measured_ms = d as i64;
+                    let _ = self.store.update_latency(&node_id, d);
+                } else {
+                    let _ = self.store.update_latency(&node_id, -1);
+                }
+            } else {
+                let _ = self.store.update_latency(&node_id, -1);
+            }
+        } else if let Some(node) = self.store.get_node(&node_id) {
+            let (local_dns, android_mode, protect_path, android_netif_path, default_mark) =
+                self.probe_env_options();
+            let results = orch
+                .probe_nodes_with_options(
+                    std::slice::from_ref(&node),
+                    ProbeOptions {
+                        mode: "urltest".into(),
+                        test_url: test_url.clone(),
+                        local_dns,
+                        android_mode,
+                        protect_path,
+                        android_netif_path,
+                        default_mark,
+                        timeout: Duration::from_millis(node_timeout_ms as u64),
+                        all_nodes: all_nodes.clone(),
+                        all_groups: groups.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            if let Some(res) = results.get(&node_id) {
+                if res.error.is_empty() && res.latency_ms > 0 {
+                    unreachable = false;
+                    measured_ms = res.latency_ms;
+                    let _ = self.store.update_latency(&node_id, res.latency_ms as i32);
+                } else {
+                    let _ = self.store.update_latency(&node_id, -1);
+                }
+            }
+        }
+
+        let mut reverted = false;
+        for g in &pinned_auto_groups {
+            let trigger = effective_group_failover_trigger(g);
+            let high_lat_ms = effective_group_high_latency_ms(g, &hs);
+            if !unreachable && (trigger == "unavailable_only" || measured_ms < high_lat_ms) {
+                continue;
+            }
+            let reason = if !unreachable {
+                format!("连续报错且延迟过高 ({measured_ms}ms ≥ {high_lat_ms}ms)")
+            } else {
+                "连续报错且快速复测不可达".into()
+            };
+            let g_timeout_ms = compute_probe_timeout_ms(
+                hs.connect_timeout_seconds,
+                detour_chain_hops_for_group(g, &all_nodes, &groups),
+            );
+            if self.revert_pinned_group_to_auto(&g.id, &reason).await {
+                reverted = true;
+                let _ = self
+                    .probe_group_with_fallback(
+                        g,
+                        &group_auto_tag(&g.id),
+                        &test_url,
+                        g_timeout_ms,
+                        clash.as_ref(),
+                    )
+                    .await;
+            }
+        }
+        for g in &failover_selector_groups {
+            let trigger = effective_group_failover_trigger(g);
+            let high_lat_ms = effective_group_high_latency_ms(g, &hs);
+            if !unreachable && (trigger == "unavailable_only" || measured_ms < high_lat_ms) {
+                continue;
+            }
+            if let Ok((_, _, true)) = self
+                .probe_and_reorder_group(&g.id, "urltest", "", &hs, false)
+                .await
+            {
+                reverted = true;
+            }
+        }
+        if unreachable && !loadbalance_groups.is_empty() {
+            for g in &loadbalance_groups {
+                if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(15)) {
+                    continue;
+                }
+                if let Ok((_, lb_results, _)) = self
+                    .probe_and_reorder_group(&g.id, "urltest", "", &hs, false)
+                    .await
+                {
+                    if lb_results
+                        .iter()
+                        .any(|r| r.error.is_empty() && r.latency_ms > 0)
+                    {
+                        reverted = true;
+                    }
+                }
+            }
+        }
+        if unreachable && !reverted {
+            let _ = tokio::time::timeout(Duration::from_secs(22), self.try_evaluate_outage_once())
+                .await;
+        }
+    }
+}
+
+pub async fn handle_get_health_settings(
+    State(s): State<Arc<ApiServer>>,
+) -> Result<Json<HealthSettings>, ApiError> {
+    let v = s.health_settings().map_err(ApiError::internal)?;
+    Ok(Json(v))
+}
+
+pub async fn handle_put_health_settings(
+    State(s): State<Arc<ApiServer>>,
+    Json(mut v): Json<HealthSettings>,
+) -> Result<Json<HealthSettings>, ApiError> {
+    let clean_url = validate_https_probe_url(&v.url)
+        .map_err(|_| ApiError::bad_request("需要 HTTPS 测试地址，检测间隔至少 15 秒"))?;
+    if v.interval_seconds < 15 {
+        return Err(ApiError::bad_request(
+            "需要 HTTPS 测试地址，检测间隔至少 15 秒",
+        ));
+    }
+    let down_url = validate_optional_https_url(&v.speed_down_url).map_err(ApiError::bad_request)?;
+    let up_url = validate_optional_https_url(&v.speed_up_url).map_err(ApiError::bad_request)?;
+    v.url = clean_url;
+    v.speed_down_url = if !down_url.is_empty() {
+        down_url
+    } else {
+        DEFAULT_SPEED_DOWN_URL.into()
+    };
+    v.speed_up_url = if !up_url.is_empty() {
+        up_url
+    } else {
+        DEFAULT_SPEED_UP_URL.into()
+    };
+    if v.connect_timeout_seconds == 0 {
+        v.connect_timeout_seconds = DEFAULT_CONNECT_TIMEOUT_SEC;
+    } else {
+        v.connect_timeout_seconds = v.connect_timeout_seconds.clamp(2, 15);
+    }
+    if v.tolerance_ms < 0 {
+        v.tolerance_ms = 50;
+    }
+    if v.high_latency_ms == 0 {
+        v.high_latency_ms = DEFAULT_HIGH_LATENCY_MS;
+    } else {
+        v.high_latency_ms = v.high_latency_ms.clamp(100, 10_000);
+    }
+    v.priority_rule = normalize_priority_rule(&v.priority_rule).to_string();
+
+    let prev = s.health_settings().unwrap_or_default();
+    s.store
+        .put_setting("health.settings", &v)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if s.ensure_orchestrator().status().running
+        && (prev.url != v.url
+            || prev.connect_timeout_seconds != v.connect_timeout_seconds
+            || prev.high_latency_ms != v.high_latency_ms)
+    {
+        let _op = s.op_mu.lock().await;
+        if s.ensure_orchestrator().status().running {
+            let rs = s.runtime_state();
+            let _ = s
+                .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+                .await;
+        }
+    }
+    Ok(Json(v))
+}

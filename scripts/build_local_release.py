@@ -40,7 +40,10 @@ def verify_full_linux_appimage(appimage_path: Path) -> None:
             expected = squash / 'usr' / 'bin' / bin_name
             if not expected.is_file():
                 raise RuntimeError(f'Full AppImage is missing bundled core: {expected}')
-    print(f'Verified Full AppImage: {appimage_path.name} (no libwayland-client, includes sing-box + xray)', flush=True)
+        legacy_sidecar = squash / 'usr' / 'bin' / 'prismray-server'
+        if legacy_sidecar.exists():
+            raise RuntimeError(f'Full AppImage must not bundle legacy prismray-server sidecar: {legacy_sidecar}')
+    print(f'Verified Full AppImage: {appimage_path.name} (no libwayland-client, no sidecar, includes sing-box + xray)', flush=True)
 
 
 def format_versioned_artifact_name(version: str, target_suffix: str) -> str:
@@ -53,12 +56,6 @@ def format_versioned_artifact_name(version: str, target_suffix: str) -> str:
 
 
 def build_linux_full_appimage(output_dir: Path, *, version: str | None = None) -> Path:
-    sidecar_env = os.environ.copy()
-    sidecar_env['RUST_TARGET'] = LINUX_RUST_TARGET
-    sidecar_env['GOOS'] = 'linux'
-    sidecar_env['GOARCH'] = 'amd64'
-    sidecar_env['CGO_ENABLED'] = '0'
-    run([sys.executable, str(ROOT / 'scripts' / 'build_sidecar.py')], env=sidecar_env)
     run([sys.executable, str(ROOT / 'scripts' / 'configure_updater.py')])
 
     bundle_dir = ROOT / 'frontend' / 'src-tauri' / 'target' / LINUX_RUST_TARGET / 'release' / 'bundle'
@@ -262,18 +259,34 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
             i18n_path.write_text(next_text, encoding='utf-8')
             updated.append('frontend/src/lib/i18n.ts')
 
-    go_patterns: list[tuple[str, str, str]] = [
-        ('backend/internal/api/app_update.go', r'(AppVersion\s*=\s*")[^"]+(")', rf'\g<1>{clean}\2'),
-        ('backend/cmd/server/main.go', r'("version",\s*")[^"]+(")', rf'\g<1>{clean}\2'),
-        ('backend/internal/api/tools.go', r'("version"\s*:\s*")[^"]+(")', rf'\g<1>{clean}\2'),
-        ('backend/internal/api/handlers.go', r'(PrismRay/)[\d.]+(?:-[0-9A-Za-z.-]+)?', rf'\g<1>{clean}'),
-        ('backend/internal/api/subscriptions.go', r'(PrismRay/)[\d.]+(?:-[0-9A-Za-z.-]+)?', rf'\g<1>{clean}'),
-        ('backend/internal/api/core.go', r'(PrismRay/)[\d.]+(?:-[0-9A-Za-z.-]+)?', rf'\g<1>{clean}'),
-        ('backend/internal/orchestrator/orchestrator.go', r'(PrismRay/)[\d.]+(?:-[0-9A-Za-z.-]+)?', rf'\g<1>{clean}'),
+    root_cargo = root / 'Cargo.toml'
+    if root_cargo.is_file():
+        text = root_cargo.read_text(encoding='utf-8')
+        head, sep, tail = text.partition('[workspace.package]')
+        if sep:
+            pkg_block, next_sep, rest = tail.partition('\n[')
+            pkg_block, n = re.subn(r'^(version\s*=\s*")[^"]+(")', rf'\g<1>{clean}\2', pkg_block, count=1, flags=re.M)
+            if n:
+                root_cargo.write_text(head + sep + pkg_block + next_sep + rest, encoding='utf-8')
+                updated.append('Cargo.toml')
+
+    root_cargo_lock = root / 'Cargo.lock'
+    if root_cargo_lock.is_file():
+        text = root_cargo_lock.read_text(encoding='utf-8')
+        next_text, n = re.subn(
+            r'(name\s*=\s*"prismray-(?:core|server)"\r?\nversion\s*=\s*")[^"]+(")',
+            rf'\g<1>{clean}\2',
+            text,
+        )
+        if n:
+            root_cargo_lock.write_text(next_text, encoding='utf-8')
+            updated.append('Cargo.lock')
+
+    extra_patterns: list[tuple[str, str, str]] = [
         ('packaging/arch/prismray/PKGBUILD', r'^(pkgver=)[^\s]+', rf'\g<1>{clean.replace("-", ".")}'),
         ('packaging/arch/prismray-server/PKGBUILD', r'^(pkgver=)[^\s]+', rf'\g<1>{clean.replace("-", ".")}'),
     ]
-    for rel, pat, repl in go_patterns:
+    for rel, pat, repl in extra_patterns:
         p = root / rel
         if p.is_file():
             text = p.read_text(encoding='utf-8')

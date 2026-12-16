@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(target_os = "android")]
+mod android_jni;
 mod backend;
 mod biometric;
 mod gpu;
@@ -164,7 +166,12 @@ fn build_tray_tooltip(payload: &TrayStatePayload) -> String {
     if speed.is_empty() {
         format!("PrismRay · {} · {}", channels.join(" + "), target)
     } else {
-        format!("PrismRay · {} · {}\n{}", channels.join(" + "), target, speed)
+        format!(
+            "PrismRay · {} · {}\n{}",
+            channels.join(" + "),
+            target,
+            speed
+        )
     }
 }
 
@@ -215,7 +222,8 @@ fn sync_linux_desktop_entries(
     let has_system_desktop = DESKTOP_VARIANTS
         .iter()
         .any(|(filename, _, _)| sys_dirs.iter().any(|dir| dir.join(filename).exists()));
-    let is_ephemeral_dev_binary = exec_cmd.contains("/target/debug/") || exec_cmd.starts_with("/tmp/");
+    let is_ephemeral_dev_binary =
+        exec_cmd.contains("/target/debug/") || exec_cmd.starts_with("/tmp/");
     let escaped_exec = exec_cmd.replace('"', "\\\"");
     let mut changed = false;
 
@@ -310,7 +318,8 @@ fn ensure_linux_desktop_icon() {
         let svg_icon_path = svg_dir.join("prismray.svg");
         if std::fs::create_dir_all(&svg_dir).is_ok() {
             for name in &icon_names {
-                changed |= write_if_changed(&svg_dir.join(format!("{name}.svg")), ICON_SVG.as_bytes());
+                changed |=
+                    write_if_changed(&svg_dir.join(format!("{name}.svg")), ICON_SVG.as_bytes());
             }
         }
 
@@ -325,7 +334,11 @@ fn ensure_linux_desktop_icon() {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| "prismray".to_string());
         let sys_dirs = [
             Path::new("/usr/share/applications"),
@@ -371,8 +384,14 @@ fn configure_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Buil
                 }
             }
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-            let tun_item =
-                CheckMenuItem::with_id(app, "toggle:tun", "TUN 透明隧道", true, false, None::<&str>)?;
+            let tun_item = CheckMenuItem::with_id(
+                app,
+                "toggle:tun",
+                "TUN 透明隧道",
+                true,
+                false,
+                None::<&str>,
+            )?;
             let sys_item = CheckMenuItem::with_id(
                 app,
                 "toggle:sysproxy",
@@ -386,7 +405,9 @@ fn configure_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Buil
             let quit_item = MenuItem::with_id(app, "quit", "退出 PrismRay", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&show_item, &tun_item, &sys_item, &sep, &stop_item, &quit_item],
+                &[
+                    &show_item, &tun_item, &sys_item, &sep, &stop_item, &quit_item,
+                ],
             )?;
 
             let (rgba, w, h) = tray_icons::render_tray_icon(tray_icons::TrayVisualState::Idle);
@@ -507,8 +528,8 @@ fn update_tray(app: tauri::AppHandle, payload: TrayStatePayload) -> Result<(), S
 
         let s = tray_strings(&payload.locale);
         let menu = Menu::new(&app).map_err(|e| e.to_string())?;
-        let show_item =
-            MenuItem::with_id(&app, "show", s.show_window, true, None::<&str>).map_err(|e| e.to_string())?;
+        let show_item = MenuItem::with_id(&app, "show", s.show_window, true, None::<&str>)
+            .map_err(|e| e.to_string())?;
         menu.append(&show_item).map_err(|e| e.to_string())?;
 
         let sep1 = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
@@ -573,8 +594,9 @@ fn update_tray(app: tauri::AppHandle, payload: TrayStatePayload) -> Result<(), S
         if !payload.recent_targets.is_empty() {
             let sep_nodes = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
             menu.append(&sep_nodes).map_err(|e| e.to_string())?;
-            let recent_hdr = MenuItem::with_id(&app, "recent:header", s.recent_header, false, None::<&str>)
-                .map_err(|e| e.to_string())?;
+            let recent_hdr =
+                MenuItem::with_id(&app, "recent:header", s.recent_header, false, None::<&str>)
+                    .map_err(|e| e.to_string())?;
             menu.append(&recent_hdr).map_err(|e| e.to_string())?;
             for target in payload.recent_targets.into_iter().take(5) {
                 let item = CheckMenuItem::with_id(
@@ -595,14 +617,22 @@ fn update_tray(app: tauri::AppHandle, payload: TrayStatePayload) -> Result<(), S
 
         let toggle_conn = MenuItem::with_id(
             &app,
-            if payload.running { "disconnect" } else { "connect" },
-            if payload.running { s.disconnect } else { s.connect },
+            if payload.running {
+                "disconnect"
+            } else {
+                "connect"
+            },
+            if payload.running {
+                s.disconnect
+            } else {
+                s.connect
+            },
             true,
             None::<&str>,
         )
         .map_err(|e| e.to_string())?;
-        let quit_item =
-            MenuItem::with_id(&app, "quit", s.quit, true, None::<&str>).map_err(|e| e.to_string())?;
+        let quit_item = MenuItem::with_id(&app, "quit", s.quit, true, None::<&str>)
+            .map_err(|e| e.to_string())?;
         menu.append(&toggle_conn).map_err(|e| e.to_string())?;
         menu.append(&quit_item).map_err(|e| e.to_string())?;
 
@@ -776,11 +806,7 @@ mod linux_tray_radio {
             if ptr.is_null() {
                 return None;
             }
-            Some(
-                std::ffi::CStr::from_ptr(ptr)
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+            Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
         }
     }
 
@@ -900,7 +926,8 @@ mod tests {
         assert!(!primary.contains("NoDisplay=true"));
         assert!(primary.contains("Exec=\"/opt/PrismRay.AppImage\""));
         assert!(primary.contains("Categories=Network;"));
-        let alias = std::fs::read_to_string(apps_dir.join("com.crackrammer.prismray.desktop")).unwrap();
+        let alias =
+            std::fs::read_to_string(apps_dir.join("com.crackrammer.prismray.desktop")).unwrap();
         assert!(alias.contains("NoDisplay=true"));
         let cap_alias = std::fs::read_to_string(apps_dir.join("PrismRay.desktop")).unwrap();
         assert!(cap_alias.contains("NoDisplay=true"));
@@ -912,7 +939,11 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=PrismRay\nExec=\"/old/app.AppImage\"\nIcon=prismray\nStartupWMClass=com.crackrammer.prismray\nNoDisplay=true\nCategories=Network;\n",
         )
         .unwrap();
-        std::fs::write(sys_dir.join("prismray.desktop"), "[Desktop Entry]\nName=PrismRay\n").unwrap();
+        std::fs::write(
+            sys_dir.join("prismray.desktop"),
+            "[Desktop Entry]\nName=PrismRay\n",
+        )
+        .unwrap();
         std::fs::write(
             sys_dir.join("com.crackrammer.prismray.desktop"),
             "[Desktop Entry]\nName=PrismRay\n",

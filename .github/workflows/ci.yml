@@ -16,51 +16,52 @@ concurrency:
 
 jobs:
   backend:
-    name: Go tests and build
+    name: Rust control plane & sing-box tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: backend
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: . -> target
+          key: ci-backend
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: |
-            backend/go.sum
-            backend/singbox-android/go.sum
+          go-version-file: backend/singbox-android/go.mod
+          cache-dependency-path: backend/singbox-android/go.sum
       - name: Test artifact packaging
-        working-directory: .
-        run: python -m unittest discover -s scripts -p 'test_*.py'
-      - name: Check Go formatting
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            printf '%s\n' "$unformatted"
-            exit 1
-          fi
-      - run: go test -race -coverprofile=coverage.out ./...
-      - run: go vet ./...
-      - run: go build -trimpath -o server ./cmd/server
-      - name: Vet and test unified sing-box wrapper
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build unified sing-box for live compiler & orchestrator checks
         working-directory: backend/singbox-android
         run: |
           go vet -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale" ./...
           go test -race -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale" ./...
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: go-coverage-${{ github.run_id }}-${{ github.run_attempt }}
-          path: backend/coverage.out
-          if-no-files-found: error
-          retention-days: 14
+          CGO_ENABLED=0 go build -trimpath -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale" -o /tmp/prismray-singbox-check .
+      - name: Run Rust workspace tests (unit, v100 SQLite interop, 33 Golden-Files, orchestrator, HTTP/WS API)
+        env:
+          PRISMRAY_SINGBOX_BINARY: /tmp/prismray-singbox-check
+        run: cargo test --workspace --locked
+      - name: Build release prismray-server and run Desktop & Subscription E2E
+        run: |
+          cargo build --release --locked -p prismray-server
+          PRISMRAY_TEST_BINARY=target/release/prismray-server python3 scripts/test_desktop_backend.py
+          PRISMRAY_TEST_BINARY=target/release/prismray-server python3 scripts/test_subscription_backend.py
 
   frontend:
-    name: Frontend build
+    name: Frontend & Headless Web integration
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: frontend
@@ -76,18 +77,21 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: . -> target
+          key: ci-headless
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Headless Web integration
         working-directory: .
         env:
-          CGO_ENABLED: '0'
-          PRISMRAY_TEST_BINARY: backend/server
+          PRISMRAY_TEST_BINARY: target/debug/prismray-server
           PRISMRAY_WEB_DIR: frontend/dist
         run: |
-          go -C backend build -o server ./cmd/server
+          cargo build --locked -p prismray-server
           python3 scripts/test_headless_backend.py
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -97,7 +101,7 @@ jobs:
           retention-days: 14
 
   desktop:
-    name: Tauri compile check
+    name: Tauri desktop compile & test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -116,19 +120,10 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: frontend/src-tauri -> target
-          key: ci
+          key: ci-desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
-      - run: python3 scripts/build_sidecar.py
-      - name: Desktop backend integration
-        env:
-          PRISMRAY_TEST_BINARY: frontend/src-tauri/binaries/prismray-server-x86_64-unknown-linux-gnu
-        run: |
-          python3 scripts/test_desktop_backend.py
-          python3 scripts/test_subscription_backend.py
-      - name: Check Tauri with locked dependencies
+      - name: Check & test Tauri with locked dependencies
         working-directory: frontend/src-tauri
-        run: cargo check --locked
+        run: |
+          cargo check --locked
+          cargo test --locked

@@ -140,8 +140,24 @@ func baseContext(platform adapter.PlatformInterface) context.Context {
 	return ctx
 }
 
-func useAndroidPlatformBridge(protectPath, netIfPath string) bool {
-	return runtime.GOOS == "android" || strings.TrimSpace(protectPath) != "" || strings.TrimSpace(netIfPath) != ""
+func useAndroidPlatformBridge(protectPath, netIfPath, ownerPath string, tunFD int) bool {
+	return runtime.GOOS == "android" ||
+		strings.TrimSpace(protectPath) != "" ||
+		strings.TrimSpace(netIfPath) != "" ||
+		strings.TrimSpace(ownerPath) != "" ||
+		tunFD >= 0
+}
+
+func parseEnvTunFD() int {
+	raw := strings.TrimSpace(os.Getenv("PRISMRAY_TUN_FD"))
+	if raw == "" {
+		return -1
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil || fd < 3 {
+		return -1
+	}
+	return fd
 }
 
 func loadOptions(ctx context.Context, path string, disableColor bool, androidBridge bool) (option.Options, error) {
@@ -195,10 +211,11 @@ func runCheck(args []string) error {
 	}
 	protectPath := strings.TrimSpace(os.Getenv("PRISMRAY_PROTECT_PATH"))
 	netIfPath := strings.TrimSpace(os.Getenv("PRISMRAY_ANDROID_NETIF_PATH"))
-	androidBridge := useAndroidPlatformBridge(protectPath, netIfPath)
+	ownerPath := strings.TrimSpace(os.Getenv("PRISMRAY_OWNER_PATH"))
+	androidBridge := useAndroidPlatformBridge(protectPath, netIfPath, ownerPath, -1)
 	var platform adapter.PlatformInterface
 	if androidBridge {
-		platform = newAndroidPlatform(protectPath, netIfPath)
+		platform = newAndroidPlatformWithTun(protectPath, netIfPath, ownerPath, -1)
 	}
 	ctx, cancel := context.WithCancel(service.ExtendContext(baseContext(platform)))
 	defer cancel()
@@ -231,6 +248,8 @@ func runService(args []string) error {
 
 	protectPath := strings.TrimSpace(os.Getenv("PRISMRAY_PROTECT_PATH"))
 	netIfPath := strings.TrimSpace(os.Getenv("PRISMRAY_ANDROID_NETIF_PATH"))
+	ownerPath := strings.TrimSpace(os.Getenv("PRISMRAY_OWNER_PATH"))
+	tunFD := parseEnvTunFD()
 	tsStatusPath := strings.TrimSpace(os.Getenv("PRISMRAY_TAILSCALE_STATUS_PATH"))
 	tsStatusToken := strings.TrimSpace(os.Getenv("PRISMRAY_TAILSCALE_STATUS_TOKEN"))
 	_ = os.Unsetenv("PRISMRAY_TAILSCALE_STATUS_TOKEN")
@@ -249,7 +268,7 @@ func runService(args []string) error {
 		_ = os.Remove(tokenFile)
 	}
 
-	androidBridge := useAndroidPlatformBridge(protectPath, netIfPath)
+	androidBridge := useAndroidPlatformBridge(protectPath, netIfPath, ownerPath, tunFD)
 
 	osSignals := make(chan os.Signal, 2)
 	signal.Notify(osSignals, serviceSignals()...)
@@ -258,7 +277,7 @@ func runService(args []string) error {
 	for {
 		var platform adapter.PlatformInterface
 		if androidBridge {
-			platform = newAndroidPlatform(protectPath, netIfPath)
+			platform = newAndroidPlatformWithTun(protectPath, netIfPath, ownerPath, tunFD)
 		}
 		ctx, cancel := context.WithCancel(service.ExtendContext(baseContext(platform)))
 		options, loadErr := loadOptions(ctx, cfgPath, disableColor, androidBridge)

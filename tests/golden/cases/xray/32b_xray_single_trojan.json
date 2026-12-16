@@ -1,0 +1,146 @@
+{
+  "name": "32b_xray_single_trojan",
+  "kind": "single",
+  "input": {
+    "inbound_port": 10808,
+    "node": {
+      "id": "n-trojan",
+      "name": "Trojan Edge",
+      "protocol": "trojan",
+      "address": "198.51.100.20",
+      "port": 443,
+      "password": "trojan-secret-password",
+      "security": "tls",
+      "sni": "edge.example.invalid",
+      "alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "network": "tcp"
+    },
+    "stats_port": 10085
+  },
+  "expected": {
+    "log": {
+      "loglevel": "warning"
+    },
+    "stats": {},
+    "api": {
+      "tag": "api",
+      "services": [
+        "StatsService"
+      ]
+    },
+    "policy": {
+      "system": {
+        "statsInboundUplink": true,
+        "statsInboundDownlink": true,
+        "statsOutboundUplink": true,
+        "statsOutboundDownlink": true
+      }
+    },
+    "inbounds": [
+      {
+        "tag": "api",
+        "port": 10085,
+        "listen": "127.0.0.1",
+        "protocol": "dokodemo-door",
+        "settings": {
+          "address": "127.0.0.1"
+        }
+      },
+      {
+        "tag": "socks-in",
+        "port": 10808,
+        "listen": "127.0.0.1",
+        "protocol": "socks",
+        "settings": {
+          "udp": true
+        },
+        "sniffing": {
+          "enabled": true,
+          "destOverride": [
+            "http",
+            "tls"
+          ]
+        }
+      },
+      {
+        "tag": "http-in",
+        "port": 10809,
+        "listen": "127.0.0.1",
+        "protocol": "http"
+      }
+    ],
+    "outbounds": [
+      {
+        "tag": "proxy",
+        "protocol": "trojan",
+        "settings": {
+          "servers": [
+            {
+              "address": "198.51.100.20",
+              "password": "trojan-secret-password",
+              "port": 443
+            }
+          ]
+        },
+        "streamSettings": {
+          "network": "tcp",
+          "security": "tls",
+          "tlsSettings": {
+            "serverName": "edge.example.invalid",
+            "alpn": [
+              "h2",
+              "http/1.1"
+            ]
+          }
+        },
+        "mux": {
+          "enabled": false,
+          "concurrency": 8
+        }
+      },
+      {
+        "tag": "direct",
+        "protocol": "freedom"
+      },
+      {
+        "tag": "block",
+        "protocol": "blackhole"
+      }
+    ],
+    "routing": {
+      "domainStrategy": "AsIs",
+      "rules": [
+        {
+          "type": "field",
+          "inboundTag": [
+            "api"
+          ],
+          "outboundTag": "api"
+        },
+        {
+          "type": "field",
+          "domain": [
+            "geosite:cn"
+          ],
+          "outboundTag": "direct"
+        },
+        {
+          "type": "field",
+          "ip": [
+            "geoip:private",
+            "geoip:cn"
+          ],
+          "outboundTag": "direct"
+        },
+        {
+          "type": "field",
+          "port": "0-65535",
+          "outboundTag": "proxy"
+        }
+      ]
+    }
+  }
+}

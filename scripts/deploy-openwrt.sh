@@ -98,12 +98,15 @@ if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
 fi
 cp -r "$ROOT_DIR/frontend/dist" "$STAGE_DIR/web"
 
-echo "==> [2/4] Cross-compiling static linux/arm64 prismray-server..."
+echo "==> [2/4] Cross-compiling static aarch64-unknown-linux-musl Rust prismray-server..."
 (
-  cd "$ROOT_DIR/backend"
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-    go build -trimpath -ldflags="-s -w" \
-    -o "$STAGE_DIR/prismray-server" ./cmd/server
+  cd "$ROOT_DIR"
+  if command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1; then
+    cargo zigbuild --release --locked --target aarch64-unknown-linux-musl -p prismray-server
+  else
+    cargo build --release --locked --target aarch64-unknown-linux-musl -p prismray-server
+  fi
+  cp -f "$ROOT_DIR/target/aarch64-unknown-linux-musl/release/prismray-server" "$STAGE_DIR/prismray-server"
 )
 chmod 0755 "$STAGE_DIR/prismray-server"
 

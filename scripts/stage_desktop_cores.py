@@ -226,7 +226,6 @@ def write_full_overlay(updater_overlay: Path = UPDATER_OVERLAY, out_path: Path =
     if not isinstance(bundle, dict):
         bundle = {}
     bundle['externalBin'] = [
-        'binaries/prismray-server',
         'binaries/sing-box',
         'binaries/xray',
     ]

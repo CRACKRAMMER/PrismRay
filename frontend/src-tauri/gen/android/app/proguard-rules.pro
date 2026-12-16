@@ -12,6 +12,7 @@
 -keep class com.crackrammer.prismray.VpnWidgetActionReceiver { *; }
 -keep class com.crackrammer.prismray.BootCompletedReceiver { *; }
 -keep class com.crackrammer.prismray.QrScannerActivity { *; }
+-keep class com.crackrammer.prismray.PrismRayCoreNative { *; }
 -keep class com.crackrammer.prismray.generated.** { *; }
 
 # Keep hev-socks5-tunnel JNI entrypoint (registered via JNI_OnLoad).

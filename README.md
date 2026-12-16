@@ -85,7 +85,7 @@
 | **Windows (x64)** | Full & Lite: `.exe` (NSIS) and `.msi` (WiX) | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
 | **macOS (ARM64)** | Full & Lite: `.dmg` (Apple Silicon, macOS 12+) | [Homebrew Tap](#macos-homebrew) / [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
 | **Headless Linux / Routers** | `x64` & `arm64` `.tar.gz` (embedded Go backend + Web UI) | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
-| **Android (ARM64)** | `.apk` (bundles `libprismray.so`, `libsingbox.so`, `libxray.so`, full TUN VPN) | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
+| **Android (ARM64)** | `.apk` (in-process Rust control plane in `libfrontend_lib.so` + `libsingbox.so`, `libxray.so`, `libhev-socks5-tunnel.so`, full TUN VPN) | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
 
 > Always verify downloaded packages against `SHA256SUMS.txt` attached to each release (`sha256sum -c SHA256SUMS.txt`).
 

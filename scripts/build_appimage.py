@@ -142,53 +142,25 @@ def build_appimage(
     locked: bool = True,
     skip_verify: bool = False,
 ) -> Path:
-    """Build the Go sidecar, bundle the Linux AppImage, verify it, and stage output."""
+    """Bundle the Linux AppImage (with in-process Rust control plane), verify it, and stage output."""
     if not sys.platform.startswith("linux"):
         raise RuntimeError(
             f"Linux AppImage builds must run on Linux (detected platform: {sys.platform})"
         )
 
-    for tool in ("go", "cargo", "rustc", "npm"):
+    for tool in ("cargo", "rustc", "npm"):
         if shutil.which(tool) is None:
             raise FileNotFoundError(f"Required build tool not found in PATH: {tool}")
 
     resolved_target = detect_linux_target(target)
-    goarch, platform = LINUX_TARGETS[resolved_target]
+    _, platform = LINUX_TARGETS[resolved_target]
 
     frontend_dir = root / "frontend"
-    backend_dir = root / "backend"
     node_modules_dir = frontend_dir / "node_modules"
 
     if clean_deps or not node_modules_dir.exists():
         print("==> Installing frontend dependencies (npm ci)...")
         subprocess.run(["npm", "ci"], cwd=frontend_dir, check=True)
-
-    sidecar_path = (
-        frontend_dir / "src-tauri" / "binaries" / f"prismray-server-{resolved_target}"
-    )
-    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
-
-    go_env = os.environ.copy()
-    go_env["GOOS"] = "linux"
-    go_env["GOARCH"] = goarch
-    go_env["CGO_ENABLED"] = "0"
-
-    print(f"==> Building Go sidecar ({resolved_target}, GOARCH={goarch})...")
-    subprocess.run(
-        [
-            "go",
-            "build",
-            "-trimpath",
-            "-ldflags=-s -w",
-            "-o",
-            str(sidecar_path),
-            "./cmd/server",
-        ],
-        cwd=backend_dir,
-        env=go_env,
-        check=True,
-    )
-    sidecar_path.chmod(0o755)
 
     updater_key = os.environ.get("UPDATER_PUBLIC_KEY", "").strip()
     updater_endpoint = os.environ.get("UPDATER_ENDPOINT", "").strip()

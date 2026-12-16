@@ -84,11 +84,23 @@ fn draw_ray(
     // Thin dark contrast halo so bright rays remain legible on light desktop panels
     if d <= half_width + 1.8 {
         let halo_aa = ((half_width + 1.8 - d) / 1.2).clamp(0.0, 1.0);
-        blend_pixel(buf, size, x, y, [15, 23, 42, (halo_aa * max_alpha * 0.55) as u8]);
+        blend_pixel(
+            buf,
+            size,
+            x,
+            y,
+            [15, 23, 42, (halo_aa * max_alpha * 0.55) as u8],
+        );
     }
     if d <= half_width + 0.6 {
         let fill_aa = ((half_width + 0.6 - d) / 1.1).clamp(0.0, 1.0);
-        blend_pixel(buf, size, x, y, [rgb[0], rgb[1], rgb[2], (fill_aa * max_alpha) as u8]);
+        blend_pixel(
+            buf,
+            size,
+            x,
+            y,
+            [rgb[0], rgb[1], rgb[2], (fill_aa * max_alpha) as u8],
+        );
     }
 }
 
@@ -147,7 +159,11 @@ pub fn render_tray_icon(state: TrayVisualState) -> (Vec<u8>, u32, u32) {
     let prism_top_y = 5.5_f32;
     let prism_bot_y = 56.5_f32;
     let prism_half_w = 24.5_f32;
-    let ray_alpha = if state == TrayVisualState::Idle { 175.0 } else { 248.0 };
+    let ray_alpha = if state == TrayVisualState::Idle {
+        175.0
+    } else {
+        248.0
+    };
 
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -162,10 +178,18 @@ pub fn render_tray_icon(state: TrayVisualState) -> (Vec<u8>, u32, u32) {
             } else {
                 [248, 250, 252]
             };
-            draw_ray(&mut buf, SIZE, fx, fy, ix, iy, 2.5, 36.5, 22.0, 29.5, 2.0, in_color, ray_alpha);
-            draw_ray(&mut buf, SIZE, fx, fy, ix, iy, 38.0, 27.5, 61.0, 18.0, 2.1, ray1_rgb, ray_alpha);
-            draw_ray(&mut buf, SIZE, fx, fy, ix, iy, 40.5, 33.5, 61.5, 33.0, 2.0, ray2_rgb, ray_alpha);
-            draw_ray(&mut buf, SIZE, fx, fy, ix, iy, 43.0, 39.5, 59.5, 47.0, 1.9, ray3_rgb, ray_alpha);
+            draw_ray(
+                &mut buf, SIZE, fx, fy, ix, iy, 2.5, 36.5, 22.0, 29.5, 2.0, in_color, ray_alpha,
+            );
+            draw_ray(
+                &mut buf, SIZE, fx, fy, ix, iy, 38.0, 27.5, 61.0, 18.0, 2.1, ray1_rgb, ray_alpha,
+            );
+            draw_ray(
+                &mut buf, SIZE, fx, fy, ix, iy, 40.5, 33.5, 61.5, 33.0, 2.0, ray2_rgb, ray_alpha,
+            );
+            draw_ray(
+                &mut buf, SIZE, fx, fy, ix, iy, 43.0, 39.5, 59.5, 47.0, 1.9, ray3_rgb, ray_alpha,
+            );
 
             // 2. Central 3D faceted equilateral prism
             if fy >= prism_top_y - 3.0 && fy <= prism_bot_y + 3.0 {
@@ -197,7 +221,11 @@ pub fn render_tray_icon(state: TrayVisualState) -> (Vec<u8>, u32, u32) {
                             } else {
                                 [248, 250, 252]
                             },
-                            if state == TrayVisualState::Idle { 0.28 } else { 0.48 },
+                            if state == TrayVisualState::Idle {
+                                0.28
+                            } else {
+                                0.48
+                            },
                         );
                     }
                     // Specular facet ridge down center
@@ -237,12 +265,24 @@ pub fn render_tray_icon(state: TrayVisualState) -> (Vec<u8>, u32, u32) {
                 let dist = (fx - bx).hypot(fy - by);
                 if dist <= 9.2 {
                     let aa = (9.2 - dist).clamp(0.0, 1.0);
-                    blend_pixel(&mut buf, SIZE, x as i32, y as i32, [11, 15, 26, (aa * 245.0) as u8]);
+                    blend_pixel(
+                        &mut buf,
+                        SIZE,
+                        x as i32,
+                        y as i32,
+                        [11, 15, 26, (aa * 245.0) as u8],
+                    );
                 }
                 if dist <= 7.2 {
                     let aa = (7.2 - dist).clamp(0.0, 1.0);
                     let rgb = if dist > 4.6 { ring_rgb } else { core_rgb };
-                    blend_pixel(&mut buf, SIZE, x as i32, y as i32, [rgb[0], rgb[1], rgb[2], (aa * 255.0) as u8]);
+                    blend_pixel(
+                        &mut buf,
+                        SIZE,
+                        x as i32,
+                        y as i32,
+                        [rgb[0], rgb[1], rgb[2], (aa * 255.0) as u8],
+                    );
                 }
             }
         }
@@ -273,9 +313,19 @@ mod tests {
             assert_eq!(buf.len(), 64 * 64 * 4);
             // Outer corners must stay 100% transparent (no squircle background)
             assert_eq!(buf[3], 0, "top-left corner must be transparent for {:?}", s);
-            assert_eq!(buf[(63) * 4 + 3], 0, "top-right corner must be transparent for {:?}", s);
+            assert_eq!(
+                buf[(63) * 4 + 3],
+                0,
+                "top-right corner must be transparent for {:?}",
+                s
+            );
             let opaque = buf.chunks_exact(4).filter(|px| px[3] >= 200).count();
-            assert!(opaque > 250, "emblem for {:?} has too few opaque pixels: {}", s, opaque);
+            assert!(
+                opaque > 250,
+                "emblem for {:?} has too few opaque pixels: {}",
+                s,
+                opaque
+            );
             opaque_counts.push(opaque);
             rendered.push(buf);
         }

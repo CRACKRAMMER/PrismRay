@@ -1,20 +1,47 @@
 // SPDX-License-Identifier: MPL-2.0
 use std::{
-    io::{BufRead, BufReader},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, Once},
 };
+#[cfg(not(target_os = "android"))]
+use std::{sync::OnceLock, time::Duration};
 use tauri::Manager;
 
+#[cfg(not(target_os = "android"))]
+use prismray_core::{
+    auth::MODE_DESKTOP,
+    embedded::{start_embedded, EmbeddedHandle, EmbeddedOptions, StartOutcome},
+};
+
+#[cfg(not(target_os = "android"))]
+static DESKTOP_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static LOG_INIT: Once = Once::new();
+
+#[cfg(not(target_os = "android"))]
+fn desktop_runtime() -> &'static tokio::runtime::Runtime {
+    DESKTOP_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("create Desktop Tokio runtime")
+    })
+}
+
+fn init_logging_once() {
+    LOG_INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
+    });
+}
+
 pub struct Backend {
-    pub child_stdin: Option<ChildStdin>,
-    pub child_pid: Option<u32>,
+    #[cfg(not(target_os = "android"))]
+    pub handle: Option<EmbeddedHandle>,
     pub connection: Option<serde_json::Value>,
     pub data_dir: Option<PathBuf>,
     pub biometric_hmac_key: [u8; 32],
-    pub exit_signal: Arc<(Mutex<bool>, Condvar)>,
     pub error: String,
     pub stopping: bool,
 }
@@ -22,12 +49,11 @@ pub struct Backend {
 impl Default for Backend {
     fn default() -> Self {
         Self {
-            child_stdin: None,
-            child_pid: None,
+            #[cfg(not(target_os = "android"))]
+            handle: None,
             connection: None,
             data_dir: None,
             biometric_hmac_key: generate_hmac_key(),
-            exit_signal: Arc::new((Mutex::new(false), Condvar::new())),
             error: String::new(),
             stopping: false,
         }
@@ -86,16 +112,6 @@ fn generate_hmac_key() -> [u8; 32] {
     key
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 pub fn biometric_hmac_key_bytes(state: &State) -> [u8; 32] {
     state
         .lock()
@@ -107,19 +123,13 @@ pub fn biometric_hmac_key_bytes(state: &State) -> [u8; 32] {
 pub fn backend_connection(state: tauri::State<'_, State>) -> Result<serde_json::Value, String> {
     #[cfg(target_os = "android")]
     {
-        let existing_dir = {
-            let s = state.lock().map_err(|e| e.to_string())?;
-            if let Some(conn) = s.connection.clone() {
-                return Ok(conn);
-            }
-            s.data_dir.clone()
-        };
-        if let Some(dir) = existing_dir {
-            if let Some(conn) = probe_existing_android_ipc(&dir) {
-                let mut s = state.lock().map_err(|e| e.to_string())?;
-                s.connection = Some(conn.clone());
-                s.error.clear();
-                return Ok(conn);
+        if let Some(raw) = crate::android_jni::android_core_ipc_json() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Ok(mut s) = state.lock() {
+                    s.connection = Some(val.clone());
+                    s.error.clear();
+                }
+                return Ok(val);
             }
         }
     }
@@ -135,6 +145,7 @@ pub fn backend_connection(state: tauri::State<'_, State>) -> Result<serde_json::
 
 #[cfg(target_os = "android")]
 fn detect_android_timezone() -> (Option<String>, Option<i32>) {
+    use std::process::Command;
     let tz_name = Command::new("/system/bin/getprop")
         .arg("persist.sys.timezone")
         .output()
@@ -170,7 +181,7 @@ fn find_android_native_lib_dir() -> Result<PathBuf, String> {
     for line in maps.lines() {
         if let Some(idx) = line.find('/') {
             let path_str = line[idx..].trim();
-            if path_str.ends_with("/libfrontend_lib.so") || path_str.ends_with("/libprismray.so") {
+            if path_str.ends_with("/libfrontend_lib.so") {
                 if let Some(parent) = std::path::Path::new(path_str).parent() {
                     return Ok(parent.to_path_buf());
                 }
@@ -180,294 +191,173 @@ fn find_android_native_lib_dir() -> Result<PathBuf, String> {
     Err("unable to locate nativeLibraryDir from /proc/self/maps".into())
 }
 
-#[cfg(target_os = "android")]
-fn probe_existing_android_ipc(data_dir: &PathBuf) -> Option<serde_json::Value> {
-    use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpStream};
-
-    let raw = std::fs::read_to_string(data_dir.join("runtime-ipc.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let url = val.get("url")?.as_str()?.trim();
-    let token = val.get("token")?.as_str()?.trim();
-    if url.is_empty() || token.is_empty() {
-        return None;
+#[cfg(not(target_os = "android"))]
+fn desktop_core_search_dirs(app: &tauri::AppHandle) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("cores"));
+            dirs.push(parent.join("..").join("Resources"));
+            dirs.push(parent.join("..").join("lib").join("prismray"));
+        }
     }
-    let without_scheme = url.strip_prefix("http://")?;
-    let host_port = without_scheme.split('/').next()?;
-    let addr: SocketAddr = host_port.parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-    let req = format!(
-        "GET /api/auth/status HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        host_port, token
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = [0u8; 64];
-    let n = stream.read(&mut buf).ok()?;
-    let head = String::from_utf8_lossy(&buf[..n]);
-    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-        Some(val)
-    } else {
-        None
+    if let Ok(res_dir) = app.path().resource_dir() {
+        dirs.push(res_dir);
     }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/lib/prismray"));
+    }
+    dirs
 }
 
 pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::error::Error>> {
+    init_logging_once();
+
     #[cfg(target_os = "android")]
-    let (config_path, data_dir, cache_dir, native_dir, exe) = {
-        let dir = app.path().app_data_dir()?;
-        std::fs::create_dir_all(&dir)?;
-        let tmp_dir = app
+    {
+        let data_dir = app.path().app_data_dir()?;
+        std::fs::create_dir_all(&data_dir)?;
+        let cache_dir = app
             .path()
             .app_cache_dir()
-            .unwrap_or_else(|_| dir.join("tmp"));
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        let lib_dir = find_android_native_lib_dir()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
-        let bin = lib_dir.join("libprismray.so");
-        (None::<PathBuf>, dir, Some(tmp_dir), Some(lib_dir), bin)
-    };
+            .unwrap_or_else(|_| data_dir.join("tmp"));
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let native_dir = find_android_native_lib_dir().ok();
+        {
+            let mut s = state.lock().unwrap();
+            s.data_dir = Some(data_dir.clone());
+        }
+        std::thread::spawn(move || {
+            let (tz_name, tz_offset) = detect_android_timezone();
+            match crate::android_jni::ensure_android_core(
+                data_dir,
+                Some(cache_dir),
+                native_dir,
+                tz_name,
+                tz_offset,
+            ) {
+                Ok(conn) => {
+                    if let Ok(mut s) = state.lock() {
+                        s.connection = Some(conn);
+                        s.error.clear();
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Android in-process core startup failed: {err}");
+                    if let Ok(mut s) = state.lock() {
+                        s.error = format!("后台启动失败: {err}");
+                        s.connection = None;
+                    }
+                }
+            }
+        });
+        return Ok(());
+    }
 
     #[cfg(not(target_os = "android"))]
-    let (config_path, data_dir, cache_dir, native_dir, exe): (
-        Option<PathBuf>,
-        PathBuf,
-        Option<PathBuf>,
-        Option<PathBuf>,
-        PathBuf,
-    ) = {
+    {
         let cfg_dir = app.path().config_dir()?.join("prismray");
         let run_dir = app.path().local_data_dir()?.join("prismray");
         std::fs::create_dir_all(&cfg_dir)?;
         std::fs::create_dir_all(&run_dir)?;
-        let bin = std::env::current_exe()?
-            .parent()
-            .ok_or("missing executable directory")?
-            .join(if cfg!(windows) {
-                "prismray-server.exe"
-            } else {
-                "prismray-server"
-            });
-        (Some(cfg_dir.join("settings.json")), run_dir, None, None, bin)
-    };
+        let config_path = cfg_dir.join("settings.json");
+        let extra_dirs = desktop_core_search_dirs(app);
+        let hmac_key = biometric_hmac_key_bytes(&state).to_vec();
 
-    {
-        let mut s = state.lock().unwrap();
-        s.data_dir = Some(data_dir.clone());
-    }
-    let hmac_hex = encode_hex(&biometric_hmac_key_bytes(&state));
-
-    std::thread::spawn(move || loop {
-        if state.lock().unwrap().stopping {
-            break;
+        if let Ok(appimage) = std::env::var("APPIMAGE") {
+            if !appimage.trim().is_empty() {
+                std::env::set_var("PRISMRAY_DESKTOP_EXECUTABLE", appimage);
+            }
+        } else if let Ok(current_exe) = std::env::current_exe() {
+            std::env::set_var("PRISMRAY_DESKTOP_EXECUTABLE", current_exe);
         }
-        #[cfg(target_os = "android")]
-        if let Some(existing) = probe_existing_android_ipc(&data_dir) {
+
+        {
             let mut s = state.lock().unwrap();
-            s.connection = Some(existing);
-            s.error.clear();
-            // Attached to an existing Kotlin-managed libprismray.so; exit monitor cleanly with zero wakeups.
-            return;
+            s.data_dir = Some(run_dir.clone());
+            s.stopping = false;
         }
-        let result = (|| -> Result<Child, String> {
-            let mut cmd = Command::new(&exe);
-            #[cfg(target_os = "android")]
-            {
-                cmd.arg("--mode=android");
-                cmd.arg("--data-dir").arg(&data_dir);
-                cmd.env("HOME", &data_dir);
-                if let Some(ref tmp_dir) = cache_dir {
-                    cmd.env("TMPDIR", tmp_dir);
-                }
-                let _ = (&config_path, &hmac_hex);
-                if let Some(ref lib_dir) = native_dir {
-                    cmd.env("PRISMRAY_NATIVE_LIB_DIR", lib_dir);
-                }
-                let (tz_name, tz_offset) = detect_android_timezone();
-                if let Some(ref tz) = tz_name {
-                    cmd.env("TZ", tz);
-                    cmd.env("PRISMRAY_TZ_NAME", tz);
-                }
-                if let Some(off) = tz_offset {
-                    cmd.env("PRISMRAY_TZ_OFFSET_SEC", off.to_string());
-                }
-                cmd.env("GOGC", "200");
-                cmd.env("GOMEMLIMIT", "96MiB");
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                cmd.arg("--mode=desktop").arg("--desktop");
-                if let Some(ref cfg_file) = config_path {
-                    cmd.arg("--config").arg(cfg_file);
-                }
-                cmd.arg("--data-dir").arg(&data_dir);
-                cmd.env("PRISMRAY_BIOMETRIC_HMAC_KEY", &hmac_hex);
-                if let Ok(appimage) = std::env::var("APPIMAGE") {
-                    if !appimage.trim().is_empty() {
-                        cmd.env("PRISMRAY_DESKTOP_EXECUTABLE", appimage);
-                    }
-                } else if let Ok(current_exe) = std::env::current_exe() {
-                    cmd.env("PRISMRAY_DESKTOP_EXECUTABLE", current_exe);
-                }
-                let _ = (&native_dir, &cache_dir);
-            }
-            cmd.current_dir(&data_dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("无法启动后台 {}: {}", exe.display(), e))?;
-            let last_stderr: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-            if let Some(stderr) = child.stderr.take() {
-                let err_buf = Arc::clone(&last_stderr);
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        eprintln!("{}", line);
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            if let Ok(mut guard) = err_buf.lock() {
-                                *guard = trimmed.to_string();
-                            }
+
+        std::thread::spawn(move || {
+            let opts = EmbeddedOptions {
+                config_path,
+                data_dir: Some(run_dir),
+                web_dir: None,
+                mode: MODE_DESKTOP.to_string(),
+                repair_db: false,
+                biometric_hmac_key: Some(hmac_key),
+                native_lib_dir: None,
+                extra_core_search_dirs: extra_dirs,
+                emit_stdout_ipc: false,
+            };
+            match desktop_runtime().block_on(start_embedded(opts)) {
+                Ok(StartOutcome::Running(handle)) => {
+                    let conn = serde_json::json!({
+                        "url": handle.url,
+                        "token": handle.token,
+                        "mode": handle.mode,
+                    });
+                    let mut should_shutdown = None;
+                    if let Ok(mut s) = state.lock() {
+                        if s.stopping {
+                            should_shutdown = Some(handle);
+                        } else {
+                            s.connection = Some(conn);
+                            s.handle = Some(handle);
+                            s.error.clear();
                         }
                     }
-                });
-            }
-            let stdout = child.stdout.take().ok_or("missing stdout")?;
-            let mut line = String::new();
-            let read = BufReader::new(stdout).read_line(&mut line);
-            if read.is_err() || line.trim().is_empty() {
-                std::thread::sleep(Duration::from_millis(80));
-                let _ = child.kill();
-                let _ = child.wait();
-                let detail = last_stderr
-                    .lock()
-                    .ok()
-                    .map(|g| g.clone())
-                    .filter(|s| !s.is_empty());
-                if let Some(msg) = detail {
-                    return Err(format!("后台启动失败: {}", msg));
-                }
-                return Err("无法读取后台启动状态".into());
-            }
-            match serde_json::from_str(&line) {
-                Ok(value) => {
-                    let mut s = state.lock().unwrap();
-                    s.connection = Some(value);
-                    s.error.clear();
-                }
-                Err(e) => {
-                    std::thread::sleep(Duration::from_millis(80));
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let detail = last_stderr
-                        .lock()
-                        .ok()
-                        .map(|g| g.clone())
-                        .filter(|s| !s.is_empty());
-                    if let Some(msg) = detail {
-                        return Err(format!("后台启动失败: {}", msg));
+                    if let Some(h) = should_shutdown {
+                        let _ = desktop_runtime().block_on(async move {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(8), h.shutdown()).await;
+                        });
                     }
-                    return Err(format!("后台启动失败: {}", e));
                 }
-            }
-            Ok(child)
-        })();
-        match result {
-            Ok(mut child) => {
-                let exit_signal = {
-                    let mut s = state.lock().unwrap();
-                    s.child_stdin = child.stdin.take();
-                    s.child_pid = Some(child.id());
-                    let sig = Arc::clone(&s.exit_signal);
-                    if let Ok(mut exited) = sig.0.lock() {
-                        *exited = false;
+                Ok(StartOutcome::AlreadyRunning) => {
+                    if let Ok(mut s) = state.lock() {
+                        s.error = "另一个 PrismRay 后台实例正在运行".into();
                     }
-                    if s.stopping {
-                        s.child_stdin = None;
+                }
+                Ok(StartOutcome::Repaired { .. }) => {}
+                Err(err) => {
+                    eprintln!("Desktop in-process core startup failed: {err}");
+                    if let Ok(mut s) = state.lock() {
+                        s.error = format!("后台启动失败: {err}");
+                        s.connection = None;
                     }
-                    sig
-                };
-                // Event-driven blocking wait: zero periodic wakeups while child is running.
-                let _ = child.wait();
-                let stopping = {
-                    let mut s = state.lock().unwrap();
-                    s.connection = None;
-                    s.child_stdin = None;
-                    s.child_pid = None;
-                    s.stopping
-                };
-                if let Ok(mut exited) = exit_signal.0.lock() {
-                    *exited = true;
-                    exit_signal.1.notify_all();
-                }
-                if stopping {
-                    return;
                 }
             }
-            Err(e) => {
-                let mut s = state.lock().unwrap();
-                s.error = e;
-                s.connection = None;
-                if s.stopping {
-                    return;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_secs(3));
-    });
-    Ok(())
-}
-
-fn force_terminate_pid(pid: u32) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .creation_flags(0x08000000)
-            .args(["/F", "/PID", &pid.to_string()])
-            .status();
+        });
+        Ok(())
     }
 }
 
 pub fn stop(state: &State) {
-    let (pid, exit_signal) = {
-        let mut s = state.lock().unwrap();
-        s.stopping = true;
-        // Closing child stdin triggers graceful shutdown inside prismray-server.
-        drop(s.child_stdin.take());
-        (s.child_pid, Arc::clone(&s.exit_signal))
-    };
-    if let Some(pid) = pid {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut exited = exit_signal.0.lock().unwrap();
-        while !*exited {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (guard, timeout) = exit_signal.1.wait_timeout(exited, remaining).unwrap();
-            exited = guard;
-            if timeout.timed_out() {
-                break;
-            }
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(mut s) = state.lock() {
+            s.stopping = true;
+            // On Android, keep the in-process core alive when Activity exits if VPN Service is active;
+            // ProxyVpnService / system process lifecycle owns background core teardown.
         }
-        let still_running = !*exited;
-        drop(exited);
-        if still_running {
-            force_terminate_pid(pid);
+        return;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let handle = {
+            let mut s = state.lock().unwrap();
+            s.stopping = true;
+            s.connection = None;
+            s.handle.take()
+        };
+        if let Some(h) = handle {
+            let _ = desktop_runtime().block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(10), h.shutdown()).await;
+            });
         }
     }
 }
@@ -493,7 +383,7 @@ pub fn resume_backend(app: tauri::AppHandle, state: tauri::State<'_, State>) -> 
         let needs_start = {
             let mut s = state.lock().map_err(|e| e.to_string())?;
             s.stopping = false;
-            s.child_pid.is_none()
+            s.handle.is_none()
         };
         if needs_start {
             start(&app, state.inner().clone()).map_err(|e| e.to_string())?;

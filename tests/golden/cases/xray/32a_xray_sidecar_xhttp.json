@@ -1,0 +1,112 @@
+{
+  "name": "32a_xray_sidecar_xhttp",
+  "kind": "sidecar",
+  "input": {
+    "default_mark": 255,
+    "interface": "eth0",
+    "log_level": "warning",
+    "specs": [
+      {
+        "Node": {
+          "id": "n-xhttp",
+          "name": "VLESS XHTTP",
+          "protocol": "vless",
+          "address": "203.0.113.21",
+          "port": 443,
+          "uuid": "44444444-2222-3333-4444-555555555555",
+          "security": "reality",
+          "sni": "www.example.com",
+          "fingerprint": "chrome",
+          "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "short_id": "abcdef01",
+          "vless_encryption": "mlkem768x25519plus.native.600s.demo",
+          "network": "xhttp",
+          "path": "/xhttp",
+          "xhttp_mode": "auto"
+        },
+        "ListenPort": 23456
+      }
+    ]
+  },
+  "expected": {
+    "log": {
+      "loglevel": "warning"
+    },
+    "inbounds": [
+      {
+        "tag": "bridge-in-n-xhttp",
+        "port": 23456,
+        "listen": "127.0.0.1",
+        "protocol": "socks",
+        "settings": {
+          "auth": "noauth",
+          "udp": true
+        }
+      }
+    ],
+    "outbounds": [
+      {
+        "tag": "bridge-out-n-xhttp",
+        "protocol": "vless",
+        "settings": {
+          "vnext": [
+            {
+              "address": "203.0.113.21",
+              "port": 443,
+              "users": [
+                {
+                  "encryption": "mlkem768x25519plus.native.600s.demo",
+                  "flow": "",
+                  "id": "44444444-2222-3333-4444-555555555555"
+                }
+              ]
+            }
+          ]
+        },
+        "streamSettings": {
+          "network": "xhttp",
+          "security": "reality",
+          "realitySettings": {
+            "fingerprint": "chrome",
+            "serverName": "www.example.com",
+            "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "shortId": "abcdef01",
+            "spiderX": ""
+          },
+          "xhttpSettings": {
+            "mode": "auto",
+            "path": "/xhttp"
+          },
+          "sockopt": {
+            "mark": 255,
+            "interface": "eth0"
+          }
+        },
+        "mux": {
+          "enabled": false,
+          "concurrency": 8
+        }
+      },
+      {
+        "tag": "direct",
+        "protocol": "freedom"
+      },
+      {
+        "tag": "block",
+        "protocol": "blackhole"
+      }
+    ],
+    "routing": {
+      "domainStrategy": "AsIs",
+      "rules": [
+        {
+          "type": "field",
+          "inboundTag": [
+            "bridge-in-n-xhttp"
+          ],
+          "outboundTag": "bridge-out-n-xhttp"
+        }
+      ]
+    }
+  }
+}

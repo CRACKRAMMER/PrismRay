@@ -46,6 +46,27 @@ internal object RuntimeIpc {
             return cached
         }
 
+        try {
+            if (PrismRayCoreNative.isRunning()) {
+                val raw = PrismRayCoreNative.getIpcJson()
+                if (raw.isNotBlank()) {
+                    val json = JSONObject(raw)
+                    val url = json.optString("url", "").trim().trimEnd('/')
+                    val token = json.optString("token", "").trim()
+                    if (url.isNotEmpty() && token.isNotEmpty()) {
+                        val ep = Endpoint(url, token)
+                        cachedEndpoint = ep
+                        cachedFilePath = "<in-process>"
+                        cachedFileMtime = 0L
+                        cachedCheckedAtMs = now
+                        return ep
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to runtime-ipc.json on disk.
+        }
+
         val candidates = mutableListOf<File>()
         candidates.add(File(context.filesDir, "runtime-ipc.json"))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {

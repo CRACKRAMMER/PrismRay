@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use prismray_core::config::Node;
+use prismray_core::singbox::{self, CompileInput};
+use prismray_core::xray::{self, BridgeSpec};
+
+#[derive(Deserialize)]
+struct SingBoxGoldenCase {
+    name: String,
+    input: CompileInput,
+    active_tag: String,
+    included_tags: Vec<String>,
+    #[serde(default)]
+    skipped_naive: Vec<String>,
+    #[serde(default)]
+    lb_shard_targets: HashMap<String, Vec<String>>,
+    expected: Value,
+    #[serde(default)]
+    skip_singbox_check: bool,
+}
+
+#[derive(Deserialize)]
+struct XrayGoldenCase {
+    name: String,
+    kind: String,
+    input: Value,
+    expected: Value,
+}
+
+fn golden_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests/golden/cases")
+}
+
+/// Recursive structural diff reporting the exact JSON path of the first mismatch.
+fn first_json_diff(path: &str, got: &Value, want: &Value) -> Option<String> {
+    if got == want {
+        return None;
+    }
+    match (got, want) {
+        (Value::Object(gm), Value::Object(wm)) => {
+            for (k, wv) in wm {
+                match gm.get(k) {
+                    None => return Some(format!("{path}.{k}: missing in got (want {wv})")),
+                    Some(gv) => {
+                        if let Some(d) = first_json_diff(&format!("{path}.{k}"), gv, wv) {
+                            return Some(d);
+                        }
+                    }
+                }
+            }
+            for (k, gv) in gm {
+                if !wm.contains_key(k) {
+                    return Some(format!("{path}.{k}: extra in got ({gv})"));
+                }
+            }
+            None
+        }
+        (Value::Array(ga), Value::Array(wa)) => {
+            if ga.len() != wa.len() {
+                return Some(format!(
+                    "{path}: array len mismatch got {} vs want {}\ngot:  {}\nwant: {}",
+                    ga.len(),
+                    wa.len(),
+                    serde_json::to_string_pretty(got).unwrap(),
+                    serde_json::to_string_pretty(want).unwrap(),
+                ));
+            }
+            for (i, (gv, wv)) in ga.iter().zip(wa.iter()).enumerate() {
+                if let Some(d) = first_json_diff(&format!("{path}[{i}]"), gv, wv) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        _ => Some(format!("{path}: got {got} != want {want}")),
+    }
+}
+
+#[test]
+fn singbox_golden_31_cases_exact_parity() {
+    let dir = golden_dir().join("singbox");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("missing tests/golden/cases/singbox")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries.len(),
+        31,
+        "expected exactly 31 sing-box golden cases"
+    );
+
+    let singbox_bin = std::env::var("SINGBOX_TEST_BINARY")
+        .ok()
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .or_else(|| {
+            let p = "/tmp/prismray-singbox-check";
+            Path::new(p).is_file().then(|| p.to_string())
+        });
+
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+
+    for path in entries {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let case: SingBoxGoldenCase = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("failed to parse golden case {}: {e}", path.display()));
+
+        let res = singbox::compile(case.input)
+            .unwrap_or_else(|e| panic!("singbox::compile failed for {}: {e}", case.name));
+
+        assert_eq!(
+            res.active_tag, case.active_tag,
+            "active_tag mismatch for {}",
+            case.name
+        );
+
+        let mut got_tags: Vec<String> = res.included_tags.into_iter().collect();
+        got_tags.sort();
+        let mut want_tags = case.included_tags;
+        want_tags.sort();
+        assert_eq!(
+            got_tags, want_tags,
+            "included_tags mismatch for {}",
+            case.name
+        );
+
+        assert_eq!(
+            res.skipped_naive, case.skipped_naive,
+            "skipped_naive mismatch for {}",
+            case.name
+        );
+
+        let got_lb: BTreeMap<String, Vec<String>> = res.lb_shard_targets.into_iter().collect();
+        let want_lb: BTreeMap<String, Vec<String>> = case.lb_shard_targets.into_iter().collect();
+        assert_eq!(
+            got_lb, want_lb,
+            "lb_shard_targets mismatch for {}",
+            case.name
+        );
+
+        let got_json: Value = serde_json::from_slice(&res.raw).unwrap();
+        if let Some(diff) = first_json_diff("$", &got_json, &case.expected) {
+            panic!("JSON mismatch for {}:\n{diff}", case.name);
+        }
+
+        if let Some(ref sb) = singbox_bin {
+            if !case.skip_singbox_check {
+                let cfg_path = tmp_dir.path().join(format!("{}.json", case.name));
+                std::fs::write(&cfg_path, &res.raw).unwrap();
+                let out = Command::new(sb)
+                    .args(["check", "-c", cfg_path.to_str().unwrap()])
+                    .output()
+                    .expect("failed to execute sing-box check");
+                assert!(
+                    out.status.success(),
+                    "sing-box check failed for {}:\n{}",
+                    case.name,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn xray_golden_cases_exact_parity() {
+    let dir = golden_dir().join("xray");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("missing tests/golden/cases/xray")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    entries.sort();
+    assert_eq!(entries.len(), 2, "expected 2 xray golden cases");
+
+    for path in entries {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let case: XrayGoldenCase = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("failed to parse xray golden {}: {e}", path.display()));
+
+        let cfg = match case.kind.as_str() {
+            "sidecar" => {
+                let specs: Vec<BridgeSpec> =
+                    serde_json::from_value(case.input["specs"].clone()).unwrap();
+                let log_level = case.input["log_level"].as_str().unwrap_or("warning");
+                let mark = case.input["default_mark"].as_u64().unwrap_or(0) as u32;
+                let iface = case.input["interface"].as_str().unwrap_or("");
+                xray::generate_sidecar_config_with_interface(&specs, log_level, mark, iface)
+                    .unwrap()
+            }
+            "single" => {
+                let node: Node = serde_json::from_value(case.input["node"].clone()).unwrap();
+                let inbound_port = case.input["inbound_port"].as_i64().unwrap_or(10808) as i32;
+                let stats_port = case.input["stats_port"].as_i64().unwrap_or(10085) as i32;
+                xray::generate_config(&node, inbound_port, stats_port).unwrap()
+            }
+            other => panic!("unexpected xray golden kind {other:?}"),
+        };
+
+        let got_json: Value = serde_json::to_value(&cfg).unwrap();
+        if let Some(diff) = first_json_diff("$", &got_json, &case.expected) {
+            panic!("Xray JSON mismatch for {}:\n{diff}", case.name);
+        }
+    }
+}

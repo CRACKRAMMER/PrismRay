@@ -1,0 +1,1103 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::config::{ListenConfig, Node, Protocol};
+use crate::deserialize_null_default;
+use crate::ruleset::{RoutingProfile, RuleSetSpec, TailscaleConfig, TAILSCALE_ENDPOINT_TAG};
+use crate::singbox::dns::build_dns;
+use crate::singbox::inbounds::{build_inbounds, build_rule_sets};
+use crate::singbox::outbounds::{
+    build_direct_outbound, build_secondary_direct_outbounds, compile_outbound,
+    compile_wireguard_endpoint, group_auto_tag, group_tag, lb_shard_selector_tag, node_tag,
+    normalize_group_timing, validate_detour_target, validate_group_detour_target,
+    BLOCK_OUTBOUND_TAG,
+};
+use crate::singbox::route::{build_route, prune_unreferenced_rule_sets};
+use crate::singbox::system_mesh::{
+    detect_system_tailscale, detect_system_zerotier, detect_tun_exclude_interfaces,
+    SystemTailscaleInfo, SystemZeroTierInfo,
+};
+use crate::storage::{
+    canonical_failover_trigger, canonical_group_strategy, effective_group_load_balance_shards,
+    Group,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InterfaceDirectSubnet {
+    #[serde(default, alias = "Interface")]
+    pub interface: String,
+    #[serde(
+        default,
+        alias = "CIDRs",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CompileInput {
+    #[serde(
+        default,
+        alias = "Nodes",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub nodes: Vec<Node>,
+    #[serde(
+        default,
+        alias = "Groups",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub groups: Vec<Group>,
+    #[serde(
+        default,
+        alias = "Listeners",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub listeners: Vec<ListenConfig>,
+    #[serde(default, alias = "Routing")]
+    pub routing: RoutingProfile,
+    #[serde(
+        default,
+        alias = "RuleSets",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub rule_sets: Vec<RuleSetSpec>,
+    #[serde(default, alias = "ActiveNodeID")]
+    pub active_node_id: String,
+    #[serde(default, alias = "ActiveGroupID")]
+    pub active_group_id: String,
+    #[serde(default, alias = "MixedListen")]
+    pub mixed_listen: String,
+    #[serde(default, alias = "MixedPort")]
+    pub mixed_port: i32,
+    #[serde(default, alias = "DefaultInterface")]
+    pub default_interface: String,
+    #[serde(
+        default,
+        alias = "SecondaryNICSubnets",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub secondary_nic_subnets: Vec<InterfaceDirectSubnet>,
+    #[serde(default, alias = "TProxyListen")]
+    pub tproxy_listen: String,
+    #[serde(default, alias = "TProxyPort")]
+    pub tproxy_port: i32,
+    #[serde(default, alias = "RouterTUNStack")]
+    pub router_tun_stack: String,
+    #[serde(default, alias = "DNSListen")]
+    pub dns_listen: String,
+    #[serde(default, alias = "DNSPort")]
+    pub dns_port: i32,
+    #[serde(default, alias = "ClashAPIPort")]
+    pub clash_api_port: i32,
+    #[serde(default, alias = "ClashAPISecret")]
+    pub clash_api_secret: String,
+    #[serde(default, alias = "EnableTUN")]
+    pub enable_tun: bool,
+    #[serde(default, alias = "TUNStack")]
+    pub tun_stack: String,
+    #[serde(default, alias = "MultiNIC")]
+    pub multi_nic: bool,
+    #[serde(default, alias = "AndroidMode")]
+    pub android_mode: bool,
+    #[serde(default, alias = "ProtectPath")]
+    pub protect_path: String,
+    #[serde(default, alias = "AndroidNativeTun")]
+    pub android_native_tun: bool,
+    #[serde(default, alias = "AndroidTunMTU")]
+    pub android_tun_mtu: i32,
+    #[serde(default, alias = "AndroidAppSocksPort")]
+    pub android_app_socks_port: i32,
+    #[serde(default, alias = "AndroidAppSocksSecret")]
+    pub android_app_socks_secret: String,
+    #[serde(
+        default,
+        alias = "AndroidAppPackages",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub android_app_packages: Vec<String>,
+    #[serde(default, alias = "DefaultMark")]
+    pub default_mark: u32,
+    #[serde(
+        default,
+        alias = "XrayBridgePorts",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub xray_bridge_ports: HashMap<String, i32>,
+    #[serde(default, alias = "IncludeNaive")]
+    pub include_naive: bool,
+    #[serde(default, alias = "ForceRemoteRules")]
+    pub force_remote_rules: bool,
+    #[serde(default, alias = "CacheFilePath")]
+    pub cache_file_path: String,
+    #[serde(default, alias = "HighLatencyMS")]
+    pub high_latency_ms: i32,
+    #[serde(default, alias = "ProbeURL")]
+    pub probe_url: String,
+    #[serde(default, alias = "ConnectTimeoutSeconds")]
+    pub connect_timeout_seconds: i32,
+    #[serde(
+        default,
+        alias = "ResolvedNodeIPs",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub resolved_node_ips: HashMap<String, Vec<String>>,
+    #[serde(default, alias = "Tailscale")]
+    pub tailscale: Option<TailscaleConfig>,
+    #[serde(default, alias = "TailscaleStateDir")]
+    pub tailscale_state_dir: String,
+    #[serde(default, alias = "SystemTailscale")]
+    pub system_tailscale: Option<SystemTailscaleInfo>,
+    #[serde(default, alias = "SystemZeroTier")]
+    pub system_zerotier: Option<SystemZeroTierInfo>,
+    #[serde(default, alias = "TUNExcludeInterfaces")]
+    pub tun_exclude_interfaces: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompileOutput {
+    pub raw: Vec<u8>,
+    pub active_tag: String,
+    pub included_tags: HashSet<String>,
+    pub skipped_naive: Vec<String>,
+    pub lb_shard_targets: HashMap<String, Vec<String>>,
+}
+
+pub fn effective_load_balance_shards(g: &Group) -> i32 {
+    effective_group_load_balance_shards(g.load_balance_shards)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_group_outbound(
+    g: &Group,
+    tag: &str,
+    members: &[String],
+    default_member_tag: &str,
+    probe_url: &str,
+    default_auto_interval: &str,
+    global_high_latency_ms: i32,
+    android_mode: bool,
+) -> Map<String, Value> {
+    let strategy = canonical_group_strategy(&g.strategy);
+    match strategy.as_str() {
+        "urltest" => {
+            let (interval, idle_timeout, tol) = normalize_group_timing(
+                &g.interval,
+                default_auto_interval,
+                g.tolerance_ms,
+                50,
+                android_mode,
+            );
+            let mut ob = Map::new();
+            ob.insert("type".into(), json!("urltest"));
+            ob.insert("tag".into(), json!(tag));
+            ob.insert("outbounds".into(), json!(members));
+            ob.insert("url".into(), json!(probe_url));
+            ob.insert("interval".into(), json!(interval));
+            ob.insert("tolerance".into(), json!(tol));
+            ob.insert("interrupt_exist_connections".into(), json!(true));
+            if !idle_timeout.is_empty() {
+                ob.insert("idle_timeout".into(), json!(idle_timeout));
+            }
+            ob
+        }
+        "failover" => {
+            let trigger = canonical_failover_trigger(&g.failover_trigger);
+            let mut high_lat = g.high_latency_ms;
+            if high_lat <= 0 {
+                high_lat = global_high_latency_ms;
+            }
+            if high_lat <= 0 {
+                high_lat = 800;
+            }
+            let mut raw_tol = g.tolerance_ms;
+            let mut default_tol = 150;
+            if raw_tol >= high_lat {
+                raw_tol = 0;
+            }
+            if trigger == "unavailable_only" {
+                raw_tol = 65535;
+                default_tol = 65535;
+            }
+            let (interval, idle_timeout, tol) = normalize_group_timing(
+                &g.interval,
+                default_auto_interval,
+                raw_tol,
+                default_tol,
+                android_mode,
+            );
+            let mut ob = Map::new();
+            ob.insert("type".into(), json!("urltest"));
+            ob.insert("tag".into(), json!(tag));
+            ob.insert("outbounds".into(), json!(members));
+            ob.insert("url".into(), json!(probe_url));
+            ob.insert("interval".into(), json!(interval));
+            ob.insert("tolerance".into(), json!(tol));
+            ob.insert("interrupt_exist_connections".into(), json!(true));
+            if !idle_timeout.is_empty() {
+                ob.insert("idle_timeout".into(), json!(idle_timeout));
+            }
+            ob
+        }
+        "loadbalance" => {
+            let (interval, idle_timeout, tol) =
+                normalize_group_timing(&g.interval, "10m", g.tolerance_ms, 150, android_mode);
+            let mut ob = Map::new();
+            ob.insert("type".into(), json!("urltest"));
+            ob.insert("tag".into(), json!(tag));
+            ob.insert("outbounds".into(), json!(members));
+            ob.insert("url".into(), json!(probe_url));
+            ob.insert("interval".into(), json!(interval));
+            ob.insert("tolerance".into(), json!(tol));
+            ob.insert("interrupt_exist_connections".into(), json!(true));
+            if !idle_timeout.is_empty() {
+                ob.insert("idle_timeout".into(), json!(idle_timeout));
+            }
+            ob
+        }
+        _ => {
+            let mut sel = Map::new();
+            sel.insert("type".into(), json!("selector"));
+            sel.insert("tag".into(), json!(tag));
+            sel.insert("outbounds".into(), json!(members));
+            sel.insert("interrupt_exist_connections".into(), json!(true));
+            if !default_member_tag.is_empty() {
+                sel.insert("default".into(), json!(default_member_tag));
+            }
+            sel
+        }
+    }
+}
+
+pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
+    input.routing.normalize();
+    if (input.tproxy_port > 0 || !input.router_tun_stack.trim().is_empty())
+        && !input.enable_tun
+        && !input.android_mode
+    {
+        input.routing.fake_ip = false;
+    }
+    if input.mixed_port <= 0 {
+        input.mixed_port = 10808;
+    }
+    if input.clash_api_port <= 0 {
+        input.clash_api_port = 9090;
+    }
+    if input.tun_stack.is_empty() {
+        input.tun_stack = if cfg!(target_os = "linux") {
+            "mixed".into()
+        } else {
+            "gvisor".into()
+        };
+    }
+
+    let mut included_tags: HashSet<String> =
+        HashSet::from(["direct".to_string(), BLOCK_OUTBOUND_TAG.to_string()]);
+    let mut skipped_naive: Vec<String> = Vec::new();
+    let mut lb_shard_targets: HashMap<String, Vec<String>> = HashMap::new();
+
+    let node_map: HashMap<String, Node> = input
+        .nodes
+        .iter()
+        .filter(|n| !n.id.is_empty())
+        .map(|n| (n.id.clone(), n.clone()))
+        .collect();
+
+    let mut endpoints: Vec<Map<String, Value>> = Vec::new();
+    let mut block_ob = Map::new();
+    block_ob.insert("type".into(), json!("block"));
+    block_ob.insert("tag".into(), json!(BLOCK_OUTBOUND_TAG));
+    let mut outbounds: Vec<Map<String, Value>> =
+        vec![build_direct_outbound(&input.protect_path), block_ob];
+
+    let connect_timeout_sec = if (2..=30).contains(&input.connect_timeout_seconds) {
+        input.connect_timeout_seconds
+    } else {
+        5
+    };
+    let connect_timeout_str = format!("{connect_timeout_sec}s");
+    let probe_url = if input.probe_url.trim().is_empty() {
+        "https://www.gstatic.com/generate_204".to_string()
+    } else {
+        input.probe_url.trim().to_string()
+    };
+
+    let mut selectable_tags: Vec<String> = Vec::new();
+    for n in &input.nodes {
+        if n.id.is_empty() {
+            continue;
+        }
+        if n.protocol == Protocol::Naive && !input.include_naive {
+            skipped_naive.push(n.id.clone());
+            continue;
+        }
+        let tag = node_tag(&n.id);
+        if n.requires_xray() {
+            let bridge_port = input.xray_bridge_ports.get(&n.id).copied().unwrap_or(0);
+            if bridge_port <= 0 {
+                return Err(format!(
+                    "missing Xray coprocessor loopback port for node {:?}",
+                    n.id
+                ));
+            }
+            let mut ob = Map::new();
+            ob.insert("type".into(), json!("socks"));
+            ob.insert("tag".into(), json!(tag));
+            ob.insert("server".into(), json!("127.0.0.1"));
+            ob.insert("server_port".into(), json!(bridge_port));
+            ob.insert("version".into(), json!("5"));
+            ob.insert("connect_timeout".into(), json!(connect_timeout_str));
+            ob.insert("inet4_bind_address".into(), json!("127.0.0.1"));
+            outbounds.push(ob);
+            included_tags.insert(tag.clone());
+            selectable_tags.push(tag);
+            continue;
+        }
+        if n.protocol == Protocol::WireGuard {
+            let ep =
+                compile_wireguard_endpoint(n, &tag, &input.protect_path, &connect_timeout_str)?;
+            endpoints.push(ep);
+            included_tags.insert(tag.clone());
+            selectable_tags.push(tag);
+            continue;
+        }
+        let ob = compile_outbound(
+            n,
+            &tag,
+            &input.protect_path,
+            input.android_mode,
+            &connect_timeout_str,
+        )?;
+        outbounds.push(ob);
+        included_tags.insert(tag.clone());
+        selectable_tags.push(tag);
+    }
+
+    let group_map: HashMap<String, Group> = input
+        .groups
+        .iter()
+        .filter(|g| !g.id.is_empty())
+        .map(|g| (g.id.clone(), g.clone()))
+        .collect();
+    let default_auto_interval = if input.android_mode { "5m" } else { "3m" };
+
+    let mut group_tag_map: HashSet<String> = HashSet::new();
+    // Track indices into `outbounds` for mutation during group detour scoping.
+    let mut group_ob_idx: HashMap<String, usize> = HashMap::new();
+    let mut group_auto_idx: HashMap<String, usize> = HashMap::new();
+    let mut lb_shards: HashMap<String, Vec<String>> = HashMap::new();
+
+    for g in &input.groups {
+        let members: Vec<String> = g
+            .node_ids
+            .iter()
+            .map(|id| node_tag(id))
+            .filter(|t| included_tags.contains(t))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let gtag = group_tag(&g.id);
+        let def_tag = if !g.selected_node_id.is_empty()
+            && included_tags.contains(&node_tag(&g.selected_node_id))
+        {
+            node_tag(&g.selected_node_id)
+        } else {
+            String::new()
+        };
+        let strat = canonical_group_strategy(&g.strategy);
+        if strat == "urltest" || strat == "failover" {
+            let auto_tag = group_auto_tag(&g.id);
+            let auto_ob = build_group_outbound(
+                g,
+                &auto_tag,
+                &members,
+                "",
+                &probe_url,
+                default_auto_interval,
+                input.high_latency_ms,
+                input.android_mode,
+            );
+            let a_idx = outbounds.len();
+            outbounds.push(auto_ob);
+            group_auto_idx.insert(g.id.clone(), a_idx);
+            included_tags.insert(auto_tag.clone());
+
+            let mut sel_members = Vec::with_capacity(members.len() + 1);
+            sel_members.push(auto_tag.clone());
+            sel_members.extend(members.iter().cloned());
+            let mut sel_def = auto_tag;
+            if (g.manual_pin || g.priority_rule.trim().eq_ignore_ascii_case("speed_first"))
+                && !def_tag.is_empty()
+                && members.iter().any(|m| m == &def_tag)
+            {
+                sel_def = def_tag;
+            }
+            let mut sel_ob = Map::new();
+            sel_ob.insert("type".into(), json!("selector"));
+            sel_ob.insert("tag".into(), json!(gtag));
+            sel_ob.insert("outbounds".into(), json!(sel_members));
+            sel_ob.insert("default".into(), json!(sel_def));
+            sel_ob.insert("interrupt_exist_connections".into(), json!(true));
+            let s_idx = outbounds.len();
+            outbounds.push(sel_ob);
+            group_ob_idx.insert(g.id.clone(), s_idx);
+            included_tags.insert(gtag.clone());
+            group_tag_map.insert(gtag);
+            continue;
+        }
+
+        let gob = build_group_outbound(
+            g,
+            &gtag,
+            &members,
+            &def_tag,
+            &probe_url,
+            default_auto_interval,
+            input.high_latency_ms,
+            input.android_mode,
+        );
+        let g_idx = outbounds.len();
+        outbounds.push(gob);
+        group_ob_idx.insert(g.id.clone(), g_idx);
+        included_tags.insert(gtag.clone());
+        group_tag_map.insert(gtag.clone());
+
+        if strat == "loadbalance" {
+            let mut healthy: Vec<String> = Vec::new();
+            for id in &g.node_ids {
+                let tag = node_tag(id);
+                if !included_tags.contains(&tag) {
+                    continue;
+                }
+                if node_map.get(id).is_some_and(|n| n.latency >= 0) {
+                    healthy.push(tag);
+                }
+            }
+            if healthy.is_empty() {
+                healthy.extend(members.iter().cloned());
+            }
+            let shard_limit = effective_load_balance_shards(g) as usize;
+            if healthy.len() > shard_limit {
+                healthy.truncate(shard_limit);
+            }
+            if healthy.len() > 1 {
+                lb_shards.insert(gtag, healthy);
+            }
+        }
+    }
+
+    // Wire standalone chained proxy detour references on sing-box native outbounds & WireGuard endpoints.
+    let resolve_relay_tag = |detour_id: &str, included: &HashSet<String>| -> String {
+        let gtag = group_tag(detour_id);
+        if included.contains(&gtag) {
+            return gtag;
+        }
+        let ntag = node_tag(detour_id);
+        if included.contains(&ntag) {
+            return ntag;
+        }
+        String::new()
+    };
+
+    for n in &input.nodes {
+        if n.id.is_empty() || n.requires_xray() {
+            continue;
+        }
+        let detour_id = n.detour_id.trim();
+        if detour_id.is_empty() {
+            continue;
+        }
+        if validate_detour_target(&n.id, detour_id, &input.nodes, &input.groups).is_err() {
+            continue;
+        }
+        let relay_tag = resolve_relay_tag(detour_id, &included_tags);
+        if relay_tag.is_empty() {
+            continue;
+        }
+        let ntag = node_tag(&n.id);
+        if let Some(ob) = outbounds
+            .iter_mut()
+            .find(|o| o.get("tag").and_then(Value::as_str) == Some(ntag.as_str()))
+        {
+            ob.insert("detour".into(), json!(relay_tag));
+            ob.remove("protect_path");
+        } else if let Some(ep) = endpoints
+            .iter_mut()
+            .find(|e| e.get("tag").and_then(Value::as_str) == Some(ntag.as_str()))
+        {
+            ep.insert("detour".into(), json!(relay_tag));
+            ep.remove("protect_path");
+        }
+    }
+
+    // Synthesize scoped chained clones for policy groups defining Group.DetourID.
+    struct ScopedCtx<'a> {
+        node_map: &'a HashMap<String, Node>,
+        group_map: &'a HashMap<String, Group>,
+        outbounds: &'a mut Vec<Map<String, Value>>,
+        endpoints: &'a mut Vec<Map<String, Value>>,
+        included_tags: &'a mut HashSet<String>,
+        scoped_cache: HashMap<String, String>,
+        probe_url: &'a str,
+        default_auto_interval: &'a str,
+        high_latency_ms: i32,
+        android_mode: bool,
+        connect_timeout_str: &'a str,
+    }
+
+    impl<'a> ScopedCtx<'a> {
+        fn ensure_scoped_target(
+            &mut self,
+            target_id: &str,
+            scope: &str,
+            terminal_detour_tag: &str,
+            depth: usize,
+        ) -> String {
+            const MAX_DEPTH: usize = 8;
+            let target_id = target_id.trim();
+            if target_id.is_empty() || depth > MAX_DEPTH {
+                return String::new();
+            }
+            let cache_key = format!("{target_id}|{scope}|{terminal_detour_tag}");
+            if let Some(existing) = self.scoped_cache.get(&cache_key) {
+                return existing.clone();
+            }
+
+            if let Some(sub_g) = self.group_map.get(target_id).cloned() {
+                let scoped_group_tag = format!("{}{scope}", group_tag(&sub_g.id));
+                self.scoped_cache
+                    .insert(cache_key.clone(), scoped_group_tag.clone());
+                let mut eff_terminal = terminal_detour_tag.to_string();
+                let sub_detour = sub_g.detour_id.trim();
+                if !sub_detour.is_empty() {
+                    let chained = self.ensure_scoped_target(
+                        sub_detour,
+                        scope,
+                        terminal_detour_tag,
+                        depth + 1,
+                    );
+                    if !chained.is_empty() {
+                        eff_terminal = chained;
+                    }
+                }
+                let mut scoped_members = Vec::new();
+                let mut scoped_default = String::new();
+                for mid in &sub_g.node_ids {
+                    let mtag = self.ensure_scoped_target(mid, scope, &eff_terminal, depth + 1);
+                    if !mtag.is_empty() {
+                        if sub_g.selected_node_id == *mid {
+                            scoped_default = mtag.clone();
+                        }
+                        scoped_members.push(mtag);
+                    }
+                }
+                if scoped_members.is_empty() {
+                    self.scoped_cache.remove(&cache_key);
+                    return String::new();
+                }
+                let sub_ob = build_group_outbound(
+                    &sub_g,
+                    &scoped_group_tag,
+                    &scoped_members,
+                    &scoped_default,
+                    self.probe_url,
+                    self.default_auto_interval,
+                    self.high_latency_ms,
+                    self.android_mode,
+                );
+                self.outbounds.push(sub_ob);
+                self.included_tags.insert(scoped_group_tag.clone());
+                return scoped_group_tag;
+            }
+
+            let Some(n) = self.node_map.get(target_id).cloned() else {
+                return String::new();
+            };
+            let base_tag = node_tag(&n.id);
+            if !self.included_tags.contains(&base_tag) {
+                return String::new();
+            }
+            if n.requires_xray() {
+                return base_tag;
+            }
+            let scoped_tag = format!("{base_tag}{scope}");
+            self.scoped_cache
+                .insert(cache_key.clone(), scoped_tag.clone());
+
+            let mut detour_for_clone = terminal_detour_tag.to_string();
+            let n_detour = n.detour_id.trim();
+            if !n_detour.is_empty() {
+                let chained =
+                    self.ensure_scoped_target(n_detour, scope, terminal_detour_tag, depth + 1);
+                if !chained.is_empty() {
+                    detour_for_clone = chained;
+                }
+            }
+
+            if n.protocol == Protocol::WireGuard {
+                let Ok(mut ep) =
+                    compile_wireguard_endpoint(&n, &scoped_tag, "", self.connect_timeout_str)
+                else {
+                    self.scoped_cache.remove(&cache_key);
+                    return base_tag;
+                };
+                ep.insert("detour".into(), json!(detour_for_clone));
+                ep.remove("protect_path");
+                self.endpoints.push(ep);
+                self.included_tags.insert(scoped_tag.clone());
+                return scoped_tag;
+            }
+
+            let Ok(mut ob) = compile_outbound(
+                &n,
+                &scoped_tag,
+                "",
+                self.android_mode,
+                self.connect_timeout_str,
+            ) else {
+                self.scoped_cache.remove(&cache_key);
+                return base_tag;
+            };
+            ob.insert("detour".into(), json!(detour_for_clone));
+            ob.remove("protect_path");
+            self.outbounds.push(ob);
+            self.included_tags.insert(scoped_tag.clone());
+            scoped_tag
+        }
+    }
+
+    {
+        let mut sctx = ScopedCtx {
+            node_map: &node_map,
+            group_map: &group_map,
+            outbounds: &mut outbounds,
+            endpoints: &mut endpoints,
+            included_tags: &mut included_tags,
+            scoped_cache: HashMap::new(),
+            probe_url: &probe_url,
+            default_auto_interval,
+            high_latency_ms: input.high_latency_ms,
+            android_mode: input.android_mode,
+            connect_timeout_str: &connect_timeout_str,
+        };
+
+        for g in &input.groups {
+            let g_detour = g.detour_id.trim();
+            if g_detour.is_empty() {
+                continue;
+            }
+            let Some(&g_idx) = group_ob_idx.get(&g.id) else {
+                continue;
+            };
+            if validate_group_detour_target(&g.id, g_detour, &input.nodes, &input.groups).is_err() {
+                continue;
+            }
+            let relay_tag = resolve_relay_tag(g_detour, sctx.included_tags);
+            if relay_tag.is_empty() {
+                continue;
+            }
+            let scope = format!("--via-{}", g.id);
+            let mut scoped_members = Vec::new();
+            let mut scoped_by_member_id: HashMap<String, String> = HashMap::new();
+            for mid in &g.node_ids {
+                let mtag = sctx.ensure_scoped_target(mid, &scope, &relay_tag, 1);
+                if !mtag.is_empty() {
+                    scoped_members.push(mtag.clone());
+                    scoped_by_member_id.insert(mid.clone(), mtag);
+                }
+            }
+            if scoped_members.is_empty() {
+                continue;
+            }
+            if let Some(&a_idx) = group_auto_idx.get(&g.id) {
+                let auto_tag = group_auto_tag(&g.id);
+                sctx.outbounds[a_idx].insert("outbounds".into(), json!(scoped_members));
+                let mut sel_members = Vec::with_capacity(scoped_members.len() + 1);
+                sel_members.push(auto_tag.clone());
+                sel_members.extend(scoped_members.iter().cloned());
+                sctx.outbounds[g_idx].insert("outbounds".into(), json!(sel_members));
+                if (g.manual_pin || g.priority_rule.trim().eq_ignore_ascii_case("speed_first"))
+                    && !g.selected_node_id.is_empty()
+                {
+                    if let Some(def_scoped) = scoped_by_member_id.get(&g.selected_node_id) {
+                        sctx.outbounds[g_idx].insert("default".into(), json!(def_scoped));
+                    } else {
+                        sctx.outbounds[g_idx].insert("default".into(), json!(auto_tag));
+                    }
+                } else {
+                    sctx.outbounds[g_idx].insert("default".into(), json!(auto_tag));
+                }
+            } else {
+                sctx.outbounds[g_idx].insert("outbounds".into(), json!(scoped_members));
+                if !g.selected_node_id.is_empty() {
+                    if let Some(def_scoped) = scoped_by_member_id.get(&g.selected_node_id) {
+                        sctx.outbounds[g_idx].insert("default".into(), json!(def_scoped));
+                    }
+                }
+            }
+            let gtag = group_tag(&g.id);
+            if let std::collections::hash_map::Entry::Occupied(mut e) = lb_shards.entry(gtag) {
+                let mut remapped = Vec::new();
+                for id in &g.node_ids {
+                    if let Some(st) = scoped_by_member_id.get(id) {
+                        if node_map.get(id).is_some_and(|n| n.latency >= 0) {
+                            remapped.push(st.clone());
+                        }
+                    }
+                }
+                if remapped.is_empty() {
+                    remapped.extend(scoped_members.iter().cloned());
+                }
+                let shard_limit = effective_load_balance_shards(g) as usize;
+                if remapped.len() > shard_limit {
+                    remapped.truncate(shard_limit);
+                }
+                if remapped.len() > 1 {
+                    e.insert(remapped);
+                }
+            }
+        }
+    }
+
+    // Wrap every active load-balance shard in its own selector (<tag> -> [memberTag, block-out])
+    for g in &input.groups {
+        let gtag = group_tag(&g.id);
+        let Some(orig_members) = lb_shards.get(&gtag).cloned() else {
+            continue;
+        };
+        if orig_members.len() <= 1 {
+            continue;
+        }
+        let mut wrapped = Vec::with_capacity(orig_members.len());
+        for (i, member_tag) in orig_members.iter().enumerate() {
+            let shard_sel_tag = lb_shard_selector_tag(&g.id, i);
+            let mut sel = Map::new();
+            sel.insert("type".into(), json!("selector"));
+            sel.insert("tag".into(), json!(shard_sel_tag));
+            sel.insert("outbounds".into(), json!([member_tag, BLOCK_OUTBOUND_TAG]));
+            sel.insert("default".into(), json!(member_tag));
+            sel.insert("interrupt_exist_connections".into(), json!(true));
+            outbounds.push(sel);
+            included_tags.insert(shard_sel_tag.clone());
+            wrapped.push(shard_sel_tag);
+        }
+        lb_shards.insert(gtag, wrapped);
+        lb_shard_targets.insert(g.id.clone(), orig_members);
+    }
+
+    // Mount built-in parallel Tailscale / Headscale mesh endpoint when enabled.
+    if let Some(ts_in) = input.tailscale.as_ref().filter(|t| t.enabled) {
+        let mut ts_cfg = ts_in.clone();
+        ts_cfg.normalize();
+        let mut ep = Map::new();
+        ep.insert("type".into(), json!("tailscale"));
+        ep.insert("tag".into(), json!(TAILSCALE_ENDPOINT_TAG));
+        ep.insert("hostname".into(), json!(ts_cfg.hostname));
+        ep.insert("accept_routes".into(), json!(ts_cfg.accept_routes));
+        ep.insert("udp_timeout".into(), json!(ts_cfg.udp_timeout));
+        let state_dir = input.tailscale_state_dir.trim();
+        if !state_dir.is_empty() {
+            ep.insert("state_directory".into(), json!(state_dir));
+        }
+        if !ts_cfg.auth_key.is_empty() {
+            ep.insert("auth_key".into(), json!(ts_cfg.auth_key));
+        }
+        if !ts_cfg.control_url.is_empty() {
+            ep.insert("control_url".into(), json!(ts_cfg.control_url));
+        }
+        if ts_cfg.ephemeral {
+            ep.insert("ephemeral".into(), json!(true));
+        }
+        if !ts_cfg.exit_node.is_empty() {
+            ep.insert("exit_node".into(), json!(ts_cfg.exit_node));
+            if ts_cfg.exit_node_allow_lan {
+                ep.insert("exit_node_allow_lan_access".into(), json!(true));
+            }
+        }
+        if !ts_cfg.advertise_routes.is_empty() {
+            ep.insert("advertise_routes".into(), json!(ts_cfg.advertise_routes));
+        }
+        if ts_cfg.advertise_exit_node {
+            ep.insert("advertise_exit_node".into(), json!(true));
+        }
+        let mut detour_tag = String::new();
+        if !ts_cfg.detour_id.is_empty() {
+            let resolved = resolve_relay_tag(&ts_cfg.detour_id, &included_tags);
+            if !resolved.is_empty() && resolved != "direct" {
+                detour_tag = resolved;
+            }
+        }
+        if !detour_tag.is_empty() {
+            ep.insert("detour".into(), json!(detour_tag));
+            if input.routing.mode != "direct" && detour_tag != "proxy" {
+                ep.insert("domain_resolver".into(), json!("remote-dns"));
+            } else {
+                ep.insert("domain_resolver".into(), json!("local-dns"));
+            }
+        } else if !input.protect_path.is_empty() {
+            ep.insert("protect_path".into(), json!(input.protect_path));
+        }
+        endpoints.push(ep);
+        included_tags.insert(TAILSCALE_ENDPOINT_TAG.to_string());
+    }
+
+    // Determine top-level "proxy" selector members and default.
+    let mut proxy_members: Vec<String> = Vec::new();
+    for g in &input.groups {
+        let gtag = group_tag(&g.id);
+        if group_tag_map.contains(&gtag) {
+            proxy_members.push(gtag);
+        }
+    }
+    proxy_members.extend(selectable_tags);
+    let has_proxy_targets = !proxy_members.is_empty();
+    let outage_pol = input.routing.effective_outage_policy();
+    if outage_pol == "kill_switch" {
+        proxy_members.push(BLOCK_OUTBOUND_TAG.into());
+    } else if !has_proxy_targets {
+        proxy_members = vec!["direct".into()];
+    } else if outage_pol == "direct_fallback" {
+        proxy_members.push("direct".into());
+    }
+
+    let mut default_proxy = proxy_members[0].clone();
+    if !input.active_group_id.is_empty()
+        && included_tags.contains(&group_tag(&input.active_group_id))
+    {
+        default_proxy = group_tag(&input.active_group_id);
+    } else if !input.active_node_id.is_empty()
+        && included_tags.contains(&node_tag(&input.active_node_id))
+    {
+        default_proxy = node_tag(&input.active_node_id);
+    } else if !has_proxy_targets && outage_pol == "kill_switch" {
+        default_proxy = BLOCK_OUTBOUND_TAG.into();
+    }
+    let active_tag = default_proxy.clone();
+
+    {
+        let mut sel = Map::new();
+        sel.insert("type".into(), json!("selector"));
+        sel.insert("tag".into(), json!("proxy"));
+        sel.insert("outbounds".into(), json!(proxy_members));
+        sel.insert("default".into(), json!(default_proxy));
+        sel.insert("interrupt_exist_connections".into(), json!(true));
+        outbounds.push(sel);
+        included_tags.insert("proxy".into());
+    }
+
+    // Build listener-specific selectors when ListenConfig binds TargetOutbound, TargetGroupID, or NodeIDs.
+    let mut listener_targets: HashMap<String, String> = HashMap::new();
+    for l in &input.listeners {
+        if !l.enabled || !(1..=65535).contains(&l.port) {
+            continue;
+        }
+        if l.target_outbound.trim().eq_ignore_ascii_case("direct") {
+            listener_targets.insert(l.id.clone(), "direct".into());
+            continue;
+        }
+        if !l.target_group_id.is_empty() && included_tags.contains(&group_tag(&l.target_group_id)) {
+            listener_targets.insert(l.id.clone(), group_tag(&l.target_group_id));
+            continue;
+        }
+        let valid: Vec<String> = l
+            .node_ids
+            .iter()
+            .map(|id| node_tag(id))
+            .filter(|t| included_tags.contains(t))
+            .collect();
+        if valid.len() == 1 {
+            listener_targets.insert(l.id.clone(), valid[0].clone());
+        } else if valid.len() > 1 {
+            let ltag = format!("listener-{}", l.id);
+            let mut lob = Map::new();
+            lob.insert("type".into(), json!("urltest"));
+            lob.insert("tag".into(), json!(ltag));
+            lob.insert("outbounds".into(), json!(valid));
+            lob.insert("url".into(), json!(probe_url));
+            lob.insert("interval".into(), json!(default_auto_interval));
+            lob.insert("tolerance".into(), json!(100));
+            lob.insert("interrupt_exist_connections".into(), json!(true));
+            outbounds.push(lob);
+            listener_targets.insert(l.id.clone(), ltag.clone());
+            included_tags.insert(ltag);
+        } else {
+            listener_targets.insert(l.id.clone(), "proxy".into());
+        }
+    }
+
+    let mut name_to_tag: HashMap<String, String> = HashMap::new();
+    for n in &input.nodes {
+        if n.id.is_empty() {
+            continue;
+        }
+        let tag = node_tag(&n.id);
+        if !included_tags.contains(&tag) {
+            continue;
+        }
+        let k1 = n.name.trim().to_ascii_lowercase();
+        if !k1.is_empty() {
+            name_to_tag.insert(k1, tag.clone());
+        }
+        let k2 = n.display_name().trim().to_ascii_lowercase();
+        if !k2.is_empty() {
+            name_to_tag.insert(k2, tag);
+        }
+    }
+    for g in &input.groups {
+        let gtag = group_tag(&g.id);
+        if !included_tags.contains(&gtag) {
+            continue;
+        }
+        let key = g.name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            name_to_tag.insert(key, gtag);
+        }
+    }
+
+    let compiled_rule_sets = build_rule_sets(&input.rule_sets, input.force_remote_rules);
+    let rule_set_tags: HashSet<String> = compiled_rule_sets
+        .iter()
+        .filter_map(|rs| rs.get("tag").and_then(Value::as_str).map(String::from))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut sys_ts = SystemTailscaleInfo::default();
+    let built_in_ts = input.tailscale.as_ref().is_some_and(|t| t.enabled);
+    if !input.android_mode && !built_in_ts && input.routing.bypass_system_tailscale_enabled() {
+        sys_ts = match &input.system_tailscale {
+            Some(s) => s.clone(),
+            None => detect_system_tailscale(),
+        };
+        if sys_ts.detected && !sys_ts.interface.is_empty() {
+            let mut ob = Map::new();
+            ob.insert("type".into(), json!("direct"));
+            ob.insert("tag".into(), json!("system-tailscale-direct"));
+            ob.insert("bind_interface".into(), json!(sys_ts.interface));
+            outbounds.push(ob);
+            included_tags.insert("system-tailscale-direct".into());
+        }
+    }
+
+    let sys_zt = if !input.android_mode {
+        match &input.system_zerotier {
+            Some(z) => z.clone(),
+            None => detect_system_zerotier(),
+        }
+    } else {
+        SystemZeroTierInfo::default()
+    };
+
+    let tun_exclude_ifaces = if input.enable_tun && !input.android_mode && cfg!(target_os = "linux")
+    {
+        match &input.tun_exclude_interfaces {
+            Some(v) => v.clone(),
+            None => detect_tun_exclude_interfaces(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let inbounds = build_inbounds(&input, &sys_ts, &sys_zt, &tun_exclude_ifaces);
+    let secondary_direct_rules = build_secondary_direct_outbounds(
+        &input,
+        &sys_ts.interface,
+        &mut outbounds,
+        &mut included_tags,
+    );
+
+    let router_dns_active = !input.android_mode && (1..=65535).contains(&input.dns_port);
+    let dns_obj = build_dns(
+        &input.routing,
+        &input.nodes,
+        &rule_set_tags,
+        &input.protect_path,
+        input.tailscale.as_ref(),
+        input.android_mode,
+        router_dns_active,
+        &sys_ts,
+    );
+    let mut route_obj = build_route(
+        &input.routing,
+        &input,
+        &input.listeners,
+        &listener_targets,
+        compiled_rule_sets,
+        &rule_set_tags,
+        &included_tags,
+        &name_to_tag,
+        &lb_shards,
+        &active_tag,
+        &sys_ts,
+        &sys_zt,
+        secondary_direct_rules,
+    );
+    prune_unreferenced_rule_sets(&dns_obj, &mut route_obj);
+
+    let clash_mode = match input.routing.mode.as_str() {
+        "global" => "Global",
+        "direct" => "Direct",
+        _ => "Rule",
+    };
+
+    let mut exp_obj = Map::new();
+    exp_obj.insert(
+        "clash_api".into(),
+        json!({
+            "external_controller": format!("127.0.0.1:{}", input.clash_api_port),
+            "secret": input.clash_api_secret,
+            "default_mode": clash_mode,
+            "access_control_allow_private_network": true,
+        }),
+    );
+    if input.routing.fake_ip && input.routing.mode != "direct" {
+        let mut cache_cfg = Map::new();
+        cache_cfg.insert("enabled".into(), json!(true));
+        cache_cfg.insert("store_fakeip".into(), json!(true));
+        let cp = input.cache_file_path.trim();
+        if !cp.is_empty() {
+            cache_cfg.insert("path".into(), json!(cp));
+        }
+        exp_obj.insert("cache_file".into(), Value::Object(cache_cfg));
+    }
+
+    let mut doc = Map::new();
+    doc.insert(
+        "log".into(),
+        json!({
+            "level": input.routing.log_level,
+            "timestamp": true,
+        }),
+    );
+    doc.insert("dns".into(), Value::Object(dns_obj));
+    doc.insert(
+        "inbounds".into(),
+        Value::Array(inbounds.into_iter().map(Value::Object).collect()),
+    );
+    doc.insert(
+        "outbounds".into(),
+        Value::Array(outbounds.into_iter().map(Value::Object).collect()),
+    );
+    doc.insert("route".into(), Value::Object(route_obj));
+    doc.insert("experimental".into(), Value::Object(exp_obj));
+    if !endpoints.is_empty() {
+        doc.insert(
+            "endpoints".into(),
+            Value::Array(endpoints.into_iter().map(Value::Object).collect()),
+        );
+    }
+
+    let raw = serde_json::to_vec_pretty(&Value::Object(doc))
+        .map_err(|e| format!("json serialize error: {e}"))?;
+    Ok(CompileOutput {
+        raw,
+        active_tag,
+        included_tags,
+        skipped_naive,
+        lb_shard_targets,
+    })
+}

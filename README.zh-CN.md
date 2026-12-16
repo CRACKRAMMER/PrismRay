@@ -85,7 +85,7 @@
 | **Windows (x64)** | Full 版 & Lite 版：`.exe`（NSIS 安装器）与 `.msi`（WiX） | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
 | **macOS (ARM64)** | Full 版 & Lite 版：`.dmg`（Apple Silicon，macOS 12+） | [Homebrew Tap](#macos-homebrew-tap) / [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
 | **无桌面 Linux / 路由器** | `x64` & `arm64` `.tar.gz`（内置 Go 后端 + Web 控制台） | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
-| **Android (ARM64)** | `.apk`（内置 `libprismray.so` / `libsingbox.so` / `libxray.so` 全流量 TUN） | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
+| **Android (ARM64)** | `.apk`（Rust 控制面内嵌于 `libfrontend_lib.so` + `libsingbox.so` / `libxray.so` / `libhev-socks5-tunnel.so` 全流量 TUN） | [GitHub Releases](https://github.com/CRACKRAMMER/PrismRay/releases) |
 
 > 下载后请使用 Release 附带的 `SHA256SUMS.txt` 校验文件完整性（`sha256sum -c SHA256SUMS.txt`）。
 

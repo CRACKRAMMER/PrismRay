@@ -1,0 +1,580 @@
+{
+  "name": "18_mode_rule_blacklist_not_cn",
+  "input": {
+    "Nodes": [
+      {
+        "id": "n-trojan",
+        "name": "Trojan Edge",
+        "protocol": "trojan",
+        "address": "198.51.100.20",
+        "port": 443,
+        "password": "trojan-secret-password",
+        "security": "tls",
+        "sni": "edge.example.invalid",
+        "alpn": [
+          "h2",
+          "http/1.1"
+        ],
+        "network": "tcp"
+      }
+    ],
+    "Groups": null,
+    "Listeners": null,
+    "Routing": {
+      "mode": "rule",
+      "rule_strategy": "blacklist",
+      "blacklist_rule_set": "not_cn",
+      "custom_final_outbound": "direct",
+      "block_ads": true,
+      "bypass_lan": true,
+      "bypass_cn": true,
+      "bypass_system_tailscale": true,
+      "disable_ipv6": true,
+      "pre_resolve_ipv4": false,
+      "local_dns": "223.5.5.5",
+      "remote_dns": "https://1.1.1.1/dns-query",
+      "domain_strategy": "prefer_ipv4",
+      "hijack_dns": true,
+      "fake_ip": false,
+      "fake_ip_v4_range": "198.18.0.0/15",
+      "fake_ip_v6_range": "fc00::/18",
+      "kill_switch": true,
+      "outage_policy": "kill_switch",
+      "webrtc_mode": "block",
+      "log_level": "info",
+      "per_app_mode": "all",
+      "custom_rules_enabled": true,
+      "custom_rules": []
+    },
+    "RuleSets": [
+      {
+        "id": "builtin-geosite-cn",
+        "tag": "geosite-cn",
+        "format": "binary",
+        "source_type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+        "local_path": "",
+        "update_interval": "24h",
+        "enabled": true,
+        "synced": false,
+        "size_bytes": 0
+      },
+      {
+        "id": "builtin-geoip-cn",
+        "tag": "geoip-cn",
+        "format": "binary",
+        "source_type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+        "local_path": "",
+        "update_interval": "24h",
+        "enabled": true,
+        "synced": false,
+        "size_bytes": 0
+      },
+      {
+        "id": "builtin-geosite-not-cn",
+        "tag": "geosite-geolocation-!cn",
+        "format": "binary",
+        "source_type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
+        "local_path": "",
+        "update_interval": "24h",
+        "enabled": true,
+        "synced": false,
+        "size_bytes": 0
+      },
+      {
+        "id": "builtin-geosite-gfw",
+        "tag": "geosite-gfw",
+        "format": "binary",
+        "source_type": "remote",
+        "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs",
+        "local_path": "",
+        "update_interval": "24h",
+        "enabled": true,
+        "synced": false,
+        "size_bytes": 0
+      },
+      {
+        "id": "builtin-geosite-ads",
+        "tag": "geosite-category-ads-all",
+        "format": "binary",
+        "source_type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+        "local_path": "",
+        "update_interval": "24h",
+        "enabled": true,
+        "synced": false,
+        "size_bytes": 0
+      }
+    ],
+    "ActiveNodeID": "n-trojan",
+    "ActiveGroupID": "",
+    "MixedListen": "127.0.0.1",
+    "MixedPort": 10808,
+    "DefaultInterface": "",
+    "SecondaryNICSubnets": null,
+    "TProxyListen": "",
+    "TProxyPort": 0,
+    "RouterTUNStack": "",
+    "DNSListen": "",
+    "DNSPort": 0,
+    "ClashAPIPort": 9090,
+    "ClashAPISecret": "golden-clash-secret",
+    "EnableTUN": false,
+    "TUNStack": "",
+    "MultiNIC": false,
+    "AndroidMode": false,
+    "ProtectPath": "",
+    "AndroidNativeTun": false,
+    "AndroidTunMTU": 0,
+    "AndroidAppSocksPort": 0,
+    "AndroidAppSocksSecret": "",
+    "AndroidAppPackages": null,
+    "DefaultMark": 0,
+    "XrayBridgePorts": null,
+    "IncludeNaive": false,
+    "ForceRemoteRules": true,
+    "CacheFilePath": "/tmp/golden-cache.db",
+    "HighLatencyMS": 0,
+    "ProbeURL": "",
+    "ConnectTimeoutSeconds": 0,
+    "ResolvedNodeIPs": null,
+    "Tailscale": null,
+    "TailscaleStateDir": "",
+    "SystemTailscale": {
+      "detected": false,
+      "magic_dns_active": false
+    },
+    "SystemZeroTier": {
+      "detected": false
+    },
+    "TUNExcludeInterfaces": []
+  },
+  "active_tag": "node-n-trojan",
+  "included_tags": [
+    "block-out",
+    "direct",
+    "node-n-trojan",
+    "proxy"
+  ],
+  "expected": {
+    "dns": {
+      "final": "local-dns",
+      "rules": [
+        {
+          "action": "predefined",
+          "domain_suffix": [
+            "invalid"
+          ],
+          "rcode": "NXDOMAIN"
+        },
+        {
+          "action": "predefined",
+          "query_type": [
+            "AAAA",
+            "HTTPS"
+          ],
+          "rcode": "NOERROR"
+        },
+        {
+          "clash_mode": "Direct",
+          "server": "local-dns"
+        },
+        {
+          "action": "predefined",
+          "domain_keyword": [
+            "stun."
+          ],
+          "rcode": "NOERROR"
+        },
+        {
+          "action": "predefined",
+          "domain_regex": [
+            "(^|\\.)turn\\."
+          ],
+          "rcode": "NOERROR"
+        },
+        {
+          "domain": [
+            "localhost"
+          ],
+          "server": "local-dns"
+        },
+        {
+          "domain_suffix": [
+            ".arpa",
+            ".home.arpa",
+            ".lan",
+            ".local",
+            ".ts.net",
+            "captive.apple.com",
+            "connectivity-check.ubuntu.com",
+            "msftconnecttest.com",
+            "msftncsi.com",
+            "networkcheck.kde.org",
+            "nmcheck.gnome.org",
+            "ping.archlinux.org",
+            "pool.ntp.org",
+            "time.apple.com",
+            "time.windows.com"
+          ],
+          "server": "local-dns"
+        },
+        {
+          "clash_mode": "Global",
+          "server": "remote-dns"
+        },
+        {
+          "rule_set": "geosite-geolocation-!cn",
+          "server": "remote-dns"
+        },
+        {
+          "domain_suffix": [
+            "play.google.com",
+            "play.googleapis.com",
+            "play-fe.googleapis.com",
+            "playatoms-pa.googleapis.com",
+            "play-lh.googleusercontent.com",
+            "android.clients.google.com",
+            "android.googleapis.com",
+            "payments.google.com",
+            "pay.google.com",
+            "firebaseinstallations.googleapis.com",
+            "firebaselogging-pa.googleapis.com",
+            "gvt1.com",
+            "gvt2.com",
+            "gvt3.com",
+            "gvt1-cn.com",
+            "gvt2-cn.com",
+            "xn--ngstr-lra8j.com",
+            "dl.google.com",
+            "services.googleapis.cn"
+          ],
+          "server": "remote-dns"
+        }
+      ],
+      "servers": [
+        {
+          "server": "223.5.5.5",
+          "tag": "local-dns",
+          "type": "udp"
+        },
+        {
+          "detour": "proxy",
+          "path": "/dns-query",
+          "server": "1.1.1.1",
+          "server_port": 443,
+          "tag": "remote-dns",
+          "type": "https"
+        }
+      ],
+      "strategy": "ipv4_only"
+    },
+    "experimental": {
+      "clash_api": {
+        "access_control_allow_private_network": true,
+        "default_mode": "Rule",
+        "external_controller": "127.0.0.1:9090",
+        "secret": "golden-clash-secret"
+      }
+    },
+    "inbounds": [
+      {
+        "listen": "127.0.0.1",
+        "listen_port": 10808,
+        "tag": "mixed-in",
+        "type": "mixed"
+      }
+    ],
+    "log": {
+      "level": "info",
+      "timestamp": true
+    },
+    "outbounds": [
+      {
+        "tag": "direct",
+        "type": "direct"
+      },
+      {
+        "tag": "block-out",
+        "type": "block"
+      },
+      {
+        "connect_timeout": "5s",
+        "password": "trojan-secret-password",
+        "server": "198.51.100.20",
+        "server_port": 443,
+        "tag": "node-n-trojan",
+        "tls": {
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "enabled": true,
+          "server_name": "edge.example.invalid",
+          "utls": {
+            "enabled": true,
+            "fingerprint": "chrome"
+          }
+        },
+        "type": "trojan"
+      },
+      {
+        "default": "node-n-trojan",
+        "interrupt_exist_connections": true,
+        "outbounds": [
+          "node-n-trojan",
+          "block-out"
+        ],
+        "tag": "proxy",
+        "type": "selector"
+      }
+    ],
+    "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": {
+        "server": "local-dns",
+        "strategy": "ipv4_only"
+      },
+      "final": "direct",
+      "rule_set": [
+        {
+          "format": "binary",
+          "tag": "geosite-geolocation-!cn",
+          "type": "remote",
+          "update_interval": "24h",
+          "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs"
+        },
+        {
+          "format": "binary",
+          "tag": "geosite-category-ads-all",
+          "type": "remote",
+          "update_interval": "24h",
+          "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+        }
+      ],
+      "rules": [
+        {
+          "action": "hijack-dns",
+          "port": 53
+        },
+        {
+          "action": "reject",
+          "ip_cidr": [
+            "169.254.169.254/32",
+            "100.100.100.200/32",
+            "fd00:ec2::254/128"
+          ]
+        },
+        {
+          "action": "reject",
+          "inbound": [
+            "mixed-in"
+          ],
+          "ip_cidr": [
+            "127.0.0.0/8",
+            "::1/128",
+            "0.0.0.0/8",
+            "::/128",
+            "169.254.0.0/16",
+            "fe80::/10",
+            "::ffff:127.0.0.0/104",
+            "::ffff:0.0.0.0/104",
+            "::ffff:169.254.0.0/112"
+          ]
+        },
+        {
+          "action": "sniff",
+          "timeout": "100ms"
+        },
+        {
+          "action": "hijack-dns",
+          "protocol": "dns"
+        },
+        {
+          "ip_cidr": [
+            "100.64.0.0/10",
+            "fd7a:115c:a1e0::/48"
+          ],
+          "outbound": "direct"
+        },
+        {
+          "clash_mode": "Direct",
+          "outbound": "direct"
+        },
+        {
+          "ip_is_private": true,
+          "outbound": "direct"
+        },
+        {
+          "network": [
+            "udp"
+          ],
+          "outbound": "direct",
+          "process_name": [
+            "tailscaled",
+            "tailscaled.exe",
+            "IPNExtension"
+          ]
+        },
+        {
+          "network": [
+            "udp"
+          ],
+          "outbound": "direct",
+          "port": [
+            41641
+          ]
+        },
+        {
+          "network": [
+            "udp"
+          ],
+          "outbound": "direct",
+          "source_port": [
+            41641
+          ]
+        },
+        {
+          "network": [
+            "udp"
+          ],
+          "outbound": "direct",
+          "process_name": [
+            "zerotier-one",
+            "zerotier-one_x64.exe"
+          ]
+        },
+        {
+          "network": [
+            "udp"
+          ],
+          "outbound": "direct",
+          "port": [
+            9993
+          ]
+        },
+        {
+          "network": [
+            "udp"
+          ],
+          "outbound": "direct",
+          "source_port": [
+            9993
+          ]
+        },
+        {
+          "action": "reject",
+          "protocol": [
+            "stun"
+          ]
+        },
+        {
+          "action": "reject",
+          "domain_keyword": [
+            "stun."
+          ]
+        },
+        {
+          "action": "reject",
+          "domain_regex": [
+            "(^|\\.)turn\\."
+          ]
+        },
+        {
+          "action": "reject",
+          "network": [
+            "udp"
+          ],
+          "port": [
+            3478,
+            5349,
+            19302,
+            19305,
+            19306,
+            19307
+          ]
+        },
+        {
+          "action": "reject",
+          "network": [
+            "tcp"
+          ],
+          "port": [
+            3478,
+            5349
+          ]
+        },
+        {
+          "clash_mode": "Global",
+          "outbound": "proxy"
+        },
+        {
+          "action": "reject",
+          "mode": "and",
+          "rules": [
+            {
+              "rule_set": "geosite-category-ads-all"
+            },
+            {
+              "domain_suffix": [
+                "play.google.com",
+                "play.googleapis.com",
+                "play-fe.googleapis.com",
+                "playatoms-pa.googleapis.com",
+                "play-lh.googleusercontent.com",
+                "android.clients.google.com",
+                "android.googleapis.com",
+                "payments.google.com",
+                "pay.google.com",
+                "firebaseinstallations.googleapis.com",
+                "firebaselogging-pa.googleapis.com",
+                "gvt1.com",
+                "gvt2.com",
+                "gvt3.com",
+                "gvt1-cn.com",
+                "gvt2-cn.com",
+                "xn--ngstr-lra8j.com",
+                "dl.google.com",
+                "services.googleapis.cn"
+              ],
+              "invert": true
+            }
+          ],
+          "type": "logical"
+        },
+        {
+          "outbound": "proxy",
+          "rule_set": [
+            "geosite-geolocation-!cn"
+          ]
+        },
+        {
+          "domain_suffix": [
+            "play.google.com",
+            "play.googleapis.com",
+            "play-fe.googleapis.com",
+            "playatoms-pa.googleapis.com",
+            "play-lh.googleusercontent.com",
+            "android.clients.google.com",
+            "android.googleapis.com",
+            "payments.google.com",
+            "pay.google.com",
+            "firebaseinstallations.googleapis.com",
+            "firebaselogging-pa.googleapis.com",
+            "gvt1.com",
+            "gvt2.com",
+            "gvt3.com",
+            "gvt1-cn.com",
+            "gvt2-cn.com",
+            "xn--ngstr-lra8j.com",
+            "dl.google.com",
+            "services.googleapis.cn"
+          ],
+          "outbound": "proxy"
+        }
+      ]
+    }
+  }
+}
