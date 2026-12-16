@@ -1,6 +1,6 @@
-# Subscription Compatibility (v1.0.0)
+# Subscription Compatibility (v2.0.0)
 
-The URL subscription refresh, batch paste import, and API `POST /api/subscription/import` endpoints share a unified parser (`backend/internal/config`) supporting all **11 protocols** of PrismRay `v1.0.0`.
+The URL subscription refresh, batch paste import, and API `POST /api/subscription/import` endpoints share a unified Rust parser (`crates/prismray-core/src/config/`) supporting all **11 protocols** of PrismRay `v2.0.0`.
 
 ## Supported Inputs & Protocols
 

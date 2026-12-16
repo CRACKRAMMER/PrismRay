@@ -1,10 +1,10 @@
-# 无桌面 Linux / Web 模式 (v1.0.0)
+# 无桌面 Linux / Web 模式 (v2.0.0)
 
-Web 服务默认监听 **http://127.0.0.1:2178**。Go 控制面同时提供 REST/WebSocket API 与生产前端静态资源；运行时不需要 Tauri、GTK、显示服务器、浏览器或 Node.js。
+Web 服务默认监听 **http://127.0.0.1:2178**。静态 musl Rust 控制面（`prismray-server`）同时提供 REST/WebSocket API 与生产前端静态资源；运行时不需要 Tauri、GTK、显示服务器、浏览器或 Node.js。
 
 ## 便携包构建与运行
 
-从 GitHub Releases 下载 `prismray-headless-linux-x64.tar.gz`（或 `linux-arm64`），或在安装 Node.js 22+ 与 Go 1.26+ 的环境自行打包：
+从 GitHub Releases 下载 `prismray-v2.0.0-headless-linux-x64.tar.gz`（或 `linux-arm64`），或在安装 Rust（`stable`）、Node.js 22+、Go 1.26+（用于构建自定义 `sing-box`）、`zig` 与 `cargo-zigbuild` 的环境自行打包：
 
 ```sh
 python3 scripts/build_headless.py
@@ -29,16 +29,18 @@ ssh -L 2178:127.0.0.1:2178 user@server
 
 ## Arch / CachyOS 无桌面包
 
-`packaging/aur/prismray-server-git` 提供纯 Go + Web 静态产物安装与可选 systemd 用户单元：
+`packaging/aur/prismray-server-git` 提供静态 Rust `prismray-server` + `sing-box` + Web 静态产物安装与可选 systemd 用户单元：
 
 ```sh
 systemctl --user enable --now prismray-server
-journalctl --user -u prismray-server -b | grep 'First-run initialization token'
+journalctl --user -u prismray-server -b | grep 'bootstrap_token'
 ```
 
-## 双核心与 TUN
+## 双核心与 TUN / OpenWrt
 
-Web 设置页支持一键检查、下载并校验 `sing-box` 与 `xray`；无桌面环境中可通过预设网络能力（`cap_net_admin`）或已登录设置页 `pkexec`/sudo 策略授权 TUN 接口。
+Web 设置页支持检查、下载并校验 `sing-box` 与 `xray`；无桌面环境中可通过预设网络能力（`cap_net_admin`）或已登录设置页 `pkexec`/sudo 策略授权 TUN 接口。
+
+在 ARM64 OpenWrt 路由器上可使用 `./scripts/deploy-openwrt.sh root@<路由器IP>` 部署静态 musl `prismray-server`（体积约 `6.4 MiB`，常驻内存约 `8 MiB`，2 线程 Tokio 运行时）与交叉编译的低内存 `sing-box`，并配合 `tproxy-openwrt.sh` 提供 Fail-Open TPROXY / TUN 切换与 `.appliance.key` 无人值守开机解锁。
 
 ## 自动化验证
 

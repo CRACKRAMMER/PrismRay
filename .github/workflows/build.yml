@@ -416,7 +416,9 @@ jobs:
           curl -fsSL "${ZB_URL}.sha256" -o "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz.sha256"
           (cd "$TMP_ZB" && sha256sum -c cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz.sha256)
           tar -xJf "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" -C "$TMP_ZB"
-          install -Dm755 "$TMP_ZB/cargo-zigbuild" "$HOME/.cargo/bin/cargo-zigbuild"
+          ZB_BIN="$(find "$TMP_ZB" -type f -name cargo-zigbuild | head -n1)"
+          test -n "$ZB_BIN"
+          install -Dm755 "$ZB_BIN" "$HOME/.cargo/bin/cargo-zigbuild"
           rm -rf "$TMP_ZB"
           cargo zigbuild --version
       - name: Build production Web frontend

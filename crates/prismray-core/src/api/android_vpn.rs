@@ -639,7 +639,8 @@ pub async fn handle_android_tailscale_status(
     Ok(Json(payload))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct AndroidTailscaleToggleReq {
     enabled: bool,
 }

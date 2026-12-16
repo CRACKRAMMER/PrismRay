@@ -338,7 +338,7 @@ def render_index_html(
 
       <section class="card">
         <h2>{step_install}. Install or Upgrade with Pacman / 安装与更新</h2>
-        <pre><code># Desktop client (Tauri v2 + Go sidecar)
+        <pre><code># Desktop client (Tauri v2 + in-process Rust control plane)
 sudo pacman -Syu prismray
 
 # Headless Web server + systemd user unit (optional)

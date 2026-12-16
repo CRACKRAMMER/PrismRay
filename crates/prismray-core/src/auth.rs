@@ -27,6 +27,7 @@ pub const MODE_ANDROID: &str = "android";
 const SESSION_POLICY_KEY: &str = "security.session_policy";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionPolicy {
     pub idle_lock_minutes: i32,
     pub auto_start_proxy_when_locked: bool,

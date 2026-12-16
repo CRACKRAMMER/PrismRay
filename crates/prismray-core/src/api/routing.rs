@@ -37,6 +37,7 @@ pub const DEFAULT_PROFILE_ID: &str = "default";
 const DELETED_BUILTIN_RULESETS_KEY: &str = "rulesets.deleted_builtins";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RoutingProfileMeta {
     pub id: String,
     pub name: String,

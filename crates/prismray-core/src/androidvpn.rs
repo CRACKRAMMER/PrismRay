@@ -34,6 +34,7 @@ pub struct AndroidVpnConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AndroidVpnStatus {
     pub active: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]

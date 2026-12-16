@@ -95,6 +95,7 @@ impl RouterTProxyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RouterTProxyStatus {
     pub supported: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2527,7 +2528,8 @@ pub async fn handle_put_router_tproxy(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct TProxyToggleReq {
     enabled: bool,
 }
@@ -2625,4 +2627,25 @@ pub async fn handle_router_tproxy_hwnat(
     }
     let status = s.query_router_tproxy_status().await;
     Ok(Json(json!({ "status": status })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_openwrt_tproxy_script_status_without_supported_field() {
+        let raw = r#"{"mode":"tproxy","active":true,"block_ipv6_active":false,"iptables_rules":24,"ip_rule_present":true,"dnsmasq_active":true,"dns_nat_active":true,"hwnat_enabled":false,"hwnat_present":true,"backup_present":true,"singbox_listening":true,"tun_ready":false,"dns_listening":true}"#;
+        let parsed: RouterTProxyStatus = serde_json::from_str(raw).expect("parse tproxy.sh status");
+        assert!(!parsed.supported);
+        assert_eq!(parsed.mode, "tproxy");
+        assert!(parsed.active);
+        assert_eq!(parsed.iptables_rules, 24);
+        assert!(parsed.ip_rule_present);
+        assert!(parsed.dnsmasq_active);
+        assert!(parsed.dns_nat_active);
+        assert!(parsed.hwnat_present);
+        assert!(parsed.singbox_listening);
+        assert!(parsed.dns_listening);
+    }
 }

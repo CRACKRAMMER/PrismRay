@@ -891,7 +891,8 @@ pub async fn handle_get_security_policy(State(s): State<Arc<ApiServer>>) -> Json
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct SecurityPolicyPutReq {
     allow_lan_subscription_fetch: bool,
 }

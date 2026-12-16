@@ -479,6 +479,29 @@ impl ApiServer {
         Ok(diff)
     }
 
+    fn take_multi_nic_check_snapshot(&self) -> Option<(String, String)> {
+        let is_openwrt = self.is_openwrt_router_mode();
+        let mut sm = self.state_mu.write().unwrap();
+        let mut check_interval = if is_openwrt {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(30)
+        };
+        if sm.started_at.elapsed() < Duration::from_secs(90) {
+            check_interval = Duration::from_secs(12);
+        }
+        if let Some(last) = sm.last_multi_nic_check {
+            if last.elapsed() < check_interval {
+                return None;
+            }
+        }
+        sm.last_multi_nic_check = Some(Instant::now());
+        Some((
+            sm.active_pinned_nic.clone(),
+            sm.active_net_topology_fp.clone(),
+        ))
+    }
+
     pub async fn maintain_multi_nic_failover(&self) {
         if self.is_android_power_mode() || !cfg!(any(target_os = "linux", target_os = "macos")) {
             return;
@@ -487,26 +510,8 @@ impl ApiServer {
         if !st.running {
             return;
         }
-        let (pinned, prev_fp) = {
-            let mut sm = self.state_mu.write().unwrap();
-            let mut check_interval = if self.is_openwrt_router_mode() {
-                Duration::from_secs(120)
-            } else {
-                Duration::from_secs(30)
-            };
-            if sm.started_at.elapsed() < Duration::from_secs(90) {
-                check_interval = Duration::from_secs(12);
-            }
-            if let Some(last) = sm.last_multi_nic_check {
-                if last.elapsed() < check_interval {
-                    return;
-                }
-            }
-            sm.last_multi_nic_check = Some(Instant::now());
-            (
-                sm.active_pinned_nic.clone(),
-                sm.active_net_topology_fp.clone(),
-            )
+        let Some((pinned, prev_fp)) = self.take_multi_nic_check_snapshot() else {
+            return;
         };
 
         let (ifaces, primary_default, phys_count) = inspect_network_interfaces();
@@ -994,4 +999,26 @@ pub async fn handle_import_subscription(
 
 fn self_allow_lan(s: &ApiServer) -> bool {
     s.allow_lan_subscription_fetch()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{MODE_DESKTOP, MODE_WEB};
+    use crate::storage::Store;
+    use tempfile::TempDir;
+
+    #[test]
+    fn take_multi_nic_check_snapshot_does_not_deadlock() {
+        for mode in [MODE_WEB, MODE_DESKTOP] {
+            let dir = TempDir::new().unwrap();
+            let store = Arc::new(Store::open(&dir.path().join("test.db")).unwrap());
+            let srv = ApiServer::new(store, crate::appconfig::AppConfig::default());
+            srv.set_mode(mode);
+            let first = srv.take_multi_nic_check_snapshot();
+            assert!(first.is_some(), "first check in {mode} mode must run");
+            // Second immediate check is throttled without deadlocking.
+            assert!(srv.take_multi_nic_check_snapshot().is_none());
+        }
+    }
 }

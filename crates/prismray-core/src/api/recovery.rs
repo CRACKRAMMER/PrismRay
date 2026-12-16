@@ -461,6 +461,7 @@ impl ApiServer {
         tripped: bool,
         all_timed_out: bool,
     ) -> (i32, Duration) {
+        let android_power = self.is_android_power_mode();
         let mut ks = self.ks_mu.write().unwrap();
         if !intended_tag.is_empty()
             && intended_tag != BLOCK_OUTBOUND_TAG
@@ -474,7 +475,7 @@ impl ApiServer {
         ks.kill_switch_reason = reason.to_string();
         ks.recovery_attempt += 1;
         let attempt = ks.recovery_attempt;
-        let delay = outage_backoff_duration(attempt, self.is_android_power_mode());
+        let delay = outage_backoff_duration(attempt, android_power);
         ks.next_recovery_probe_at = Some(Instant::now() + delay);
         ks.next_recovery_probe_utc =
             Some(Utc::now() + chrono::Duration::seconds(delay.as_secs() as i64));
@@ -886,6 +887,7 @@ impl ApiServer {
         let orch = self.ensure_orchestrator();
         let st = orch.status();
         let android_passive = self.is_android_power_mode();
+        let is_openwrt = self.is_openwrt_router_mode();
         let now = Instant::now();
         {
             let mut ks = self.ks_mu.write().unwrap();
@@ -916,7 +918,7 @@ impl ApiServer {
                 if android_passive && st.running {
                     return;
                 }
-                let healthy_interval = if self.is_openwrt_router_mode() {
+                let healthy_interval = if is_openwrt {
                     Duration::from_secs(180)
                 } else {
                     Duration::from_secs(60)

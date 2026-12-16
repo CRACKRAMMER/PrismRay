@@ -62,6 +62,7 @@ pub struct TailscalePeerStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct TailscaleRuntimeStatus {
     pub state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

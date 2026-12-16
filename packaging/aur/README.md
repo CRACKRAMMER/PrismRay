@@ -1,4 +1,4 @@
-# Arch Linux / Pacman Repository & PKGBUILDs (v1.0.0)
+# Arch Linux / Pacman Repository & PKGBUILDs (v2.0.0)
 
 PrismRay provides **two ways** to install on Arch Linux / CachyOS / EndeavourOS:
 
@@ -28,7 +28,7 @@ Server = https://crackrammer.github.io/arch-repo/arch/$arch
 ### Install or Upgrade
 
 ```sh
-# Desktop client (Tauri v2 + embedded Go sidecar)
+# Desktop client (Tauri v2 + in-process Rust control plane)
 sudo pacman -Syu prismray
 
 # Headless Web server + systemd user unit (optional, can coexist with prismray)
@@ -46,7 +46,7 @@ systemctl --user enable --now prismray-server.service
 You can also download `prismray-<ver>-1-x86_64.pkg.tar.zst` or `prismray-server-<ver>-1-x86_64.pkg.tar.zst` directly from **GitHub Releases** and install with:
 
 ```sh
-sudo pacman -U prismray-1.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U prismray-2.0.0-1-x86_64.pkg.tar.zst
 ```
 
 ### GPG Signing (Maintainer Optional Upgrade)
@@ -63,7 +63,7 @@ sudo pacman -U prismray-1.0.0-1-x86_64.pkg.tar.zst
 
 ## 2. Local Source Build (`makepkg`)
 
-`packaging/aur/prismray-git/PKGBUILD` and `packaging/aur/prismray-server-git/PKGBUILD` are VCS recipes that build directly from `main`. Both desktop executables live under `/usr/lib/prismray` with `/usr/bin/prismray` as a symlink. No root service, autostart, or system proxy change is installed by default. `sing-box` and `xray` remain optional external cores; PrismRay can download and verify both automatically.
+`packaging/aur/prismray-git/PKGBUILD` and `packaging/aur/prismray-server-git/PKGBUILD` are VCS recipes that build directly from `main`. The desktop binary and bundled `sing-box` live under `/usr/lib/prismray` with `/usr/bin/prismray` as a symlink. No root service, autostart, or system proxy change is installed by default. `xray` remains an optional external coprocessor; PrismRay can download and verify cores automatically.
 
 On Arch Linux with `base-devel` installed:
 
@@ -72,7 +72,7 @@ cd packaging/aur/prismray-git
 makepkg -si
 ```
 
-For the headless server without Rust/GTK/WebKit dependencies:
+For the headless server without GTK/WebKit desktop dependencies:
 
 ```sh
 cd packaging/aur/prismray-server-git

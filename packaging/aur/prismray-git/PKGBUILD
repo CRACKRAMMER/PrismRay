@@ -29,7 +29,10 @@ pkgver() {
 prepare() {
   cd "$srcdir/prismray/frontend"
   npm ci --no-audit --no-fund
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path src-tauri/Cargo.toml
+  local host_target
+  host_target="$(rustc -vV | sed -n 's/^host: //p')"
+  cargo fetch --locked --target "$host_target" --manifest-path src-tauri/Cargo.toml
+  cargo fetch --locked --target "$host_target" --manifest-path ../Cargo.toml
   cd ../backend/singbox-android
   go mod download
 }
@@ -52,6 +55,7 @@ build() {
 
 check() {
   cd "$srcdir/prismray"
+  export CARGO_TARGET_DIR="$srcdir/target"
   cargo test --workspace --locked --offline
   cd backend/singbox-android
   go test -tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_tailscale" ./...

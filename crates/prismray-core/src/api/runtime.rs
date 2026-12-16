@@ -1182,7 +1182,8 @@ pub async fn handle_get_system_proxy(State(s): State<Arc<ApiServer>>) -> Json<Va
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct SystemProxyPutReq {
     enabled: bool,
 }
@@ -1250,7 +1251,8 @@ pub async fn handle_get_autostart(State(s): State<Arc<ApiServer>>) -> Json<Autos
     Json(AutostartManager::default().status())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct AutostartPutReq {
     enabled: bool,
     minimized: Option<bool>,
