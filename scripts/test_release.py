@@ -54,7 +54,6 @@ class ReleaseTests(unittest.TestCase):
             changelog.write_text(
                 '# Changelog\n\n'
                 '## [1.2.0] - 2026-12-06\n\n'
-                '### Highlights\n'
                 '- Feature A\n\n'
                 '## [1.1.0] - 2026-11-28\n\n'
                 '- Older feature\n',
@@ -86,8 +85,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('Package Selection Guide', notes)
         self.assertIn('SHA256SUMS.txt', notes)
         self.assertIn('0123456789ab', notes)
-        self.assertIn('### 版本亮点', notes)
-        self.assertIn('### Highlights', notes)
+        self.assertNotIn('版本亮点', notes)
+        self.assertNotIn('### Highlights', notes)
         self.assertIn(f'https://github.com/CRACKRAMMER/PrismRay/blob/{tag}/scripts/deploy-openwrt.sh', notes)
 
     def test_render_bilingual_release_notes_fallback_when_missing(self):

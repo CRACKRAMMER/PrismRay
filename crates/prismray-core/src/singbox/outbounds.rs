@@ -997,10 +997,7 @@ pub fn is_safe_proxy_bypass_ip(addr: IpAddr) -> bool {
                 return false;
             }
             let oct = v4.octets();
-            if oct == [169, 254, 169, 254] || oct == [100, 100, 100, 200] {
-                return false;
-            }
-            true
+            !(oct == [169, 254, 169, 254] || oct == [100, 100, 100, 200])
         }
         IpAddr::V6(v6) => {
             if v6.is_loopback()
@@ -1010,10 +1007,7 @@ pub fn is_safe_proxy_bypass_ip(addr: IpAddr) -> bool {
             {
                 return false;
             }
-            if v6.to_string() == "fd00:ec2::254" {
-                return false;
-            }
-            true
+            v6.to_string() != "fd00:ec2::254"
         }
     }
 }

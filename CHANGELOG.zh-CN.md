@@ -6,15 +6,13 @@ PrismRay 的所有重要变更均记录于此文件。
 
 ## [2.0.0] - 2026-12-17
 
-### 版本亮点
-- **纯 Rust 控制面全面重构（`prismray-core` + `prismray-server`）**：控制面由 Go 完整迁移至纯 Rust（`crates/prismray-core` 核心库 + `crates/prismray-server` 无桌面服务程序），同时保留统一的 Go `sing-box 1.14.4` 数据面封装（`backend/singbox-android`）、按需唤醒的 `Xray-core v26+` 协处理器与 Android 原生 C `libhev-socks5-tunnel.so`。
-- **桌面端与 Android 进程内直嵌架构（零控制面子进程）**：桌面端将 `prismray-core` 直接编译嵌入 Tauri 主进程（彻底移除 `prismray-server` sidecar 进程，生物识别 HMAC 密钥进程内直传）；Android 端将 `prismray-core` 编入 `libfrontend_lib.so` 并通过 JNI（`PrismRayCoreNative`）由 `MainActivity`、`ProxyVpnService`、快捷磁贴、桌面小组件与开机自启共享同一进程内核心实例（彻底移除 `libprismray.so` 后台子进程）。
-- **OpenWrt / 无桌面静态 `musl` 极致内存优化**：面向 ARM64 OpenWrt 路由器静态编译 `aarch64-unknown-linux-musl` `prismray-server`（体积约 6.3 MiB，较原 Go 16.4 MiB 缩减超 60%），512 MiB 路由器实测匿名堆内存 `RssAnon` 仅 ~1.7 MiB、3 线程、无 GC 停顿，彻底消除控制面 OOM 压力，并 100% 兼容 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 与 [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)。
-- **100% 向后兼容与 Golden-File 结构等价校验**：完整兼容既有 `v1.2.x` SQLite `v100` 数据库、Argon2id/AES-256-GCM 密文、v5 加密备份、`.appliance.key` / `.device.key` 密钥环、`settings.json` 及全部前后端 HTTP/WebSocket API，并通过 33/33 份 `sing-box` 与 `Xray` Golden-File 编译等价测试及 `sing-box check` 校验。
+- **Rust 控制面迁移（`prismray-core` + `prismray-server`）**：将控制面由 Go 迁移为 Rust 实现（`crates/prismray-core` 核心库与 `crates/prismray-server` 无桌面服务程序）；数据面继续保留统一的 Go `sing-box 1.14.4` 封装（`backend/singbox-android`）、按需启停的 `Xray-core v26+` 协处理器与 Android C `libhev-socks5-tunnel.so`。
+- **桌面端与 Android 进程内集成**：桌面端将 `prismray-core` 直接编译进 Tauri 主进程（不再附带 `prismray-server` sidecar 进程，生物识别 HMAC 密钥进程内共享）；Android 端将 `prismray-core` 编入 `libfrontend_lib.so` 并通过 JNI（`PrismRayCoreNative`）在 `MainActivity`、`ProxyVpnService`、快捷磁贴、桌面小组件与开机自启之间共享同一核心实例（不再附带 `libprismray.so` 子进程）。
+- **OpenWrt / 无桌面静态 `musl` 构建**：`prismray-server` 采用静态链接的 `aarch64-unknown-linux-musl` 构建（二进制约 6.3 MiB，原 Go 版本约 16.4 MiB），512 MiB OpenWrt 路由器实测匿名堆内存 `RssAnon` 约 1.7 MiB、3 线程、无 GC 停顿；兼容 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 与 [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)。
+- **数据与接口兼容**：兼容既有 `v1.2.x` SQLite `v100` 数据库、Argon2id/AES-256-GCM 密文、v5 加密备份、`.appliance.key` / `.device.key` 密钥环、`settings.json` 及全部前后端 HTTP/WebSocket API，并通过 33 份 `sing-box` / `Xray` Golden-File 编译一致性测试与 `sing-box check` 校验。
 
 ## [1.2.2] - 2026-12-16
 
-### 版本亮点
 - **Android 延迟测速超时、VPN `protect.sock` 与切网 DNS 深度修复**：使用 `Os.dup()` 修复 `ProxyVpnService` 中 `protect.sock` / `owner.sock` 的内核 FD 双重关闭与 GC 误关复用句柄问题，为每个监听实例引入独立退出标志并扩容 `protect` 线程池；在 `MainActivity` 注册进程级 `ConnectivityManager.registerDefaultNetworkCallback` 与切回前台强制刷新，确保未开 VPN 时 Wi-Fi ↔ 蜂窝切网也能实时同步系统 DNS；`androiddns` 新增实现 `net.PacketConn` 的 `failoverUDPConn`，遇到旧网络死 DNS 首包即自动切至备用 DNS 并冷却 30s；`effectiveProtectPath()` / `effectiveOwnerPath()` 改为真实 Unix Socket 拨号探活；禁止 `ProxyVpnService` 退出后后端无头复活 `libsingbox.so`；Android 编译配置不再输出失效的 `type: "local"` DNS；为 `singbox-android` `protectFD()` 增加 2s 拨号超时；移除 `clashapi.Client` 硬编码 15s 超时并优化连接池与空闲连接释放；Android 沙盒测速透传原生环境变量并串行排队以防并发多核撑爆内存。
 - **路由器低内存稳定、`failover` 容差与 `speed_first` 策略组选路升级**：将 `BypassProxyNodesAutoReload` 默认设为关闭，收紧 512 MiB OpenWrt 自动分级内存档位（控制面 `24MiB` / 内核 `48MiB` / `GOGC=50`，配合 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 生效）；将 `failover` 切换容差提升至 `150ms`（保留旧 `1000ms` 兼容防抖）；支持多策略组并发测速动画、上游 `DetourID` 策略组自底向上预探测以及 `speed_first` 专属 `speed_down` 下载测速（移除 `hybrid_score`）；修复 `urltest` / `failover` 策略组在 `speed_first` 测完后被纯延迟重测覆盖的问题（改为直接热切并保持带宽最优节点，故障时自动回退优选）；单节点探测遇到上游 `speed_first` 策略组时改为轻量 `urltest` 探活，避免副作用全量下载测速。
 - **蒙版防穿透与全端输入框清除按钮 `×`**：新增共享 `overlayDismiss` 工具，覆盖 `<ModalDialog>`、`<BottomSheetDialog>`、`<ContextInspector>`、`<RuleEditorModal>`、`<NodeFormModal>`、`<CommandPalette>`、桌面下拉浮层、`<HelpTip>`、`<HoverPopover>`、`<ColorWheelPicker>` 与 `<ListenerRoutingModal>`，补齐原生 `<dialog closedby="any">` `onCancel` 吞点击拦截；修复移动端规则预设弹窗被外层监听拦截不可点与自定义规则拖拽误触滚动的问题；为共享 `<Input>` 新增兼容全版本 Android WebView 与 Windows WebView2 的清除 `×` 按钮（修复 `color-mix` / 高度拉伸 / 软键盘失焦 / 密码眼重叠），修复 `||` 默认值受控框清空弹回、日志窄屏搜索挤压、命令面板移动端空态关闭 `×` 及标签筛选器嵌套按钮问题。
@@ -22,7 +20,6 @@ PrismRay 的所有重要变更均记录于此文件。
 
 ## [1.2.1] - 2026-12-12
 
-### 版本亮点
 - **OpenWrt 路由器性能、绕过段延迟与分级内存/GC 调优**：将路由器透明 DNS 分流由全局改写 `dnsmasq` 改为 `iptables -t nat PREROUTING -> PRISMRAY_DNS` 按源 IP 分流，使 `.1–.99` 绕过设备直连原生 `dnsmasq`/ISP DNS（零 `sing-box` 转发开销），并为 `.lan`/`.local`/`.arpa` 增加 `lan-dns` 规则；路由器透明模式下移除 `process_name` 规则消除 `SOCK_DIAG` + `/proc` 扫描抖动；`PRISMRAY_DIVERT` 前移、`ENABLED != 1` 自动恢复 `mtkhnat`、新增停机状态短路避免 15s 循环 fork；支持按 `MemTotal` 自动分级或自定义 `mem_profile` / `GOMEMLIMIT` / `GOGC`（[deploy-openwrt.sh](scripts/deploy-openwrt.sh) / [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh) 与控制面/设置页全链路生效）。
 - **连接检测、中转 (`DetourID`) 超时与 `keep_retrying` 断网修复**：非 `kill_switch` 策略时顶层 `"proxy"` 选择器不再包含 `"block-out"`，核心就绪后主动同步活动出站防止 `cache.db` 复活历史阻断态；按 `connect_timeout` 与中转跳数动态扩展测速超时（`7s–18s`），探测前自底向上预探测上游 `DetourID` 中转组，并针对 `sing-box` 并发组测速空返回竞态回退并发逐成员探测；修复串行化锁、复测上下文复用、`loadbalance` 死分片恢复与手动测速自动解异常；概览页升级为 3 态「异常兜底策略」选择器卡片并支持异常态倒计时与轻量化状态轮询。
 - **多路入站监听独立路由策略**：支持为每条独立入站监听配置专属路由策略（默认直绑 / 继承全局 / 独立规则分流〔白名单 / 黑名单 `!CN` 或 `GFW` / 仅自定义〕/ 独立全局 / 独立直连，含独立广告拦截与自定义规则模式），编译器生成 `inbound: ["in-<id>"]` 隔离规则并自动保留/同步 `.srs` 规则集，路由模拟器与设置/概览页同步支持。
@@ -30,7 +27,6 @@ PrismRay 的所有重要变更均记录于此文件。
 
 ## [1.2.0] - 2026-12-07
 
-### 版本亮点
 - **三选一规则策略（白名单 / 黑名单 / 自定义）与防双层套娃节点直连**：规则模式升级为「绕过大陆白名单」「仅代理黑名单（可选 `geosite-geolocation-!cn` 或新增内置 `geosite-gfw.srs`，自动联动 DNS 设为 `local-dns` 兜底）」「仅自定义规则（支持默认直连/代理）」；新增默认关闭的**已保存代理节点地址+端口直连（防双层套娃）**开关（支持 Hysteria2 跳跃端口段与 3 分钟 DDNS IP 后台刷新，规则与全局模式均生效），避免路由器与 PC 嵌套代理死循环。
 - **彻底解决 `17.95s` 建连超时、策略组死锁与全组超时持续自动恢复**：为所有出站与 WireGuard/Xray 桥接注入可配置 `connect_timeout`（默认 `5s`，支持 `2–15s`），将 `pre_resolve_ipv4` 拆分为独立可选项（默认关闭），为策略组开启 `interrupt_exist_connections: true` 并透传用户 `ProbeURL`；修复日志失败监听以响应 `urltest`/`wireguard`/前置代理失败并立即触发 Clash API `/group/<autoTag>/delay` 全组并发快测；Kill Switch 熔断前先全组探测防死锁，提供 3 选 1 **全组超时兜底策略**（`kill_switch` 断网保护 / `keep_retrying` 保持重试 / `direct_fallback` 临时直连），并内置指数退避后台持续复测（桌面 `30s→60s→120s`，Android `180s`）直至自动恢复。
 - **Linux 桌面 4 模式统一局域网透明中转（旁路由模式）与 IPv6 防泄漏**：为 Linux 桌面端 `TPROXY`、`TUN · system`、`TUN · gVisor`、`TUN · mixed` 统一新增可选**局域网透明中转（旁路由模式）**，支持网口与网段自动识别、`.1–.99` 源地址 CIDR 绕过、局域网 `:53→:1053` DNS 转发（严格限制仅 `lo`/`lan_iface` 可访问）、`ip_forward` 备份与 Fail-Open 自动还原、MSS 钳制与单/双网口 NAT Masquerade；Linux 桌面与 OpenWrt（`PRISMRAY_V6_BLOCK`）同步补齐禁用 IPv6 时的内核级 `2000::/3` 防泄漏拦截。
@@ -43,7 +39,6 @@ PrismRay 的所有重要变更均记录于此文件。
 
 ## [1.1.0] - 2026-11-28
 
-### 版本亮点
 - **统一 `sing-box` 内核封装与特权 TUN 加固**：内置 `with_tailscale` 统一内核、支持 `PRISMRAY_TAILSCALE_STATUS_TOKEN` 实例匹配、`sudo` TUN 下原子 `0o600` 文件属主移交（防符号链接攻击）以及 Linux IPv4/IPv6 残留 `2178` 路由表自动清理。
 - **宿主机 Tailscale 共存、IPv6 管控与 WebRTC 防泄漏**：自动检测宿主机外部 Tailscale 并直连分流（含 MagicDNS `100.100.100.100:53`）、默认开启**禁用 IPv6**（抢先拦截 `AAAA`/`HTTPS` 解析）、云元数据 IMDS 地址阻断、WebRTC STUN/TURN 泄漏管控与负载均衡分片熔断修复。
 - **安全鉴权与跨端可靠性提升**：Argon2id `recordGen` 竞态消除、确定性订阅内容哈希节点 ID 迁移、SSRF 内网网段与 FakeIP 加固、编译配置脱敏、Windows DPAPI `.device.key`、macOS Touch ID ObjC ABI 修复以及 Android `ProxyVpnService` 代际守卫与严格 HTTPS/SHA-256 应用内更新校验。
@@ -58,7 +53,6 @@ PrismRay 的所有重要变更均记录于此文件。
 
 **PrismRay** 首个公开开源版本（MPL-2.0）。
 
-### 版本亮点
 - **双核数据面**：`sing-box 1.14+` 主数据面协同按需唤醒的 `Xray-core v26+` 认证 SOCKS 协处理器（支持 VLESS XHTTP / HTTPUpgrade / VLESS 加密 / REALITY ML-DSA-65）。
 - **11 种协议与弹性多格式订阅**：覆盖 VLESS、VMess、Trojan、Shadowsocks（AEAD / SS2022 / UoT）、Hysteria2、TUIC v5、AnyTLS、WireGuard、NaiveProxy、SOCKS5、HTTP/HTTPS，兼容分享链接、Base64、Clash/Mihomo/Stash YAML、sing-box JSON、Xray/V2Ray JSON、SIP008 与 WireGuard `.conf`。
 - **SQLite `v100` 加密存储与平台自适应鉴权**：Argon2id + AES-256-GCM 凭据加密、无桌面 Web 一次性令牌 + HttpOnly 会话、桌面/Android 随机回环端口 Bearer 认证 + 可选启动密码锁与生物识别解锁、Backup v4 导出与恢复。

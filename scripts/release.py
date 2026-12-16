@@ -94,13 +94,11 @@ def render_release_notes(root: Path, tag: str, sha: str, repo: str = DEFAULT_REP
 
     if not zh_body:
         zh_body = (
-            '### 版本亮点\n'
             '- **双核数据面**：`sing-box 1.14+` 主数据面协同按需唤醒的 `Xray-core v26+` 认证 SOCKS 协处理器。\n'
             '- **跨平台交付**：完整覆盖 Linux / Windows / macOS 桌面端、无桌面 Web / OpenWrt 路由器以及 Android ARM64 原生应用。'
         )
     if not en_body:
         en_body = (
-            '### Highlights\n'
             '- **Dual-Core runtime**: `sing-box 1.14+` primary data plane paired with an on-demand `Xray-core v26+` authenticated SOCKS coprocessor.\n'
             '- **Cross-platform delivery**: Covers Linux / Windows / macOS desktop, Headless Linux / OpenWrt web gateway, and Android ARM64 native VPN.'
         )

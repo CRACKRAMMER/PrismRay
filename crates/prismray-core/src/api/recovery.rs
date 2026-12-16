@@ -748,31 +748,29 @@ impl ApiServer {
                         )
                         .await;
                 }
-                "selector" => {
-                    if effective_group_auto_failover(&ug, hs.failover) && ug.node_ids.len() > 1 {
-                        if matches!(
-                            client.probe_delay(&group_tag(&ug.id), test_url, timeout_ms).await,
-                            Ok(d) if d > 0
-                        ) {
-                            continue;
-                        }
-                        let (best_nid, best_tag, best_delay) = self
-                            .find_healthy_selector_peer_with_timeout(
-                                &ug, test_url, timeout_ms, client,
-                            )
-                            .await;
-                        if best_delay > 0 {
-                            let _ = self.store.set_group_selection(&ug.id, &best_nid, false);
-                            let _ = orch.hot_switch(&group_tag(&ug.id), &best_tag).await;
-                            orch.append_log(
-                                "system",
-                                "warn",
-                                &format!(
-                                    "前置中转组「{}」主节点不可达，已自动切换至 {} ({}ms)",
-                                    ug.name, best_tag, best_delay
-                                ),
-                            );
-                        }
+                "selector"
+                    if effective_group_auto_failover(&ug, hs.failover) && ug.node_ids.len() > 1 =>
+                {
+                    if matches!(
+                        client.probe_delay(&group_tag(&ug.id), test_url, timeout_ms).await,
+                        Ok(d) if d > 0
+                    ) {
+                        continue;
+                    }
+                    let (best_nid, best_tag, best_delay) = self
+                        .find_healthy_selector_peer_with_timeout(&ug, test_url, timeout_ms, client)
+                        .await;
+                    if best_delay > 0 {
+                        let _ = self.store.set_group_selection(&ug.id, &best_nid, false);
+                        let _ = orch.hot_switch(&group_tag(&ug.id), &best_tag).await;
+                        orch.append_log(
+                            "system",
+                            "warn",
+                            &format!(
+                                "前置中转组「{}」主节点不可达，已自动切换至 {} ({}ms)",
+                                ug.name, best_tag, best_delay
+                            ),
+                        );
                     }
                 }
                 _ => {}
