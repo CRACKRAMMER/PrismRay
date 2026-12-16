@@ -420,7 +420,7 @@ jobs:
           test -n "$ZB_BIN"
           install -Dm755 "$ZB_BIN" "$HOME/.cargo/bin/cargo-zigbuild"
           rm -rf "$TMP_ZB"
-          cargo zigbuild --version
+          cargo-zigbuild --version
       - name: Build production Web frontend
         working-directory: frontend
         run: |
