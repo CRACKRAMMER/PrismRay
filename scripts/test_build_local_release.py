@@ -69,6 +69,16 @@ class BuildLocalReleaseVersioningTests(unittest.TestCase):
             self.assertIn('foo = { version = "0.1.0" }', (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('"v1.0.2"', (root / 'frontend/src/lib/i18n.ts').read_text(encoding='utf-8'))
 
+    def test_next_patch_version_upgrades_over_installed_release(self):
+        self.assertEqual(blr.next_patch_version('2.0.0'), '2.0.1')
+        self.assertEqual(blr.next_patch_version('1.2.9'), '1.2.10')
+        release_200 = blr.compute_android_version_code('2.0.0', None)
+        local_201_1 = blr.compute_android_version_code(blr.next_patch_version('2.0.0'), 1)
+        release_201 = blr.compute_android_version_code('2.0.1', None)
+        self.assertLess(release_200, local_201_1)
+        self.assertLess(local_201_1, release_201)
+        self.assertEqual(local_201_1, 20_001_001)
+
     def test_format_versioned_artifact_names(self):
         self.assertEqual(
             blr.format_versioned_artifact_name('1.0.1-local.1', 'android-arm64.apk'),

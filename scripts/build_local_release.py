@@ -147,6 +147,15 @@ def build_headless_archives(output_dir: Path, *, version: str | None = None) -> 
 SEMVER_RE = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$')
 
 
+def next_patch_version(version: str) -> str:
+    """Return MAJOR.MINOR.(PATCH+1) so local APKs cleanly upgrade over installed MAJOR.MINOR.PATCH releases."""
+    match = SEMVER_RE.fullmatch(version.strip())
+    if not match:
+        raise ValueError(f'Invalid semver version: {version!r}')
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    return f'{major}.{minor}.{patch + 1}'
+
+
 def compute_android_version_code(version: str, local_seq: int | None = None) -> int:
     """Mirror frontend/src-tauri/gen/android/app/build.gradle.kts monotonic versionCode formula."""
     match = SEMVER_RE.fullmatch(version.strip())
@@ -316,6 +325,7 @@ def build_android_apk(
     force_download_cores: bool = False,
     local_build_seq: int | None = None,
     use_release_version_code: bool = False,
+    android_base_version: str | None = None,
 ) -> Path:
     jni_dir = ROOT / 'frontend' / 'src-tauri' / 'gen' / 'android' / 'app' / 'src' / 'main' / 'jniLibs' / 'arm64-v8a'
     has_staged_cores = (
@@ -324,9 +334,16 @@ def build_android_apk(
         and (jni_dir / 'libhev-socks5-tunnel.so').is_file()
     )
     release_signed = has_android_release_signing()
-    base_version = read_repo_version(ROOT)
+    repo_version = read_repo_version(ROOT)
     seq: int | None = None
-    if not use_release_version_code:
+    if use_release_version_code:
+        base_version = (android_base_version or repo_version).strip().lstrip('vV')
+    else:
+        base_version = (
+            android_base_version.strip().lstrip('vV')
+            if android_base_version and android_base_version.strip()
+            else next_patch_version(repo_version)
+        )
         seq = local_build_seq if local_build_seq is not None else next_local_build_seq(output_dir / '.local_build_seq.json', base_version)
     resolved_code = compute_android_version_code(base_version, seq)
     resolved_name = f'{base_version}-local.{seq}' if seq is not None else base_version
@@ -355,8 +372,13 @@ def build_android_apk(
         }
         if seq is not None:
             env['PRISMRAY_ANDROID_LOCAL_BUILD_SEQ'] = str(seq)
+            env['PRISMRAY_ANDROID_LOCAL_BASE_VERSION'] = base_version
         else:
             env.pop('PRISMRAY_ANDROID_LOCAL_BUILD_SEQ', None)
+            if base_version != repo_version:
+                env['PRISMRAY_ANDROID_LOCAL_BASE_VERSION'] = base_version
+            else:
+                env.pop('PRISMRAY_ANDROID_LOCAL_BASE_VERSION', None)
         if java_home:
             env['JAVA_HOME'] = java_home
             env['PATH'] = f'{java_home}/bin:{env.get("PATH", "")}'
@@ -388,8 +410,13 @@ def build_android_apk(
         debug_env = dict(os.environ)
         if seq is not None:
             debug_env['PRISMRAY_ANDROID_LOCAL_BUILD_SEQ'] = str(seq)
+            debug_env['PRISMRAY_ANDROID_LOCAL_BASE_VERSION'] = base_version
         else:
             debug_env.pop('PRISMRAY_ANDROID_LOCAL_BUILD_SEQ', None)
+            if base_version != repo_version:
+                debug_env['PRISMRAY_ANDROID_LOCAL_BASE_VERSION'] = base_version
+            else:
+                debug_env.pop('PRISMRAY_ANDROID_LOCAL_BASE_VERSION', None)
         cmd = [sys.executable, str(ROOT / 'scripts' / 'android_studio_dev.py'), '--abis', 'arm64-v8a']
         if has_staged_cores and not force_download_cores:
             cmd.append('--skip-cores')
@@ -471,6 +498,11 @@ def main() -> int:
         help='Synchronize repository version across manifests, i18n, and Go backend (e.g. 1.0.2) before building',
     )
     parser.add_argument(
+        '--android-base-version',
+        default='',
+        help='Override Android local base semver (defaults to next patch above repo version, e.g. 2.0.1 for repo 2.0.0)',
+    )
+    parser.add_argument(
         '--android-local-seq',
         type=int,
         default=None,
@@ -510,6 +542,7 @@ def main() -> int:
                 force_download_cores=args.download_android_cores,
                 local_build_seq=args.android_local_seq,
                 use_release_version_code=args.release_version_code,
+                android_base_version=args.android_base_version or None,
             )
         )
 
