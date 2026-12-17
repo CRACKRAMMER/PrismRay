@@ -378,14 +378,14 @@ pub async fn handle_auth_initialize(
     let trusted = s.desktop_trusted_headers(&headers);
     let ip = client_ip_str(connect_info);
     let auth_clone = auth.clone();
-    let pw = req.password;
+    let pw = Zeroizing::new(req.password);
     let boot = req.bootstrap_token.trim().to_string();
     let token = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
         auth_clone
-            .initialize(&pw, &boot, trusted)
+            .initialize_with_ip(&pw, &boot, trusted, &ip)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         auth_clone
-            .login(&pw, &ip)
+            .issue_session()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await
@@ -842,20 +842,34 @@ pub struct SudoCacheReq {
 
 pub async fn handle_put_sudo_cache(
     State(s): State<Arc<ApiServer>>,
+    connect_info: MaybeConnectInfo,
     Json(req): Json<SudoCacheReq>,
 ) -> Result<Json<Value>, ApiError> {
-    if req.password.is_empty() {
+    let pw = Zeroizing::new(req.password);
+    if pw.is_empty() {
         return Err(ApiError::bad_request("sudo password is required"));
     }
+    let ip = client_ip_str(connect_info);
+    if let Some(auth) = s.auth() {
+        auth.check_ip_rate_limit(&ip)
+            .map_err(|e| ApiError::new(StatusCode::TOO_MANY_REQUESTS, e))?;
+    }
     if cfg!(any(target_os = "linux", target_os = "macos")) {
-        let mut pw_buf = Zeroizing::new(Vec::with_capacity(req.password.len() + 1));
-        pw_buf.extend_from_slice(req.password.as_bytes());
+        let Some(sudo_bin) = crate::tun::find_admin_tool("sudo") else {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "未找到可信的系统 sudo 工具",
+            ));
+        };
+        let mut pw_buf = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
+        pw_buf.extend_from_slice(pw.as_bytes());
         pw_buf.push(b'\n');
-        let mut child = Command::new("sudo")
+        let mut child = Command::new(&sudo_bin)
             .args(["-S", "-k", "-p", "", "-v"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "sudo 密码验证失败"))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -864,14 +878,25 @@ pub async fn handle_put_sudo_cache(
         }
         let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
             .await
-            .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "sudo 密码验证超时"))?
+            .map_err(|_| {
+                if let Some(auth) = s.auth() {
+                    auth.record_ip_failure(&ip);
+                }
+                ApiError::new(StatusCode::UNAUTHORIZED, "sudo 密码验证超时")
+            })?
             .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "sudo 密码验证失败"))?;
         if !status.success() {
+            if let Some(auth) = s.auth() {
+                auth.record_ip_failure(&ip);
+            }
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "sudo 密码验证失败"));
+        }
+        if let Some(auth) = s.auth() {
+            auth.clear_ip_rate_limit(&ip);
         }
     }
     s.store
-        .put_secret("security.sudo_password", req.password.as_bytes())
+        .put_secret("security.sudo_password", pw.as_bytes())
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({"cached": true})))
 }

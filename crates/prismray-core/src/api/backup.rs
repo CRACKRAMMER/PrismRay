@@ -669,6 +669,29 @@ pub async fn handle_post_backup(
 
     let has_nodes = has_non_null_section(&top, "nodes");
     let has_listeners = has_non_null_section(&top, "listeners");
+    let has_groups = has_non_null_section(&top, "groups");
+    let check_nodes = if has_nodes { &b.nodes } else { &prev_nodes };
+    let check_groups = if has_groups { &b.groups } else { &prev_groups };
+    if has_nodes || has_groups {
+        validate_all_detours(check_nodes, check_groups).map_err(ApiError::bad_request)?;
+    }
+    if has_listeners {
+        let mut used_ports: HashSet<(String, i32)> = HashSet::new();
+        for l in &b.listeners {
+            if !is_valid_bind_host(&l.address) {
+                return Err(ApiError::bad_request(format!(
+                    "invalid listener bind address {:?}",
+                    l.address
+                )));
+            }
+            if !used_ports.insert((l.address.trim().to_ascii_lowercase(), l.port)) {
+                return Err(ApiError::bad_request(format!(
+                    "duplicate listener bind {}:{}",
+                    l.address, l.port
+                )));
+            }
+        }
+    }
     if has_nodes || has_listeners {
         let restore_nodes = if has_nodes { &b.nodes } else { &prev_nodes };
         let restore_listeners = if has_listeners {
@@ -795,20 +818,33 @@ pub async fn handle_post_backup(
                 let Ok(clean_path) = clean_path else {
                     continue;
                 };
-                let mut clean_url = rs.url.clone();
-                if rs.source_type == "remote" {
+                let source_type = if rs.source_type.trim().is_empty() {
+                    "remote"
+                } else {
+                    rs.source_type.trim()
+                };
+                if !matches!(source_type, "remote" | "local" | "inline") {
+                    continue;
+                }
+                let mut clean_url = String::new();
+                if source_type == "remote" {
                     let Ok(valid_u) = validate_ruleset_url(&rs.url) else {
                         continue;
                     };
                     clean_url = valid_u;
                 }
+                let saved_path = if source_type == "inline" {
+                    String::new()
+                } else {
+                    clean_path
+                };
                 if let Err(e) = s.store.save_rule_set(RuleSetRecord {
                     id: id.to_string(),
                     tag: tag.to_string(),
                     format: rs.format.clone(),
-                    source_type: rs.source_type.clone(),
+                    source_type: source_type.to_string(),
                     url: clean_url,
-                    local_path: clean_path,
+                    local_path: saved_path,
                     update_interval: rs.update_interval.clone(),
                     enabled: rs.enabled,
                     last_synced_at: rs.last_synced_at.clone(),
@@ -953,6 +989,7 @@ async fn handle_merge_backup(
         }
         if !(1..=65535).contains(&l.port)
             || l.address.is_empty()
+            || !is_valid_bind_host(&l.address)
             || !matches!(l.protocol.as_str(), "http" | "socks" | "mixed")
         {
             return Err(ApiError::bad_request(format!(
@@ -994,6 +1031,30 @@ async fn handle_merge_backup(
                 )));
             }
         }
+    }
+    {
+        let mut merged_nodes: HashMap<String, Node> = s
+            .store
+            .list_nodes()
+            .into_iter()
+            .map(|n| (n.id.clone(), n))
+            .collect();
+        for n in &b.nodes {
+            merged_nodes.insert(n.id.clone(), n.clone());
+        }
+        let mut merged_groups: HashMap<String, Group> = s
+            .store
+            .list_groups()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+        for g in &b.groups {
+            merged_groups.insert(g.id.clone(), g.clone());
+        }
+        let all_nodes: Vec<Node> = merged_nodes.into_values().collect();
+        let all_groups: Vec<Group> = merged_groups.into_values().collect();
+        validate_all_detours(&all_nodes, &all_groups).map_err(ApiError::bad_request)?;
     }
 
     let rollback = s.capture_backup_rollback();

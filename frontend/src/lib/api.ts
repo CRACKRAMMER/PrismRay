@@ -1354,7 +1354,7 @@ export const api = {
   addNode: (node: Omit<NodeConfig, "id"> & { id?: string }) =>
     axios.post<NodeConfig>(apiUrl("/nodes"), node).then((r) => r.data),
   updateNode: (id: string, node: NodeConfig) =>
-    axios.put<NodeConfig>(apiUrl(`/nodes/${id}`), node).then((r) => r.data),
+    axios.put<NodeConfig>(apiUrl(`/nodes/${encodeURIComponent(id)}`), node).then((r) => r.data),
   batchNodes: (payload: {
     action?: "update" | "delete";
     ids: string[];
@@ -1365,8 +1365,8 @@ export const api = {
     remove_tag?: string;
     favorite?: boolean;
   }) => axios.patch<{ updated: number; deleted: number }>(apiUrl("/nodes/batch"), payload).then((r) => r.data),
-  deleteNode: (id: string) => axios.delete(apiUrl(`/nodes/${id}`)),
-  getNodeUri: (id: string) => axios.get<{ uri: string }>(apiUrl(`/nodes/${id}/uri`)).then((r) => r.data),
+  deleteNode: (id: string) => axios.delete(apiUrl(`/nodes/${encodeURIComponent(id)}`)),
+  getNodeUri: (id: string) => axios.get<{ uri: string }>(apiUrl(`/nodes/${encodeURIComponent(id)}/uri`)).then((r) => r.data),
   probeNodes: (payload?: { node_ids?: string[]; mode?: ProbeMode; url?: string; timeout_ms?: number }) =>
     axios
       .post<{
@@ -1386,7 +1386,7 @@ export const api = {
         up_speed_mbps?: number;
         mode?: ProbeMode;
         error?: string;
-      }>(apiUrl(`/nodes/${id}/probe`), payload || {})
+      }>(apiUrl(`/nodes/${encodeURIComponent(id)}/probe`), payload || {})
       .then((r) => r.data),
 
   getNodeTabs: () => axios.get<{ tabs: string[] }>(apiUrl("/node-tabs")).then((r) => r.data),
@@ -1397,8 +1397,8 @@ export const api = {
   createGroup: (group: Partial<GroupConfig> & { name: string; strategy: string; node_ids: string[] }) =>
     axios.post<GroupConfig>(apiUrl("/groups"), group).then((r) => r.data),
   updateGroup: (id: string, group: GroupConfig) =>
-    axios.put<GroupConfig>(apiUrl(`/groups/${id}`), group).then((r) => r.data),
-  deleteGroup: (id: string) => axios.delete(apiUrl(`/groups/${id}`)),
+    axios.put<GroupConfig>(apiUrl(`/groups/${encodeURIComponent(id)}`), group).then((r) => r.data),
+  deleteGroup: (id: string) => axios.delete(apiUrl(`/groups/${encodeURIComponent(id)}`)),
   reorderGroups: (groupIds: string[]) =>
     axios.put<GroupConfig[]>(apiUrl("/groups/reorder"), { group_ids: groupIds }).then((r) => r.data),
   probeGroup: (id: string, payload?: { mode?: ProbeMode; priority_rule?: string; url?: string }) =>
@@ -1409,11 +1409,11 @@ export const api = {
         switched: boolean;
         priority_rule: string;
         mode?: ProbeMode;
-      }>(apiUrl(`/groups/${id}/probe`), payload || {})
+      }>(apiUrl(`/groups/${encodeURIComponent(id)}/probe`), payload || {})
       .then((r) => r.data),
   selectGroupNode: (groupId: string, nodeId: string, auto?: boolean) =>
     axios
-      .put<{ group_id: string; node_id: string; manual_pin?: boolean }>(apiUrl(`/groups/${groupId}/select`), {
+      .put<{ group_id: string; node_id: string; manual_pin?: boolean }>(apiUrl(`/groups/${encodeURIComponent(groupId)}/select`), {
         node_id: nodeId,
         auto,
       })
@@ -1424,7 +1424,7 @@ export const api = {
     axios.put<HealthSettings>(apiUrl("/health-settings"), settings).then((r) => r.data),
 
   getConnections: () => axios.get<ConnectionsSnapshot>(apiUrl("/connections")).then((r) => r.data),
-  closeConnection: (id: string) => axios.delete(apiUrl(`/connections/${id}`)),
+  closeConnection: (id: string) => axios.delete(apiUrl(`/connections/${encodeURIComponent(id)}`)),
   closeAllConnections: () => axios.delete(apiUrl("/connections")),
 
   listSubscriptions: () => axios.get<SubscriptionRecord[]>(apiUrl("/subscriptions")).then((r) => r.data),
@@ -1444,11 +1444,11 @@ export const api = {
       include_regex?: string;
       exclude_regex?: string;
     },
-  ) => axios.put<SubscriptionRecord>(apiUrl(`/subscriptions/${id}`), payload).then((r) => r.data),
+  ) => axios.put<SubscriptionRecord>(apiUrl(`/subscriptions/${encodeURIComponent(id)}`), payload).then((r) => r.data),
   deleteSubscription: (id: string) =>
-    axios.delete<SubscriptionRecord[]>(apiUrl(`/subscriptions/${id}`)).then((r) => r.data),
+    axios.delete<SubscriptionRecord[]>(apiUrl(`/subscriptions/${encodeURIComponent(id)}`)).then((r) => r.data),
   refreshSubscription: (id: string) =>
-    axios.post<SubscriptionRecord>(apiUrl(`/subscriptions/${id}/refresh`)).then((r) => r.data),
+    axios.post<SubscriptionRecord>(apiUrl(`/subscriptions/${encodeURIComponent(id)}/refresh`)).then((r) => r.data),
   refreshAllSubscriptions: () =>
     axios.post<SubscriptionRefreshAllResult>(apiUrl("/subscriptions/refresh-all")).then((r) => r.data),
   importSubscription: (payload: { url?: string; content?: string }) =>
@@ -1483,11 +1483,11 @@ export const api = {
       tailscale_enabled?: boolean;
       clear_tailscale_enabled?: boolean;
     },
-  ) => axios.put<ProfilesListResponse>(apiUrl(`/profiles/${id}`), payload).then((r) => r.data),
+  ) => axios.put<ProfilesListResponse>(apiUrl(`/profiles/${encodeURIComponent(id)}`), payload).then((r) => r.data),
   deleteProfile: (id: string) =>
-    axios.delete<ProfilesListResponse>(apiUrl(`/profiles/${id}`)).then((r) => r.data),
+    axios.delete<ProfilesListResponse>(apiUrl(`/profiles/${encodeURIComponent(id)}`)).then((r) => r.data),
   activateProfile: (id: string) =>
-    axios.post<ProfilesListResponse>(apiUrl(`/profiles/${id}/activate`)).then((r) => r.data),
+    axios.post<ProfilesListResponse>(apiUrl(`/profiles/${encodeURIComponent(id)}/activate`)).then((r) => r.data),
 
   getTailscale: () => axios.get<TailscaleResponse>(apiUrl("/tailscale")).then((r) => r.data),
   saveTailscale: (cfg: TailscaleConfig) => axios.put<TailscaleResponse>(apiUrl("/tailscale"), cfg).then((r) => r.data),
@@ -1538,7 +1538,7 @@ export const api = {
   listRuleSets: () => axios.get<RuleSetSpec[]>(apiUrl("/rulesets")).then((r) => r.data),
   saveRuleSet: (spec: Partial<RuleSetSpec> & { tag: string }) =>
     axios.post<RuleSetSpec[]>(apiUrl("/rulesets"), spec).then((r) => r.data),
-  deleteRuleSet: (id: string) => axios.delete<RuleSetSpec[]>(apiUrl(`/rulesets/${id}`)).then((r) => r.data),
+  deleteRuleSet: (id: string) => axios.delete<RuleSetSpec[]>(apiUrl(`/rulesets/${encodeURIComponent(id)}`)).then((r) => r.data),
   restoreBuiltinRuleSets: () =>
     axios.post<RuleSetSpec[]>(apiUrl("/rulesets/restore-builtins")).then((r) => r.data),
   syncRuleSets: (ids?: string[]) =>
@@ -1575,8 +1575,8 @@ export const api = {
   addListener: (lis: Omit<ListenConfig, "id">) =>
     axios.post<ListenConfig>(apiUrl("/listeners"), lis).then((r) => r.data),
   updateListener: (id: string, lis: ListenConfig) =>
-    axios.put<ListenConfig>(apiUrl(`/listeners/${id}`), lis).then((r) => r.data),
-  deleteListener: (id: string) => axios.delete(apiUrl(`/listeners/${id}`)),
+    axios.put<ListenConfig>(apiUrl(`/listeners/${encodeURIComponent(id)}`), lis).then((r) => r.data),
+  deleteListener: (id: string) => axios.delete(apiUrl(`/listeners/${encodeURIComponent(id)}`)),
   applyListeners: () => axios.post<ProcessStatus>(apiUrl("/listeners/apply")).then((r) => r.data),
 
   checkAppUpdate: (includePrerelease = false) =>

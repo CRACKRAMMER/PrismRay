@@ -7,7 +7,8 @@ pub mod types;
 
 pub use compiler::{
     generate_config, generate_multi_listener_config, generate_probe_config,
-    generate_sidecar_config, generate_sidecar_config_with_interface, BridgeSpec,
+    generate_probe_config_with_opts, generate_sidecar_config,
+    generate_sidecar_config_with_interface, BridgeSpec,
 };
 pub use preferences::Preferences;
 pub use stats::{

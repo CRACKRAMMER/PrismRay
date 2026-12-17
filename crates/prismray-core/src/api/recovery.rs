@@ -482,6 +482,13 @@ impl ApiServer {
         (attempt, delay)
     }
 
+    pub fn reset_outage_backoff_for_network_change(&self) {
+        let mut ks = self.ks_mu.write().unwrap();
+        ks.next_recovery_probe_at = None;
+        ks.next_recovery_probe_utc = None;
+        ks.last_kill_switch_check = None;
+    }
+
     pub fn clear_kill_switch(&self) {
         let mut ks = self.ks_mu.write().unwrap();
         *ks = KillSwitchState::default();
@@ -566,7 +573,7 @@ impl ApiServer {
             timeout_ms = compute_probe_timeout_ms(DEFAULT_CONNECT_TIMEOUT_SEC, 0);
         }
         let orch = self.ensure_orchestrator();
-        let mut cands = Vec::with_capacity(g.node_ids.len());
+        let mut cands: Vec<(String, String, i32)> = Vec::with_capacity(g.node_ids.len());
         for nid in &g.node_ids {
             let mut tag = node_tag(nid);
             if !g.detour_id.trim().is_empty() {
@@ -576,38 +583,54 @@ impl ApiServer {
                 }
             }
             if orch.has_loaded_tag(&tag) {
-                cands.push((nid.clone(), tag));
+                let prev_lat = self.store.get_node(nid).map(|n| n.latency).unwrap_or(0);
+                cands.push((nid.clone(), tag, prev_lat));
             }
         }
         if cands.is_empty() {
             return (String::new(), String::new(), 0);
         }
+        // Probe recently-healthy nodes first so wave 1 discovers a working peer quickly.
+        cands.sort_by_key(|(_, _, lat)| {
+            if *lat > 0 {
+                (0u8, *lat)
+            } else if *lat == 0 {
+                (1u8, 0)
+            } else {
+                (2u8, i32::MAX)
+            }
+        });
         let sem = Arc::new(Semaphore::new(6));
-        let mut tasks = Vec::with_capacity(cands.len());
-        for (nid, tag) in cands {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (nid, tag, _) in cands {
             let sem_c = Arc::clone(&sem);
             let clash_c = clash.clone();
             let store_c = Arc::clone(&self.store);
             let url_c = test_url.to_string();
-            tasks.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok();
+                let is_relayed_tag = tag.contains("--via-");
                 match clash_c.probe_delay(&tag, &url_c, timeout_ms).await {
                     Ok(d) if d > 0 => {
-                        let _ = store_c.update_latency(&nid, d);
+                        if !is_relayed_tag {
+                            let _ = store_c.update_latency(&nid, d);
+                        }
                         Some((nid, tag, d))
                     }
                     _ => {
-                        let _ = store_c.update_latency(&nid, -1);
+                        if !is_relayed_tag {
+                            let _ = store_c.update_latency(&nid, -1);
+                        }
                         None
                     }
                 }
-            }));
+            });
         }
         let mut best_nid = String::new();
         let mut best_tag = String::new();
         let mut best_delay = 0i32;
-        for t in tasks {
-            if let Ok(Some((nid, tag, d))) = t.await {
+        while let Some(res_join) = join_set.join_next().await {
+            if let Ok(Some((nid, tag, d))) = res_join {
                 if best_delay == 0 || d < best_delay {
                     best_delay = d;
                     best_nid = nid;
@@ -645,8 +668,13 @@ impl ApiServer {
             }
         }
         if !g.node_ids.is_empty() {
+            let waves = g.node_ids.len().div_ceil(6).max(1) as u64;
+            let wave_budget_ms = waves
+                .saturating_mul(timeout_ms.max(1000) as u64)
+                .saturating_add(3000)
+                .min(60_000);
             if let Ok((_, bt, bd)) = tokio::time::timeout(
-                Duration::from_millis((timeout_ms + 2500) as u64),
+                Duration::from_millis(wave_budget_ms),
                 self.find_healthy_selector_peer_with_timeout(g, test_url, timeout_ms, client),
             )
             .await
@@ -705,6 +733,27 @@ impl ApiServer {
         hs: &HealthSettings,
         clash: Option<&ClashClient>,
     ) {
+        let mut visited = HashSet::new();
+        self.probe_upstream_detour_groups_dedup(
+            active_node_id,
+            active_group_id,
+            test_url,
+            hs,
+            clash,
+            &mut visited,
+        )
+        .await;
+    }
+
+    pub async fn probe_upstream_detour_groups_dedup(
+        &self,
+        active_node_id: &str,
+        active_group_id: &str,
+        test_url: &str,
+        hs: &HealthSettings,
+        clash: Option<&ClashClient>,
+        visited: &mut HashSet<String>,
+    ) {
         let Some(client) = clash else {
             return;
         };
@@ -723,6 +772,9 @@ impl ApiServer {
         }
         let orch = self.ensure_orchestrator();
         for ug in upstream {
+            if !visited.insert(ug.id.clone()) {
+                continue;
+            }
             let hops = detour_chain_hops_for_group(&ug, &all_nodes, &all_groups);
             let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
             match canonical_group_strategy(&ug.strategy).as_str() {
@@ -805,29 +857,33 @@ impl ApiServer {
             return;
         }
 
+        let is_real_probe_ok =
+            |res: &ProbeResult| res.mode != "ping" && res.error.is_empty() && res.latency_ms > 0;
+
         let mut healthy_active = false;
         let mut healthy_node_id = String::new();
         let mut healthy_delay = 0i64;
+        let mut active_group_opt: Option<Group> = None;
         if !rs.active_group_id.is_empty() {
             if let Ok(groups) = self.store.list_groups() {
                 if let Some(g) = groups.into_iter().find(|g| g.id == rs.active_group_id) {
-                    for nid in g.node_ids {
-                        if let Some(res) = results.get(&nid) {
-                            if res.error.is_empty()
-                                && res.latency_ms > 0
+                    for nid in &g.node_ids {
+                        if let Some(res) = results.get(nid) {
+                            if is_real_probe_ok(res)
                                 && (!healthy_active || res.latency_ms < healthy_delay)
                             {
                                 healthy_active = true;
-                                healthy_node_id = nid;
+                                healthy_node_id = nid.clone();
                                 healthy_delay = res.latency_ms;
                             }
                         }
                     }
+                    active_group_opt = Some(g);
                 }
             }
         } else if !rs.active_node_id.is_empty() {
             if let Some(res) = results.get(&rs.active_node_id) {
-                if res.error.is_empty() && res.latency_ms > 0 {
+                if is_real_probe_ok(res) {
                     healthy_active = true;
                     healthy_node_id = rs.active_node_id.clone();
                     healthy_delay = res.latency_ms;
@@ -836,6 +892,34 @@ impl ApiServer {
         }
 
         if healthy_active {
+            // For active selector groups, ensure the selector itself actually points to the healthy node.
+            if let Some(ref ag) = active_group_opt {
+                if canonical_group_strategy(&ag.strategy) == "selector"
+                    && ag.selected_node_id != healthy_node_id
+                {
+                    let hs = self.health_settings().unwrap_or_default();
+                    if !effective_group_auto_failover(ag, hs.failover) {
+                        return;
+                    }
+                    let mut next_tag = node_tag(&healthy_node_id);
+                    if !ag.detour_id.trim().is_empty() {
+                        let scoped = group_scoped_node_tag(&healthy_node_id, &ag.id);
+                        if orch.has_loaded_tag(&scoped) {
+                            next_tag = scoped;
+                        }
+                    }
+                    if orch
+                        .hot_switch(&group_tag(&ag.id), &next_tag)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = self
+                        .store
+                        .set_group_selection(&ag.id, &healthy_node_id, false);
+                }
+            }
             let was_outage = self.reset_kill_switch_failures();
             let need_switch = was_outage
                 || st.active_tag == BLOCK_OUTBOUND_TAG
@@ -867,12 +951,13 @@ impl ApiServer {
         ) {
             for nid in ug.node_ids {
                 if let Some(res) = results.get(&nid) {
-                    if res.error.is_empty() && res.latency_ms > 0 {
+                    if is_real_probe_ok(res) {
+                        self.reset_outage_backoff_for_network_change();
                         let s_bg = Arc::clone(self);
                         tokio::spawn(async move {
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(20),
-                                s_bg.evaluate_outage_once(),
+                                s_bg.try_evaluate_outage_once(),
                             )
                             .await;
                         });
@@ -1229,7 +1314,7 @@ impl ApiServer {
                     self.record_outage_backoff(&probe_tag, &reason, false, all_group_timed_out);
                 if st.active_tag != "direct" {
                     let _ = orch.hot_switch("proxy", "direct").await;
-                    orch.restore_all_lb_shards().await;
+                    orch.direct_all_lb_shards().await;
                 }
                 if !was_outage {
                     orch.append_log(
@@ -1299,14 +1384,19 @@ impl ApiServer {
             let all_groups = self.store.list_groups().unwrap_or_default();
             let hops = detour_chain_hops_for_node(&node.id, &g.id, &all_nodes, &all_groups);
             let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
+            let is_relayed_tag = tag.contains("--via-");
             match orch.probe_proxy_delay(&tag, test_url, timeout_ms).await {
                 Ok(d) if d > 0 => {
-                    let _ = self.store.update_latency(&node.id, d);
+                    if !is_relayed_tag {
+                        let _ = self.store.update_latency(&node.id, d);
+                    }
                     return Ok(d as i64);
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let _ = self.store.update_latency(&node.id, -1);
+                    if !is_relayed_tag {
+                        let _ = self.store.update_latency(&node.id, -1);
+                    }
                     return Err(e);
                 }
             }
@@ -1335,8 +1425,7 @@ impl ApiServer {
         }
         let all_nodes = self.store.list_nodes();
         let all_groups = self.store.list_groups().unwrap_or_default();
-        let (local_dns, android_mode, protect_path, android_netif_path, default_mark) =
-            self.probe_env_options();
+        let env = self.probe_env_options();
         let results = self
             .ensure_orchestrator()
             .probe_nodes_with_options(
@@ -1344,11 +1433,13 @@ impl ApiServer {
                 ProbeOptions {
                     mode: "urltest".into(),
                     test_url: v.url.clone(),
-                    local_dns,
-                    android_mode,
-                    protect_path,
-                    android_netif_path,
-                    default_mark,
+                    local_dns: env.local_dns,
+                    android_mode: env.android_mode,
+                    protect_path: env.protect_path,
+                    android_netif_path: env.android_netif_path,
+                    default_mark: env.default_mark,
+                    default_interface: env.default_interface,
+                    disable_ipv6: env.disable_ipv6,
                     timeout: Duration::from_millis(compute_probe_timeout_ms(
                         v.connect_timeout_seconds,
                         1,
@@ -1385,16 +1476,17 @@ impl ApiServer {
             }
             *last_h = Some(Instant::now());
         }
-        match self.refresh_listener_health(&v).await {
-            Ok(()) => self.set_listener_health_state(""),
-            Err(e) => self.set_listener_health_state(&e),
-        }
-
         let rs = self.runtime_state();
         if !rs.want_running {
             return;
         }
         let running = self.ensure_orchestrator().status().running;
+        if running {
+            match self.refresh_listener_health(&v).await {
+                Ok(()) => self.set_listener_health_state(""),
+                Err(e) => self.set_listener_health_state(&e),
+            }
+        }
         if v.recover
             && !running
             && (!rs.active_node_id.is_empty() || !rs.active_group_id.is_empty())
@@ -1438,6 +1530,17 @@ impl ApiServer {
                         };
                         let trigger = effective_group_failover_trigger(&g);
                         let high_lat_ms = effective_group_high_latency_ms(&g, &v);
+                        if !g.detour_id.trim().is_empty() || !pinned.detour_id.trim().is_empty() {
+                            let clash = self.ensure_orchestrator().clash_client();
+                            self.probe_upstream_detour_groups(
+                                &pinned.id,
+                                &g.id,
+                                &v.url,
+                                &v,
+                                clash.as_ref(),
+                            )
+                            .await;
+                        }
                         match self.probe_group_member_smart(&g, &pinned, &v.url).await {
                             Ok(lat) if lat > 0 => {
                                 if trigger == "unavailable_only" || lat < high_lat_ms {
@@ -1486,8 +1589,7 @@ impl ApiServer {
             return;
         }
         let all_groups = self.store.list_groups().unwrap_or_default();
-        let (local_dns, android_mode, protect_path, android_netif_path, default_mark) =
-            self.probe_env_options();
+        let env = self.probe_env_options();
         let results = self
             .ensure_orchestrator()
             .probe_nodes_with_options(
@@ -1495,11 +1597,13 @@ impl ApiServer {
                 ProbeOptions {
                     mode: "urltest".into(),
                     test_url: v.url.clone(),
-                    local_dns,
-                    android_mode,
-                    protect_path,
-                    android_netif_path,
-                    default_mark,
+                    local_dns: env.local_dns,
+                    android_mode: env.android_mode,
+                    protect_path: env.protect_path,
+                    android_netif_path: env.android_netif_path,
+                    default_mark: env.default_mark,
+                    default_interface: env.default_interface,
+                    disable_ipv6: env.disable_ipv6,
                     timeout: Duration::from_millis(compute_probe_timeout_ms(
                         v.connect_timeout_seconds,
                         1,
@@ -1778,13 +1882,20 @@ impl ApiServer {
         if node_hops > 0 && clash.is_some() {
             let _ = tokio::time::timeout(
                 Duration::from_millis((node_timeout_ms + 4000) as u64),
-                self.probe_upstream_detour_groups(&node_id, "", &test_url, &hs, clash.as_ref()),
+                self.probe_upstream_detour_groups(
+                    &node_id,
+                    &rs.active_group_id,
+                    &test_url,
+                    &hs,
+                    clash.as_ref(),
+                ),
             )
             .await;
         }
 
         let mut unreachable = true;
         let mut measured_ms = 0i64;
+        let is_relayed_raw_tag = raw_tag.contains("--via-");
         if orch.has_loaded_tag(&raw_tag) {
             if let Ok(d) = orch
                 .probe_proxy_delay(&raw_tag, &test_url, node_timeout_ms)
@@ -1793,27 +1904,30 @@ impl ApiServer {
                 if d > 0 {
                     unreachable = false;
                     measured_ms = d as i64;
-                    let _ = self.store.update_latency(&node_id, d);
-                } else {
+                    if !is_relayed_raw_tag {
+                        let _ = self.store.update_latency(&node_id, d);
+                    }
+                } else if !is_relayed_raw_tag {
                     let _ = self.store.update_latency(&node_id, -1);
                 }
-            } else {
+            } else if !is_relayed_raw_tag {
                 let _ = self.store.update_latency(&node_id, -1);
             }
         } else if let Some(node) = self.store.get_node(&node_id) {
-            let (local_dns, android_mode, protect_path, android_netif_path, default_mark) =
-                self.probe_env_options();
+            let env = self.probe_env_options();
             let results = orch
                 .probe_nodes_with_options(
                     std::slice::from_ref(&node),
                     ProbeOptions {
                         mode: "urltest".into(),
                         test_url: test_url.clone(),
-                        local_dns,
-                        android_mode,
-                        protect_path,
-                        android_netif_path,
-                        default_mark,
+                        local_dns: env.local_dns,
+                        android_mode: env.android_mode,
+                        protect_path: env.protect_path,
+                        android_netif_path: env.android_netif_path,
+                        default_mark: env.default_mark,
+                        default_interface: env.default_interface,
+                        disable_ipv6: env.disable_ipv6,
                         timeout: Duration::from_millis(node_timeout_ms as u64),
                         all_nodes: all_nodes.clone(),
                         all_groups: groups.clone(),
@@ -1935,8 +2049,10 @@ pub async fn handle_put_health_settings(
     } else {
         v.connect_timeout_seconds = v.connect_timeout_seconds.clamp(2, 15);
     }
-    if v.tolerance_ms < 0 {
+    if v.tolerance_ms <= 0 {
         v.tolerance_ms = 50;
+    } else {
+        v.tolerance_ms = v.tolerance_ms.clamp(1, 10_000);
     }
     if v.high_latency_ms == 0 {
         v.high_latency_ms = DEFAULT_HIGH_LATENCY_MS;

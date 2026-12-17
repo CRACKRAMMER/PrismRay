@@ -741,7 +741,8 @@ class ProxyVpnService : VpnService() {
         return try {
             LocalSocket(LocalSocket.SOCKET_STREAM).use { client ->
                 client.connect(LocalSocketAddress(tunSocketPath, LocalSocketAddress.Namespace.FILESYSTEM))
-                client.soTimeout = 5000
+                // Match backend's 15s attach_android_native_tun reconcile timeout with headroom.
+                client.soTimeout = 16000
                 client.setFileDescriptorsForSend(arrayOf(pfd.fileDescriptor))
                 client.outputStream.write(byteArrayOf(1))
                 client.outputStream.flush()
@@ -1064,6 +1065,7 @@ class ProxyVpnService : VpnService() {
             var lastHevFailureMs = 0L
             var hevStableSinceMs = System.currentTimeMillis()
             var hevExhaustedReported = false
+            var consecutiveStoppedPolls = 0
             while (running.get() && sessionSeq.get() == mySeq && startGeneration.get() == startGen) {
                 // Zero-wakeup screen-off sleep: park completely until ACTION_SCREEN_ON or service stop.
                 if (!isScreenInteractive()) {
@@ -1118,9 +1120,15 @@ class ProxyVpnService : VpnService() {
                 }
                 val tel = queryAndroidTelemetry(includeTraffic = notifOnNow, readTimeoutMs = 3000)
                 if (tel != null) {
-                    if (!tel.optBoolean("running", true)) {
-                        scheduleStopVpnSession(notifyBackend = false, expectedGen = startGen)
-                        break
+                    val isReconciling = tel.optBoolean("reconciling", false)
+                    if (!tel.optBoolean("running", true) && !isReconciling) {
+                        consecutiveStoppedPolls += 1
+                        if (consecutiveStoppedPolls >= 3) {
+                            scheduleStopVpnSession(notifyBackend = false, expectedGen = startGen)
+                            break
+                        }
+                    } else {
+                        consecutiveStoppedPolls = 0
                     }
                     val label = tel.optString("active_label", "").trim()
                     if (label.isNotBlank() && label != activeLabel) {

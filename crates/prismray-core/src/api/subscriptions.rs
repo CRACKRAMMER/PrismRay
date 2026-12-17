@@ -25,7 +25,7 @@ use crate::singbox::system_mesh::{
 };
 use crate::storage::{StorageError, SubscriptionRecord};
 
-use super::ssrf::ssrf_safe_get;
+use super::ssrf::{read_response_limited, ssrf_safe_get};
 use super::tailscale::TAILSCALE_SETTING_KEY;
 use super::tools::{inspect_network_interfaces, resolve_effective_multi_nic_routing};
 use super::{new_random_id, ApiError, ApiServer};
@@ -278,13 +278,8 @@ impl ApiServer {
             .unwrap_or("")
             .to_string();
         let mut meta = parse_userinfo_header(&header_info);
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        let capped = if bytes.len() > (4 << 20) {
-            &bytes[..(4 << 20)]
-        } else {
-            &bytes[..]
-        };
-        let body = String::from_utf8_lossy(capped);
+        let bytes = read_response_limited(resp, 4 << 20).await?;
+        let body = String::from_utf8_lossy(&bytes);
         let res = parse_subscription_resilient(&body)?;
         if res.nodes.is_empty() {
             if let Some(first_skip) = res.skipped.first() {
@@ -574,6 +569,17 @@ impl ApiServer {
             let _ = self
                 .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
                 .await;
+            if nic_changed {
+                let snap = self.outage_snapshot();
+                if snap.tripped || snap.outage_active {
+                    self.reset_outage_backoff_for_network_change();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        self.try_evaluate_outage_once(),
+                    )
+                    .await;
+                }
+            }
         }
     }
 
@@ -952,16 +958,10 @@ pub async fn handle_import_subscription(
         {
             meta = parse_userinfo_header(info);
         }
-        let bytes = resp
-            .bytes()
+        let bytes = read_response_limited(resp, 4 << 20)
             .await
-            .map_err(|e| ApiError::bad_gateway(e.to_string()))?;
-        let capped = if bytes.len() > (4 << 20) {
-            &bytes[..(4 << 20)]
-        } else {
-            &bytes[..]
-        };
-        raw_content = String::from_utf8_lossy(capped).into_owned();
+            .map_err(ApiError::bad_gateway)?;
+        raw_content = String::from_utf8_lossy(&bytes).into_owned();
     }
 
     let mut res = parse_subscription_resilient(&raw_content).map_err(ApiError::bad_request)?;

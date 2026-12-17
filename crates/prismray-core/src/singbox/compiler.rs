@@ -136,6 +136,8 @@ pub struct CompileInput {
     pub cache_file_path: String,
     #[serde(default, alias = "HighLatencyMS")]
     pub high_latency_ms: i32,
+    #[serde(default, alias = "HealthPriorityRule")]
+    pub health_priority_rule: String,
     #[serde(default, alias = "ProbeURL")]
     pub probe_url: String,
     #[serde(default, alias = "ConnectTimeoutSeconds")]
@@ -431,7 +433,12 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             sel_members.push(auto_tag.clone());
             sel_members.extend(members.iter().cloned());
             let mut sel_def = auto_tag;
-            if (g.manual_pin || g.priority_rule.trim().eq_ignore_ascii_case("speed_first"))
+            let eff_priority = if g.priority_rule.trim().is_empty() {
+                input.health_priority_rule.trim()
+            } else {
+                g.priority_rule.trim()
+            };
+            if (g.manual_pin || eff_priority.eq_ignore_ascii_case("speed_first"))
                 && !def_tag.is_empty()
                 && members.iter().any(|m| m == &def_tag)
             {
@@ -721,7 +728,12 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 sel_members.push(auto_tag.clone());
                 sel_members.extend(scoped_members.iter().cloned());
                 sctx.outbounds[g_idx].insert("outbounds".into(), json!(sel_members));
-                if (g.manual_pin || g.priority_rule.trim().eq_ignore_ascii_case("speed_first"))
+                let eff_priority = if g.priority_rule.trim().is_empty() {
+                    input.health_priority_rule.trim()
+                } else {
+                    g.priority_rule.trim()
+                };
+                if (g.manual_pin || eff_priority.eq_ignore_ascii_case("speed_first"))
                     && !g.selected_node_id.is_empty()
                 {
                     if let Some(def_scoped) = scoped_by_member_id.get(&g.selected_node_id) {
@@ -764,7 +776,8 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         }
     }
 
-    // Wrap every active load-balance shard in its own selector (<tag> -> [memberTag, block-out])
+    // Wrap every active load-balance shard in its own selector (<tag> -> [memberTag, block-out(, direct)])
+    let lb_allow_direct_fallback = input.routing.effective_outage_policy() == "direct_fallback";
     for g in &input.groups {
         let gtag = group_tag(&g.id);
         let Some(orig_members) = lb_shards.get(&gtag).cloned() else {
@@ -779,7 +792,11 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             let mut sel = Map::new();
             sel.insert("type".into(), json!("selector"));
             sel.insert("tag".into(), json!(shard_sel_tag));
-            sel.insert("outbounds".into(), json!([member_tag, BLOCK_OUTBOUND_TAG]));
+            let mut shard_outbounds = vec![member_tag.clone(), BLOCK_OUTBOUND_TAG.to_string()];
+            if lb_allow_direct_fallback {
+                shard_outbounds.push("direct".to_string());
+            }
+            sel.insert("outbounds".into(), json!(shard_outbounds));
             sel.insert("default".into(), json!(member_tag));
             sel.insert("interrupt_exist_connections".into(), json!(true));
             outbounds.push(sel);
@@ -1100,4 +1117,102 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         skipped_naive,
         lb_shard_targets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_trojan(id: &str, ip: &str) -> Node {
+        Node {
+            id: id.into(),
+            name: id.into(),
+            protocol: Protocol::Trojan,
+            address: ip.into(),
+            port: 443,
+            password: "secret".into(),
+            security: "tls".into(),
+            sni: format!("{id}.example"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lb_shards_include_direct_only_under_direct_fallback() {
+        let mut routing = RoutingProfile::default_profile();
+        routing.outage_policy = "direct_fallback".into();
+        let out = compile(CompileInput {
+            nodes: vec![
+                dummy_trojan("n1", "198.51.100.1"),
+                dummy_trojan("n2", "198.51.100.2"),
+            ],
+            groups: vec![Group {
+                id: "glb".into(),
+                name: "LB".into(),
+                strategy: "loadbalance".into(),
+                node_ids: vec!["n1".into(), "n2".into()],
+                ..Default::default()
+            }],
+            active_group_id: "glb".into(),
+            routing,
+            mixed_listen: "127.0.0.1".into(),
+            mixed_port: 10808,
+            clash_api_port: 9090,
+            clash_api_secret: "sec".into(),
+            force_remote_rules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let doc: Value = serde_json::from_slice(&out.raw).unwrap();
+        let shard0 = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "lb-shard-glb-0")
+            .expect("missing lb-shard-glb-0");
+        let obs: Vec<&str> = shard0["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(obs, vec!["node-n1", "block-out", "direct"]);
+    }
+
+    #[test]
+    fn speed_first_group_defaults_to_selected_node() {
+        let out = compile(CompileInput {
+            nodes: vec![
+                dummy_trojan("n1", "198.51.100.1"),
+                dummy_trojan("n2", "198.51.100.2"),
+            ],
+            groups: vec![Group {
+                id: "gu".into(),
+                name: "Auto".into(),
+                strategy: "urltest".into(),
+                node_ids: vec!["n1".into(), "n2".into()],
+                selected_node_id: "n2".into(),
+                manual_pin: false,
+                priority_rule: "speed_first".into(),
+                ..Default::default()
+            }],
+            active_group_id: "gu".into(),
+            routing: RoutingProfile::default_profile(),
+            mixed_listen: "127.0.0.1".into(),
+            mixed_port: 10808,
+            clash_api_port: 9090,
+            clash_api_secret: "sec".into(),
+            force_remote_rules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let doc: Value = serde_json::from_slice(&out.raw).unwrap();
+        let grp = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "group-gu")
+            .expect("missing group-gu");
+        assert_eq!(grp["default"], "node-n2");
+    }
 }

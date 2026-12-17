@@ -203,7 +203,11 @@ impl ClashClient {
         } else {
             test_url
         };
-        let ms = if timeout_ms <= 0 { 5000 } else { timeout_ms };
+        let ms = if timeout_ms <= 0 {
+            5000
+        } else {
+            timeout_ms.clamp(1, 32767)
+        };
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("timeout", &ms.to_string())
             .append_pair("url", url_str)
@@ -221,8 +225,13 @@ impl ClashClient {
         let resp: DelayResp = self
             .do_json(Method::GET, &path, None::<&()>, req_timeout)
             .await?;
-        if resp.delay <= 0 && !resp.message.is_empty() {
-            return Err(format!("clashapi delay failed: {}", resp.message));
+        if resp.delay <= 0 {
+            let reason = if resp.message.is_empty() {
+                "zero or invalid delay".to_string()
+            } else {
+                resp.message
+            };
+            return Err(format!("clashapi delay failed: {reason}"));
         }
         Ok(resp.delay)
     }
@@ -238,7 +247,11 @@ impl ClashClient {
         } else {
             test_url
         };
-        let ms = if timeout_ms <= 0 { 5000 } else { timeout_ms };
+        let ms = if timeout_ms <= 0 {
+            5000
+        } else {
+            timeout_ms.clamp(1, 32767)
+        };
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("timeout", &ms.to_string())
             .append_pair("url", url_str)
@@ -255,7 +268,16 @@ impl ClashClient {
     }
 
     pub async fn close_connection(&self, id: &str, timeout: Duration) -> Result<(), String> {
-        let path = format!("/connections/{}", urlencoding_segment(id));
+        let clean = id.trim();
+        if clean.is_empty()
+            || clean == "."
+            || clean == ".."
+            || clean.contains('/')
+            || clean.contains('\\')
+        {
+            return Err("invalid connection id".into());
+        }
+        let path = format!("/connections/{}", urlencoding_segment(clean));
         self.do_void(Method::DELETE, &path, None::<&()>, timeout)
             .await
     }

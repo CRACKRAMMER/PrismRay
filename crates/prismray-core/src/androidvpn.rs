@@ -151,8 +151,24 @@ struct TunBridgeInner {
     engine_alive: bool,
     active_fd: i32,
     closed: bool,
+    generation: u64,
     #[cfg(unix)]
-    listener_fd: i32,
+    wake_write_fd: i32,
+}
+
+#[cfg(unix)]
+struct OwnedFd(i32);
+
+#[cfg(unix)]
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+            self.0 = -1;
+        }
+    }
 }
 
 /// Listens on a private Unix domain socket (`0600`) for an Android VpnService TUN FD
@@ -170,8 +186,9 @@ impl TunBridge {
                 mtu: 1500,
                 active_fd: -1,
                 closed: true,
+                generation: 0,
                 #[cfg(unix)]
-                listener_fd: -1,
+                wake_write_fd: -1,
                 ..Default::default()
             })),
         }
@@ -213,19 +230,52 @@ impl TunBridge {
         let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
         let raw_ln_fd = listener.into_raw_fd();
 
-        {
+        let mut pipe_fds = [-1i32; 2];
+        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            unsafe {
+                libc::close(raw_ln_fd);
+            }
+            return Err(format!(
+                "create tun wakeup pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        for fd in [raw_ln_fd, pipe_fds[0], pipe_fds[1]] {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+        }
+        let wake_read_fd = pipe_fds[0];
+        let wake_write_fd = pipe_fds[1];
+
+        let gen = {
             let mut g = self.inner.lock().unwrap();
+            g.generation = g.generation.wrapping_add(1);
             g.socket_path = socket_path.to_string();
             g.mixed_port = mixed_port;
             g.mtu = mtu;
             g.closed = false;
-            g.listener_fd = raw_ln_fd;
-        }
+            g.wake_write_fd = wake_write_fd;
+            g.generation
+        };
 
         let inner = Arc::clone(&self.inner);
         let engine = Arc::clone(&self.engine);
         std::thread::spawn(move || {
-            accept_loop_unix(raw_ln_fd, inner, engine);
+            accept_loop_unix(
+                OwnedFd(raw_ln_fd),
+                OwnedFd(wake_read_fd),
+                gen,
+                inner,
+                engine,
+            );
         });
         Ok(socket_path.to_string())
     }
@@ -244,14 +294,16 @@ impl TunBridge {
         let (sock_path, alive) = {
             let mut g = self.inner.lock().unwrap();
             g.closed = true;
+            g.generation = g.generation.wrapping_add(1);
             #[cfg(unix)]
             {
-                if g.listener_fd >= 0 {
+                if g.wake_write_fd >= 0 {
+                    let b: u8 = 1;
                     unsafe {
-                        libc::shutdown(g.listener_fd, libc::SHUT_RDWR);
-                        libc::close(g.listener_fd);
+                        libc::write(g.wake_write_fd, &b as *const u8 as *const libc::c_void, 1);
+                        libc::close(g.wake_write_fd);
                     }
-                    g.listener_fd = -1;
+                    g.wake_write_fd = -1;
                 }
             }
             let path = std::mem::take(&mut g.socket_path);
@@ -270,17 +322,74 @@ impl TunBridge {
 }
 
 #[cfg(unix)]
-fn accept_loop_unix(ln_fd: i32, inner: Arc<Mutex<TunBridgeInner>>, engine: Arc<dyn TunEngine>) {
+fn accept_loop_unix(
+    ln_fd: OwnedFd,
+    wake_read_fd: OwnedFd,
+    my_gen: u64,
+    inner: Arc<Mutex<TunBridgeInner>>,
+    engine: Arc<dyn TunEngine>,
+) {
     loop {
-        let conn_fd = unsafe { libc::accept(ln_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+        {
+            let g = inner.lock().unwrap();
+            if g.closed || g.generation != my_gen {
+                return;
+            }
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: ln_fd.0,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_read_fd.0,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+        if fds[1].revents != 0 {
+            return;
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return;
+        }
+        if (fds[0].revents & libc::POLLIN) == 0 {
+            continue;
+        }
+        let conn_fd = unsafe { libc::accept(ln_fd.0, std::ptr::null_mut(), std::ptr::null_mut()) };
         if conn_fd < 0 {
-            if inner.lock().unwrap().closed {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EAGAIN)
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EINTR)
+            {
+                continue;
+            }
+            let g = inner.lock().unwrap();
+            if g.closed || g.generation != my_gen {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
-        handle_scm_rights_conn(conn_fd, &inner, &engine);
+        // Ensure accepted socket is blocking for recvmsg with SO_RCVTIMEO
+        unsafe {
+            let fl = libc::fcntl(conn_fd, libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(conn_fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
+            }
+        }
+        handle_scm_rights_conn(conn_fd, my_gen, &inner, &engine);
         unsafe {
             libc::close(conn_fd);
         }
@@ -358,6 +467,7 @@ fn recv_single_fd(sock_fd: i32) -> Option<i32> {
 #[cfg(unix)]
 fn handle_scm_rights_conn(
     conn_fd: i32,
+    my_gen: u64,
     inner: &Arc<Mutex<TunBridgeInner>>,
     engine: &Arc<dyn TunEngine>,
 ) {
@@ -370,31 +480,49 @@ fn handle_scm_rights_conn(
         return;
     };
 
-    let mut g = inner.lock().unwrap();
-    if g.closed {
-        drop(g);
-        unsafe {
-            libc::close(received_fd);
+    // Release inner lock BEFORE calling engine.stop()/engine.start() to prevent AB-BA
+    // deadlocks with ApiServer::op_mu -> TunBridge::stop().
+    let (was_alive, mixed_port, mtu) = {
+        let mut g = inner.lock().unwrap();
+        if g.closed || g.generation != my_gen {
+            drop(g);
+            unsafe {
+                libc::close(received_fd);
+            }
+            write_ack(1);
+            return;
         }
-        write_ack(1);
-        return;
-    }
-    if g.engine_alive {
-        engine.stop();
+        let was_alive = g.engine_alive;
         g.engine_alive = false;
+        g.active_fd = -1;
+        (was_alive, g.mixed_port, g.mtu)
+    };
+
+    if was_alive {
+        engine.stop();
     }
-    let mixed_port = g.mixed_port;
-    let mtu = g.mtu;
     if engine.start(received_fd, mixed_port, mtu).is_err() {
-        drop(g);
         unsafe {
             libc::close(received_fd);
         }
         write_ack(1);
         return;
     }
-    g.engine_alive = true;
-    g.active_fd = received_fd;
-    drop(g);
+
+    let aborted = {
+        let mut g = inner.lock().unwrap();
+        if g.closed || g.generation != my_gen {
+            true
+        } else {
+            g.engine_alive = true;
+            g.active_fd = received_fd;
+            false
+        }
+    };
+    if aborted {
+        engine.stop();
+        write_ack(1);
+        return;
+    }
     write_ack(0);
 }

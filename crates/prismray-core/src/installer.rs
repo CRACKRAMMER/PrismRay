@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,12 +11,103 @@ use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::fileutil;
 use crate::version::USER_AGENT;
 
 const SINGBOX_RELEASES_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases";
 const XRAY_RELEASE_BASE_URL: &str = "https://github.com/XTLS/Xray-core/releases/latest/download";
 const MAX_ARCHIVE_BYTES: usize = 256 << 20;
 const MAX_EXTRACT_BYTES: u64 = 128 << 20;
+
+/// Validates that a core download or redirect target is HTTPS on an official GitHub host.
+pub fn validate_github_download_url(raw: &str) -> Result<url::Url, String> {
+    let u = url::Url::parse(raw.trim()).map_err(|_| "invalid GitHub download URL".to_string())?;
+    if u.scheme() != "https" {
+        return Err("core download URL must use https".into());
+    }
+    let host = u
+        .host_str()
+        .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = matches!(
+        host.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+            | "raw.githubusercontent.com"
+    ) || host.ends_with(".githubusercontent.com");
+    if !allowed {
+        return Err(format!("untrusted download host {host:?}"));
+    }
+    Ok(u)
+}
+
+async fn github_safe_get(
+    client: &reqwest::Client,
+    raw_url: &str,
+    accept: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let mut current = validate_github_download_url(raw_url)?;
+    for hop in 0..=5usize {
+        let mut req = client
+            .get(current.as_str())
+            .header("User-Agent", USER_AGENT);
+        if let Some(acc) = accept {
+            if !acc.is_empty() {
+                req = req.header("Accept", acc);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("download failed: {e}"))?;
+        if resp.status().is_redirection() {
+            if hop >= 5 {
+                return Err("too many redirects".into());
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(resp);
+            };
+            let next = current
+                .join(loc)
+                .map_err(|_| "invalid redirect location".to_string())?;
+            current = validate_github_download_url(next.as_str())?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("too many redirects".into())
+}
+
+struct TempArchiveFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl Drop for TempArchiveFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn open_exclusive_private(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
 
 fn current_goos() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -111,10 +202,7 @@ pub async fn download_singbox(
     } else {
         format!("{SINGBOX_RELEASES_API}/tags/v{version}")
     };
-    let resp = client
-        .get(&endpoint)
-        .header("Accept", "application/vnd.github+json")
-        .send()
+    let resp = github_safe_get(client, &endpoint, Some("application/vnd.github+json"))
         .await
         .map_err(|e| format!("resolve sing-box release: {e}"))?;
     if !resp.status().is_success() {
@@ -123,9 +211,10 @@ pub async fn download_singbox(
             resp.status().as_u16()
         ));
     }
-    let meta: GhRelease = resp
-        .json()
+    let meta_bytes = crate::api::ssrf::read_response_limited(resp, 4 << 20)
         .await
+        .map_err(|e| format!("read sing-box release metadata: {e}"))?;
+    let meta: GhRelease = serde_json::from_slice(&meta_bytes)
         .map_err(|e| format!("decode sing-box release metadata: {e}"))?;
     if latest {
         version = meta.tag_name.trim_start_matches('v').to_string();
@@ -150,6 +239,7 @@ pub async fn download_singbox(
             "sing-box release asset URL missing for {asset_name}"
         ));
     }
+    validate_github_download_url(&asset.browser_download_url)?;
     let expected_digest = asset
         .digest
         .to_ascii_lowercase()
@@ -161,15 +251,13 @@ pub async fn download_singbox(
         ));
     }
 
-    let archive_path = download_to_temp_verified(
+    let is_zip = asset.name.ends_with(".zip");
+    let mut archive = download_to_temp_verified(
         client,
+        destination,
         &asset.browser_download_url,
         &expected_digest,
-        if asset.name.ends_with(".zip") {
-            "zip"
-        } else {
-            "tar.gz"
-        },
+        if is_zip { "zip" } else { "tar.gz" },
     )
     .await?;
 
@@ -179,18 +267,17 @@ pub async fn download_singbox(
         "sing-box"
     };
     let dest_bin = destination.join(bin_name);
-    let extract_res = (|| -> Result<(), String> {
-        fs::create_dir_all(destination).map_err(|e| e.to_string())?;
-        if archive_path.to_string_lossy().ends_with(".zip") {
-            extract_zip_single(&archive_path, &dest_bin, bin_name)?;
-        } else {
-            extract_targz_single(&archive_path, &dest_bin, bin_name)?;
-        }
-        make_executable(&dest_bin)?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(&archive_path);
-    extract_res?;
+    fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+    archive
+        .file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("rewind verified archive: {e}"))?;
+    if is_zip {
+        extract_zip_single(&mut archive.file, &dest_bin, bin_name)?;
+    } else {
+        extract_targz_single(&mut archive.file, &dest_bin, bin_name)?;
+    }
+    make_executable(&dest_bin)?;
     Ok((dest_bin, format!("v{version}")))
 }
 
@@ -223,18 +310,16 @@ pub async fn download_xray(
     let url = format!("{base}/{asset}");
 
     // Fetch digest file first
-    let dgst_resp = client
-        .get(format!("{url}.dgst"))
-        .send()
+    let dgst_resp = github_safe_get(client, &format!("{url}.dgst"), None)
         .await
         .map_err(|e| format!("checksum unavailable: {e}"))?;
     if !dgst_resp.status().is_success() {
         return Err(format!("checksum HTTP {}", dgst_resp.status().as_u16()));
     }
-    let dgst_text = dgst_resp
-        .text()
+    let dgst_bytes = crate::api::ssrf::read_response_limited(dgst_resp, 64 << 10)
         .await
         .map_err(|e| format!("read checksum: {e}"))?;
+    let dgst_text = String::from_utf8_lossy(&dgst_bytes);
     let hex_re = Regex::new(r"[a-fA-F0-9]{64}").unwrap();
     let mut expected = String::new();
     for line in dgst_text.lines() {
@@ -249,87 +334,99 @@ pub async fn download_xray(
         return Err("SHA-256 checksum mismatch or missing".into());
     }
 
-    let archive_path = download_to_temp_verified(client, &url, &expected, "zip").await?;
-    let extract_res = (|| -> Result<PathBuf, String> {
-        fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-        extract_xray_zip(&archive_path, dest_dir)?;
-        let bin_name = if os == "windows" { "xray.exe" } else { "xray" };
-        let bin_path = dest_dir.join(bin_name);
-        make_executable(&bin_path)?;
-        Ok(fs::canonicalize(&bin_path).unwrap_or(bin_path))
-    })();
-    let _ = fs::remove_file(&archive_path);
-    extract_res
+    let mut archive = download_to_temp_verified(client, dest_dir, &url, &expected, "zip").await?;
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    archive
+        .file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("rewind verified archive: {e}"))?;
+    extract_xray_zip(&mut archive.file, dest_dir)?;
+    let bin_name = if os == "windows" { "xray.exe" } else { "xray" };
+    let bin_path = dest_dir.join(bin_name);
+    make_executable(&bin_path)?;
+    Ok(fs::canonicalize(&bin_path).unwrap_or(bin_path))
 }
 
 async fn download_to_temp_verified(
     client: &reqwest::Client,
+    staging_parent: &Path,
     url: &str,
     expected_sha256_hex: &str,
     ext: &str,
-) -> Result<PathBuf, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))?;
+) -> Result<TempArchiveFile, String> {
+    let resp = github_safe_get(client, url, None).await?;
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status().as_u16()));
     }
-    let tmp_path = std::env::temp_dir().join(format!(
-        "prismray-dl-{}-{}.{ext}",
+    let stage_dir = staging_parent.join(".tmp-dl");
+    fileutil::ensure_private_dir(&stage_dir).map_err(|e| format!("create staging dir: {e}"))?;
+    let tmp_path = stage_dir.join(format!(
+        "prismray-dl-{}-{:016x}.{ext}",
         std::process::id(),
-        rand::random::<u32>()
+        rand::random::<u64>()
     ));
-    let mut file = File::create(&tmp_path).map_err(|e| format!("create temp file: {e}"))?;
+    let file = open_exclusive_private(&tmp_path).map_err(|e| format!("create temp file: {e}"))?;
+    let mut tmp = TempArchiveFile {
+        path: tmp_path,
+        file,
+    };
     let mut hasher = Sha256::new();
     let mut total: usize = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("download read failed: {e}"));
-            }
-        };
+        let chunk = chunk.map_err(|e| format!("download read failed: {e}"))?;
         total += chunk.len();
         if total > MAX_ARCHIVE_BYTES {
-            let _ = fs::remove_file(&tmp_path);
             return Err("download exceeds 256 MiB".into());
         }
         hasher.update(&chunk);
-        if let Err(e) = file.write_all(&chunk) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("write temp archive: {e}"));
-        }
+        tmp.file
+            .write_all(&chunk)
+            .map_err(|e| format!("write temp archive: {e}"))?;
     }
-    if let Err(e) = file.sync_all() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("sync temp archive: {e}"));
-    }
+    tmp.file
+        .sync_all()
+        .map_err(|e| format!("sync temp archive: {e}"))?;
     let actual = hex::encode(hasher.finalize());
     if actual != expected_sha256_hex {
-        let _ = fs::remove_file(&tmp_path);
         return Err("SHA-256 checksum mismatch".into());
     }
-    Ok(tmp_path)
+    Ok(tmp)
 }
 
-fn write_staged_binary<R: Read>(mut reader: R, destination: &Path) -> Result<(), String> {
+fn write_staged_file<R: Read>(
+    mut reader: R,
+    destination: &Path,
+    executable: bool,
+) -> Result<(), String> {
     let dir = destination.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
-        ".core-stage-{}-{}",
+        ".core-stage-{}-{:016x}",
         std::process::id(),
-        rand::random::<u32>()
+        rand::random::<u64>()
     ));
     let res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut limited = reader.by_ref().take(MAX_EXTRACT_BYTES);
-        io::copy(&mut limited, &mut f).map_err(|e| e.to_string())?;
+        let mut f = open_exclusive_private(&tmp).map_err(|e| e.to_string())?;
+        let mut limited = reader.by_ref().take(MAX_EXTRACT_BYTES + 1);
+        let written = io::copy(&mut limited, &mut f).map_err(|e| e.to_string())?;
+        if written > MAX_EXTRACT_BYTES {
+            return Err(format!(
+                "extracted file exceeds {} MiB limit",
+                MAX_EXTRACT_BYTES >> 20
+            ));
+        }
         f.sync_all().map_err(|e| e.to_string())?;
         drop(f);
-        make_executable(&tmp)?;
+        if executable {
+            make_executable(&tmp)?;
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         fs::rename(&tmp, destination).map_err(|e| e.to_string())?;
         Ok(())
     })();
@@ -340,12 +437,11 @@ fn write_staged_binary<R: Read>(mut reader: R, destination: &Path) -> Result<(),
 }
 
 fn extract_targz_single(
-    archive: &Path,
+    archive: &mut File,
     destination: &Path,
     expected_name: &str,
 ) -> Result<(), String> {
-    let file = File::open(archive).map_err(|e| e.to_string())?;
-    let gz = GzDecoder::new(file);
+    let gz = GzDecoder::new(archive);
     let mut tar = tar::Archive::new(gz);
     for entry in tar.entries().map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -354,19 +450,18 @@ fn extract_targz_single(
         }
         let path = entry.path().map_err(|e| e.to_string())?;
         if path.file_name().and_then(|s| s.to_str()) == Some(expected_name) {
-            return write_staged_binary(entry, destination);
+            return write_staged_file(entry, destination, true);
         }
     }
     Err(format!("{expected_name} binary missing from tar archive"))
 }
 
 fn extract_zip_single(
-    archive: &Path,
+    archive: &mut File,
     destination: &Path,
     expected_name: &str,
 ) -> Result<(), String> {
-    let file = File::open(archive).map_err(|e| e.to_string())?;
-    let mut zr = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut zr = zip::ZipArchive::new(archive).map_err(|e| e.to_string())?;
     for i in 0..zr.len() {
         let entry = zr.by_index(i).map_err(|e| e.to_string())?;
         if entry.is_dir() {
@@ -374,15 +469,14 @@ fn extract_zip_single(
         }
         let name = Path::new(entry.name()).file_name().and_then(|s| s.to_str());
         if name == Some(expected_name) {
-            return write_staged_binary(entry, destination);
+            return write_staged_file(entry, destination, true);
         }
     }
     Err(format!("{expected_name} binary missing from zip archive"))
 }
 
-fn extract_xray_zip(archive: &Path, dest_dir: &Path) -> Result<(), String> {
-    let file = File::open(archive).map_err(|e| e.to_string())?;
-    let mut zr = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+fn extract_xray_zip(archive: &mut File, dest_dir: &Path) -> Result<(), String> {
+    let mut zr = zip::ZipArchive::new(archive).map_err(|e| e.to_string())?;
     for i in 0..zr.len() {
         let entry = zr.by_index(i).map_err(|e| e.to_string())?;
         if entry.is_dir() {
@@ -395,8 +489,9 @@ fn extract_xray_zip(archive: &Path, dest_dir: &Path) -> Result<(), String> {
         if !matches!(raw_name, "xray" | "xray.exe" | "geoip.dat" | "geosite.dat") {
             continue;
         }
+        let is_exe = matches!(raw_name, "xray" | "xray.exe");
         let fpath = dest_dir.join(raw_name);
-        write_staged_binary(entry, &fpath)?;
+        write_staged_file(entry, &fpath, is_exe)?;
     }
     Ok(())
 }
@@ -486,9 +581,17 @@ pub fn stage_ephemeral_core(
         }
     }
 
-    let tmp_path = dst_dir.join(format!("{base_name}.tmp.{}", std::process::id()));
+    let tmp_path = dst_dir.join(format!(
+        "{base_name}.tmp.{}.{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     let copy_res = (|| -> Result<(), String> {
-        fs::copy(src_path, &tmp_path).map_err(|e| e.to_string())?;
+        let mut src = File::open(src_path).map_err(|e| e.to_string())?;
+        let mut dst = open_exclusive_private(&tmp_path).map_err(|e| e.to_string())?;
+        io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
+        dst.sync_all().map_err(|e| e.to_string())?;
+        drop(dst);
         make_executable(&tmp_path)?;
         fs::rename(&tmp_path, &dst_path).map_err(|e| e.to_string())?;
         Ok(())

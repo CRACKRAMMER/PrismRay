@@ -86,6 +86,11 @@ pub fn derive_argon2id(
     } else {
         threads as u32
     };
+    if !(8..=(256 * 1024)).contains(&mem) || !(1..=10).contains(&iter) || !(1..=8).contains(&par) {
+        return Err(CryptoError::Argon2(
+            "argon2id parameters out of safe bounds".into(),
+        ));
+    }
     let params =
         Params::new(mem, iter, par, Some(32)).map_err(|e| CryptoError::Argon2(e.to_string()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);

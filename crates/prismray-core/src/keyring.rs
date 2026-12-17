@@ -104,8 +104,18 @@ impl KeyringStore {
 
     pub fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
         if !self.disable_os && os_keyring_available() {
-            if let Ok(key) = self.load_os() {
-                return Ok(Some(key));
+            match self.load_os() {
+                Ok(key) => return Ok(Some(key)),
+                Err(KeyringError::NotFound) => {}
+                Err(e) => {
+                    // Only fall back to the file key if one actually exists on disk;
+                    // never swallow transient OS keyring errors into Ok(None), which would
+                    // trigger destructive vault salvage or key regeneration.
+                    if let Some(fb_key) = self.load_fallback_file()? {
+                        return Ok(Some(fb_key));
+                    }
+                    return Err(e);
+                }
             }
         }
         self.load_fallback_file()
@@ -205,7 +215,14 @@ impl KeyringStore {
                 ])
                 .output()?;
             if !out.status.success() {
-                return Err(KeyringError::NotFound);
+                // macOS `security` exits with 44 (errSecItemNotFound) when the item does not exist.
+                // Other non-zero exits (e.g. locked keychain or user denial) must fail closed.
+                if out.status.code() == Some(44) {
+                    return Err(KeyringError::NotFound);
+                }
+                return Err(KeyringError::OsKeyring(
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                ));
             }
             decode_key_string(&String::from_utf8_lossy(&out.stdout))
         }
@@ -403,17 +420,153 @@ fn decode_key_string(raw: &str) -> Result<Zeroizing<Vec<u8>>, KeyringError> {
     Ok(Zeroizing::new(key))
 }
 
+#[cfg(windows)]
+mod win_dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut input = zeroize::Zeroizing::new(plain.to_vec());
+        let in_blob = DataBlob {
+            cb_data: input.len() as u32,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("CryptProtectData failed".into());
+        }
+        let res =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(res)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut input = cipher.to_vec();
+        let in_blob = DataBlob {
+            cb_data: input.len() as u32,
+            pb_data: input.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("CryptUnprotectData failed".into());
+        }
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize) };
+        let res = slice.to_vec();
+        zeroize::Zeroize::zeroize(slice);
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(res)
+    }
+}
+
 fn protect_file_key(key: &[u8]) -> Result<String, KeyringError> {
-    Ok(format!(
-        "{}\n",
-        general_purpose::STANDARD_NO_PAD.encode(key)
-    ))
+    #[cfg(windows)]
+    {
+        let blob = win_dpapi::protect(key).map_err(KeyringError::OsKeyring)?;
+        return Ok(format!(
+            "dpapi:{}\n",
+            general_purpose::STANDARD_NO_PAD.encode(&blob)
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!(
+            "{}\n",
+            general_purpose::STANDARD_NO_PAD.encode(key)
+        ))
+    }
 }
 
 fn unprotect_file_key(raw: &str) -> Result<Zeroizing<Vec<u8>>, KeyringError> {
     let trimmed = raw.trim();
-    let payload = trimmed.strip_prefix("dpapi:").unwrap_or(trimmed);
-    decode_key_string(payload)
+    if let Some(payload) = trimmed.strip_prefix("dpapi:") {
+        #[cfg(windows)]
+        {
+            let blob = general_purpose::STANDARD_NO_PAD
+                .decode(payload)
+                .or_else(|_| general_purpose::STANDARD.decode(payload))
+                .map_err(|e| KeyringError::Decode(e.to_string()))?;
+            let plain = win_dpapi::unprotect(&blob).map_err(KeyringError::OsKeyring)?;
+            if plain.len() != KEY_SIZE {
+                return Err(KeyringError::InvalidKeyLength(plain.len()));
+            }
+            return Ok(Zeroizing::new(plain));
+        }
+        #[cfg(not(windows))]
+        {
+            return decode_key_string(payload);
+        }
+    }
+    decode_key_string(trimmed)
 }
 
 #[cfg(test)]

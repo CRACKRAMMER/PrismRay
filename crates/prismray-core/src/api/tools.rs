@@ -310,26 +310,44 @@ pub fn inspect_network_interfaces() -> (Vec<NetworkInterfaceInfo>, String, usize
             info.default_route_metric = dr.metric;
             info.gateway = dr.gateway.clone();
         }
-        let mut seen_sub = HashSet::new();
-        for net in &iface.prefixes {
-            match net {
-                ipnet::IpNet::V4(v4net) => {
-                    let v4 = v4net.addr();
-                    if v4.is_link_local() {
+        let mut seen_v4 = HashSet::new();
+        let mut seen_v6 = HashSet::new();
+        for addr in &iface.addrs {
+            match *addr {
+                IpAddr::V4(v4) => {
+                    if v4.is_link_local() || v4.is_multicast() || v4.is_unspecified() {
                         continue;
                     }
-                    info.ipv4.push(v4.to_string());
-                    if !v4.is_loopback() && v4net.prefix_len() > 0 && v4net.prefix_len() < 32 {
-                        let cidr = v4net.trunc().to_string();
-                        if seen_sub.insert(cidr.clone()) {
-                            info.ipv4_subnets.push(cidr);
+                    let s = v4.to_string();
+                    if seen_v4.insert(s.clone()) {
+                        info.ipv4.push(s);
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if (v6.segments()[0] & 0xffc0) != 0xfe80
+                        && !v6.is_multicast()
+                        && !v6.is_unspecified()
+                    {
+                        let s = v6.to_string();
+                        if seen_v6.insert(s.clone()) {
+                            info.ipv6.push(s);
                         }
                     }
                 }
-                ipnet::IpNet::V6(v6net) => {
-                    let v6 = v6net.addr();
-                    if (v6.segments()[0] & 0xffc0) != 0xfe80 && !v6.is_multicast() {
-                        info.ipv6.push(v6.to_string());
+            }
+        }
+        let mut seen_sub = HashSet::new();
+        for net in &iface.prefixes {
+            if let ipnet::IpNet::V4(v4net) = net {
+                let v4 = v4net.addr();
+                if !v4.is_link_local()
+                    && !v4.is_loopback()
+                    && v4net.prefix_len() > 0
+                    && v4net.prefix_len() < 32
+                {
+                    let cidr = v4net.trunc().to_string();
+                    if seen_sub.insert(cidr.clone()) {
+                        info.ipv4_subnets.push(cidr);
                     }
                 }
             }
@@ -989,7 +1007,6 @@ impl ApiServer {
             }
             sm.last_core_check = Some(Instant::now());
         }
-        let _op = self.op_mu.lock().await;
         if self.ensure_orchestrator().status().running {
             return;
         }
@@ -999,7 +1016,15 @@ impl ApiServer {
             if !is_unified {
                 if let Ok(ver) = self.latest_core_version("SagerNet/sing-box").await {
                     if !ver.is_empty() {
-                        let _ = self.install_core("sing-box", &ver, true).await;
+                        if let Ok((resolved_ver, bin_str)) =
+                            self.download_or_locate_core("sing-box", &ver, true).await
+                        {
+                            let _op = self.op_mu.lock().await;
+                            if !self.ensure_orchestrator().status().running {
+                                self.activate_core_binary("sing-box", &bin_str);
+                                let _ = resolved_ver;
+                            }
+                        }
                     }
                 }
             }
@@ -1007,9 +1032,123 @@ impl ApiServer {
         if settings.xray {
             if let Ok(ver) = self.latest_core_version("XTLS/Xray-core").await {
                 if !ver.is_empty() {
-                    let _ = self.install_core("xray", &ver, true).await;
+                    if let Ok((_, bin_str)) = self.download_or_locate_core("xray", &ver, true).await
+                    {
+                        let _op = self.op_mu.lock().await;
+                        if !self.ensure_orchestrator().status().running {
+                            self.activate_core_binary("xray", &bin_str);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    pub async fn download_or_locate_core(
+        &self,
+        name: &str,
+        requested: &str,
+        download: bool,
+    ) -> Result<(String, String), String> {
+        if self.is_android_bundled_core_mode() {
+            let orch = self.ensure_orchestrator();
+            if name == "sing-box" {
+                let bin = orch
+                    .resolve_singbox_binary()
+                    .map_err(|e| format!("Android bundled libsingbox.so not found: {e}"))?;
+                return Ok(("bundled".into(), bin));
+            }
+            let bin = orch
+                .resolve_xray_binary()
+                .map_err(|e| format!("Android bundled libxray.so not found: {e}"))?;
+            return Ok(("bundled".into(), bin));
+        }
+
+        let mut version = requested.trim().to_string();
+        if version.is_empty() {
+            version = "latest".into();
+        }
+        if version != "latest" && !version.starts_with('v') {
+            version = format!("v{version}");
+        }
+        if version != "latest"
+            && (version.contains('/') || version.contains('\\') || version.contains(".."))
+        {
+            return Err("invalid core version".into());
+        }
+        let binary_name = if cfg!(target_os = "windows") {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+
+        if !download && version != "latest" {
+            let candidate = self.core_dir(name).join(&version).join(&binary_name);
+            let cand_str = candidate.to_string_lossy().into_owned();
+            if !executable_file(&cand_str) {
+                return Err(format!("{name} {version} is not installed"));
+            }
+            return Ok((version, cand_str));
+        }
+
+        if name == "sing-box" {
+            if version == "latest" {
+                if let Ok(latest) = self.latest_core_version("SagerNet/sing-box").await {
+                    if !latest.is_empty() {
+                        version = latest;
+                    }
+                }
+            }
+            let target_dir = self.core_dir(name).join(&version);
+            let direct = self.safe_http_client(Duration::from_secs(300))?;
+            let mut res = download_singbox(Some(&direct), &target_dir, &version).await;
+            if res.is_err() {
+                let st = self.ensure_orchestrator().status();
+                if st.running && st.mixed_port > 0 {
+                    if let Ok(proxied) =
+                        self.safe_proxy_http_client(Duration::from_secs(300), st.mixed_port)
+                    {
+                        if let Ok(ok) =
+                            download_singbox(Some(&proxied), &target_dir, &version).await
+                        {
+                            res = Ok(ok);
+                        }
+                    }
+                }
+            }
+            let (bin_path, resolved_ver) = res?;
+            return Ok((resolved_ver, bin_path.to_string_lossy().into_owned()));
+        }
+
+        if version == "latest" {
+            version = self.latest_core_version("XTLS/Xray-core").await?;
+        }
+        let target_dir = self.core_dir(name).join(&version);
+        let direct = self.safe_http_client(Duration::from_secs(300))?;
+        let mut res = download_xray(Some(&direct), &target_dir, &version).await;
+        if res.is_err() {
+            let st = self.ensure_orchestrator().status();
+            if st.running && st.mixed_port > 0 {
+                if let Ok(proxied) =
+                    self.safe_proxy_http_client(Duration::from_secs(300), st.mixed_port)
+                {
+                    if let Ok(ok) = download_xray(Some(&proxied), &target_dir, &version).await {
+                        res = Ok(ok);
+                    }
+                }
+            }
+        }
+        let bin_path = res?;
+        Ok((version, bin_path.to_string_lossy().into_owned()))
+    }
+
+    pub fn activate_core_binary(&self, name: &str, bin_str: &str) {
+        if name == "xray" {
+            self.set_xray_path(bin_str);
+            let _ = self.store.put_setting("core.xray.active", &bin_str);
+        } else {
+            self.set_singbox_path(bin_str);
+            let _ = self.store.put_setting("core.singbox.active", &bin_str);
         }
     }
 }
@@ -1113,7 +1252,6 @@ pub async fn handle_post_cores(
             return Ok(Json(json!({"auto_update": au})));
         }
     }
-    let _op = s.op_mu.lock().await;
     if s.ensure_orchestrator().status().running {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1133,10 +1271,19 @@ pub async fn handle_post_cores(
             ));
         }
     }
+    // Download without holding op_mu so proxy start/stop/probe calls are not stalled up to 300s.
     let (version, binary) = s
-        .install_core(&core, &req.version, req.download)
+        .download_or_locate_core(&core, &req.version, req.download)
         .await
         .map_err(ApiError::bad_gateway)?;
+    let _op = s.op_mu.lock().await;
+    if s.ensure_orchestrator().status().running {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "下载完成但代理已启动，请先停止代理和 TUN 再切换核心",
+        ));
+    }
+    s.activate_core_binary(&core, &binary);
     Ok(Json(json!({
         "core": core,
         "version": version,
@@ -1146,7 +1293,6 @@ pub async fn handle_post_cores(
 
 pub async fn handle_ensure_cores(State(s): State<Arc<ApiServer>>) -> Json<Value> {
     let _core_guard = s.core_mu.lock().await;
-    let _op = s.op_mu.lock().await;
     let orch = s.ensure_orchestrator();
     if s.is_android_bundled_core_mode() {
         return Json(json!({
@@ -1160,8 +1306,10 @@ pub async fn handle_ensure_cores(State(s): State<Arc<ApiServer>>) -> Json<Value>
         Ok(p) if executable_file(&p) => {
             result.insert("sing_box_binary".into(), json!(p));
         }
-        _ => match s.install_core("sing-box", "latest", true).await {
+        _ => match s.download_or_locate_core("sing-box", "latest", true).await {
             Ok((ver, bin)) => {
+                let _op = s.op_mu.lock().await;
+                s.activate_core_binary("sing-box", &bin);
                 result.insert("sing_box_installed".into(), json!(ver));
                 result.insert("sing_box_binary".into(), json!(bin));
             }
@@ -1183,8 +1331,10 @@ pub async fn handle_ensure_cores(State(s): State<Arc<ApiServer>>) -> Json<Value>
                     json!("单核模式跳过自动下载 Xray（可按需手动安装）"),
                 );
             } else {
-                match s.install_core("xray", "latest", true).await {
+                match s.download_or_locate_core("xray", "latest", true).await {
                     Ok((ver, bin)) => {
+                        let _op = s.op_mu.lock().await;
+                        s.activate_core_binary("xray", &bin);
                         result.insert("xray_installed".into(), json!(ver));
                         result.insert("xray_binary".into(), json!(bin));
                     }
@@ -1202,7 +1352,6 @@ pub async fn handle_download_xray(
     State(s): State<Arc<ApiServer>>,
 ) -> Result<Json<Value>, ApiError> {
     let _core_guard = s.core_mu.lock().await;
-    let _op = s.op_mu.lock().await;
     if s.ensure_orchestrator().status().running {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1210,10 +1359,17 @@ pub async fn handle_download_xray(
         ));
     }
     let (version, binary) = s
-        .install_core("xray", "latest", true)
+        .download_or_locate_core("xray", "latest", true)
         .await
         .map_err(ApiError::bad_gateway)?;
-    s.set_xray_path(&binary);
+    let _op = s.op_mu.lock().await;
+    if s.ensure_orchestrator().status().running {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "下载完成但代理已启动，请先停止代理和 TUN 再切换核心",
+        ));
+    }
+    s.activate_core_binary("xray", &binary);
     Ok(Json(json!({
         "version": version,
         "path": binary,
@@ -1446,13 +1602,8 @@ async fn query_doh_with_type(
     if !resp.status().is_success() {
         return Err(format!("DoH HTTP {}", resp.status().as_u16()));
     }
-    let raw = resp.bytes().await.map_err(|e| e.to_string())?;
-    let slice = if raw.len() > (64 << 10) {
-        &raw[..(64 << 10)]
-    } else {
-        &raw[..]
-    };
-    parse_dns_a_response(slice)
+    let raw = super::ssrf::read_response_limited(resp, 64 << 10).await?;
+    parse_dns_a_response(&raw)
 }
 
 async fn dial_via_local_http_proxy(
@@ -1484,36 +1635,85 @@ async fn dial_via_local_http_proxy(
     .map_err(|e| e.to_string())?;
 
     let req = format!("CONNECT {clean} HTTP/1.1\r\nHost: {clean}\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
         .await
+        .map_err(|_| "proxy CONNECT write timeout".to_string())?
         .map_err(|e| e.to_string())?;
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let n = reader
+            .read_line(&mut status_line)
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 || status_line.len() > 4096 {
+            return Err("invalid proxy CONNECT response".to_string());
+        }
+        let mut header_lines = 0usize;
+        let mut total_bytes = status_line.len();
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| e.to_string())?;
+            header_lines += 1;
+            total_bytes += n;
+            if header_lines > 64 || total_bytes > 16384 {
+                return Err("proxy CONNECT response headers too large".to_string());
+            }
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "proxy CONNECT response timeout".to_string())??;
     let code: u16 = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
     if code != 200 {
         return Err(format!("proxy CONNECT {clean} returned HTTP {code}"));
     }
     Ok(reader.into_inner())
+}
+
+fn parse_dot_host_port(spec: &str) -> (String, u16) {
+    let mut target = spec
+        .trim()
+        .strip_prefix("tls://")
+        .unwrap_or(spec.trim())
+        .to_string();
+    if let Some(idx) = target.find('/') {
+        target.truncate(idx);
+    }
+    if let Ok(sa) = target.parse::<SocketAddr>() {
+        return (sa.ip().to_string(), sa.port());
+    }
+    // Bracketed IPv6 literal with or without port: `[2606:4700:4700::1111]` or `[::1]:853`
+    if let Some(rest) = target.strip_prefix('[') {
+        if let Some((h, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(853);
+            return (h.to_string(), port);
+        }
+    }
+    // Bare IPv6 literal without brackets or port: `2606:4700:4700::1111`
+    if target.parse::<IpAddr>().is_ok() {
+        return (target, 853);
+    }
+    if let Some((h, p)) = target.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.to_string(), port);
+        }
+    }
+    (target, 853)
 }
 
 async fn query_dot_with_type(
@@ -1525,31 +1725,7 @@ async fn query_dot_with_type(
     allow_lan: bool,
 ) -> Result<Vec<String>, String> {
     let wire_query = build_dns_query(domain, qtype)?;
-    let mut target = spec
-        .trim()
-        .strip_prefix("tls://")
-        .unwrap_or(spec.trim())
-        .to_string();
-    if let Some(idx) = target.find('/') {
-        target.truncate(idx);
-    }
-    let (host, port) = if let Ok(sa) = target.parse::<SocketAddr>() {
-        (sa.ip().to_string(), sa.port())
-    } else if let Some((h, p)) = target.rsplit_once(':') {
-        let port = p.parse::<u16>().unwrap_or(853);
-        (
-            h.trim_start_matches('[').trim_end_matches(']').to_string(),
-            port,
-        )
-    } else {
-        (
-            target
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string(),
-            853u16,
-        )
-    };
+    let (host, port) = parse_dot_host_port(spec);
     let host_port = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -1557,7 +1733,17 @@ async fn query_dot_with_type(
     };
 
     let raw_conn = if proxy_port > 0 {
-        validate_fetch_target_url_with_options(&format!("https://{host_port}"), allow_lan, true)
+        let synth_url = format!("https://{host_port}");
+        validate_fetch_target_url_with_options(&synth_url, allow_lan, true)
+            .await
+            .map_err(|e| e.to_string())?;
+        let doh_client = super::ssrf::safe_proxy_http_client_with_host_and_policy(
+            Duration::from_secs(5),
+            proxy_host,
+            proxy_port,
+            allow_lan,
+        )?;
+        super::ssrf::verify_proxied_hostname_public(&doh_client, &synth_url, allow_lan)
             .await
             .map_err(|e| e.to_string())?;
         dial_via_local_http_proxy(proxy_host, proxy_port, &host_port).await?
@@ -1606,23 +1792,23 @@ async fn query_dot_with_type(
     let mut frame = Vec::with_capacity(2 + wire_query.len());
     frame.extend_from_slice(&(wire_query.len() as u16).to_be_bytes());
     frame.extend_from_slice(&wire_query);
-    tls_stream
-        .write_all(&frame)
+    tokio::time::timeout(Duration::from_secs(5), tls_stream.write_all(&frame))
         .await
+        .map_err(|_| "DoT write timeout".to_string())?
         .map_err(|e| e.to_string())?;
     let mut len_buf = [0u8; 2];
-    tls_stream
-        .read_exact(&mut len_buf)
+    tokio::time::timeout(Duration::from_secs(5), tls_stream.read_exact(&mut len_buf))
         .await
+        .map_err(|_| "DoT read timeout".to_string())?
         .map_err(|e| e.to_string())?;
     let resp_len = u16::from_be_bytes(len_buf) as usize;
     if resp_len == 0 {
         return Err("invalid DoT response length 0".into());
     }
     let mut resp_buf = vec![0u8; resp_len];
-    tls_stream
-        .read_exact(&mut resp_buf)
+    tokio::time::timeout(Duration::from_secs(5), tls_stream.read_exact(&mut resp_buf))
         .await
+        .map_err(|_| "DoT response body timeout".to_string())?
         .map_err(|e| e.to_string())?;
     parse_dns_a_response(&resp_buf)
 }
@@ -1776,16 +1962,36 @@ impl ApiServer {
             } else {
                 clean.to_string()
             };
+            if let Err(e) =
+                validate_fetch_target_url_with_options(&endpoint, allow_lan, proxy_port > 0).await
+            {
+                step.error = e.to_string();
+                step.latency_ms = start.elapsed().as_millis() as i64;
+                return step;
+            }
             let client_res = if proxy_port > 0 {
                 self.safe_proxy_http_client(Duration::from_secs(6), proxy_port)
             } else {
                 self.safe_http_client(Duration::from_secs(6))
             };
             match client_res {
-                Ok(client) => match query_doh_with_type(&client, &endpoint, domain, 1).await {
-                    Ok(ips) => step.ips = ips,
-                    Err(e) => step.error = e,
-                },
+                Ok(client) => {
+                    if proxy_port > 0 {
+                        if let Err(e) = super::ssrf::verify_proxied_hostname_public(
+                            &client, &endpoint, allow_lan,
+                        )
+                        .await
+                        {
+                            step.error = e.to_string();
+                            step.latency_ms = start.elapsed().as_millis() as i64;
+                            return step;
+                        }
+                    }
+                    match query_doh_with_type(&client, &endpoint, domain, 1).await {
+                        Ok(ips) => step.ips = ips,
+                        Err(e) => step.error = e,
+                    }
+                }
                 Err(e) => step.error = e,
             }
             step.latency_ms = start.elapsed().as_millis() as i64;
@@ -2241,19 +2447,37 @@ impl ApiServer {
             let ep = endpoint.to_string();
             let acc = accept.to_string();
             async move {
-                let mut req = client.get(&ep).header("User-Agent", USER_AGENT);
-                if !acc.is_empty() {
-                    req = req.header("Accept", &acc);
+                let mut current = Url::parse(&ep).map_err(|e| e.to_string())?;
+                for hop in 0..=5usize {
+                    let mut req = client
+                        .get(current.as_str())
+                        .header("User-Agent", USER_AGENT);
+                    if !acc.is_empty() {
+                        req = req.header("Accept", &acc);
+                    }
+                    let resp = req.send().await.map_err(|e| e.to_string())?;
+                    if resp.status().is_redirection() {
+                        if hop >= 5 {
+                            return Err("too many redirects".into());
+                        }
+                        if let Some(loc) = resp
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let next = current.join(loc).map_err(|e| e.to_string())?;
+                            crate::installer::validate_github_download_url(next.as_str())?;
+                            current = next;
+                            continue;
+                        }
+                    }
+                    let code = resp.status().as_u16();
+                    let bytes = super::ssrf::read_response_limited(resp, limit).await?;
+                    return Ok((code, bytes));
                 }
-                let resp = req.send().await.map_err(|e| e.to_string())?;
-                let code = resp.status().as_u16();
-                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                let capped = if bytes.len() > limit {
-                    bytes[..limit].to_vec()
-                } else {
-                    bytes.to_vec()
-                };
-                Ok((code, capped))
+                Err("too many redirects".into())
             }
         };
         let direct = self.safe_http_client(Duration::from_secs(12))?;

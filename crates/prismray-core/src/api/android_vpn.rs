@@ -75,12 +75,12 @@ impl ApiServer {
         b
     }
 
-    pub fn active_android_native_tun(&self) -> (bool, i32, i32) {
+    pub fn active_android_native_tun(&self) -> (bool, i32, i32, u64) {
         let g = self.android_vpn_mu.lock().unwrap();
         if !g.tun_active || g.tun_fd < 3 {
-            return (false, -1, 0);
+            return (false, -1, 0, g.tun_generation);
         }
-        (true, g.tun_fd, g.tun_mtu)
+        (true, g.tun_fd, g.tun_mtu, g.tun_generation)
     }
 
     pub fn release_android_native_tun(&self) {
@@ -94,6 +94,7 @@ impl ApiServer {
             g.tun_active = false;
             g.tun_fd = -1;
             g.tun_mtu = 0;
+            g.tun_generation = g.tun_generation.wrapping_add(1);
             fd
         };
         if fd >= 3 {
@@ -103,6 +104,9 @@ impl ApiServer {
 
     pub async fn attach_android_native_tun(&self, tun_fd: i32, mtu: i32) -> Result<(), String> {
         let _op = self.op_mu.lock().await;
+        if !self.ensure_android_vpn().status().active {
+            return Err("android vpn stopped before native tun attach".into());
+        }
         let prev_fd = {
             let mut g = self.android_vpn_mu.lock().unwrap();
             let prev = if g.tun_active && g.tun_fd >= 3 && g.tun_fd != tun_fd {
@@ -113,6 +117,7 @@ impl ApiServer {
             g.tun_active = true;
             g.tun_fd = tun_fd;
             g.tun_mtu = mtu;
+            g.tun_generation = g.tun_generation.wrapping_add(1);
             prev
         };
         if prev_fd >= 3 {
@@ -283,6 +288,18 @@ pub async fn handle_android_vpn_dns(
                 }
                 if network_changed {
                     s.ensure_orchestrator().notify_android_network_changed();
+                    let snap = s.outage_snapshot();
+                    if snap.tripped || snap.outage_active {
+                        s.reset_outage_backoff_for_network_change();
+                        let s_bg = Arc::clone(&s);
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(20),
+                                s_bg.try_evaluate_outage_once(),
+                            )
+                            .await;
+                        });
+                    }
                 }
             }
         }
@@ -457,8 +474,10 @@ pub async fn handle_android_vpn_telemetry(
         g.pid = 0;
     }
 
+    let is_reconciling = s.reconciling.load(std::sync::atomic::Ordering::SeqCst) > 0;
     Json(json!({
-        "running": st.running,
+        "running": st.running || is_reconciling,
+        "reconciling": is_reconciling,
         "singbox_pid": st.singbox_pid,
         "active_label": active_label,
         "upload_total": upload_total,
@@ -491,6 +510,9 @@ pub async fn handle_android_vpn_start(
     }
 
     let _op = s.op_mu.lock().await;
+    // Release any previous native TUN FD before reconciling so sing-box doesn't inherit a closed/stale FD.
+    s.ensure_android_tun().stop();
+    s.release_android_native_tun();
     if !cfg.per_app_mode.is_empty() || !cfg.per_app_packages.is_empty() {
         if let Ok(mut profile) = s.routing_profile() {
             if !cfg.per_app_mode.is_empty() {

@@ -179,7 +179,11 @@ pub struct NodeProbeMetricUpdate {
 struct InnerStore {
     conn: Connection,
     key: Option<Zeroizing<[u8; 32]>>,
+    encryption_required: bool,
 }
+
+const VAULT_SENTINEL_KEY: &str = "security.vault_sentinel";
+const VAULT_SENTINEL_PAYLOAD: &[u8] = b"prismray-vault-v1";
 
 pub struct Store {
     db_path: PathBuf,
@@ -208,12 +212,34 @@ impl Store {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fileutil::ensure_private_dir(parent)?;
         }
+        // Pre-create the SQLite file with 0600 permissions so there is no world-readable window.
+        if !db_path.exists() {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let _ = opts.open(&db_path);
+        }
         let conn = Connection::open(&db_path)?;
         initialize_schema(&conn)?;
         let _ = fileutil::chmod_private(&db_path);
+        let mut wal_path = db_path.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        let _ = fileutil::chmod_private(Path::new(&wal_path));
+        let mut shm_path = db_path.as_os_str().to_os_string();
+        shm_path.push("-shm");
+        let _ = fileutil::chmod_private(Path::new(&shm_path));
+        let encryption_required = detect_existing_encryption(&conn);
         Ok(Self {
             db_path,
-            inner: Mutex::new(InnerStore { conn, key: None }),
+            inner: Mutex::new(InnerStore {
+                conn,
+                key: None,
+                encryption_required,
+            }),
         })
     }
 
@@ -230,6 +256,24 @@ impl Store {
         let candidate = Zeroizing::new(arr);
 
         let mut guard = self.inner.lock().unwrap();
+        let sentinel_row: Option<Vec<u8>> = guard
+            .conn
+            .query_row(
+                "SELECT document FROM settings WHERE key=?1",
+                params![VAULT_SENTINEL_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref sentinel_bytes) = sentinel_row {
+            let (plain, encrypted) = open_document(
+                Some(&candidate[..]),
+                sentinel_bytes,
+                &format!("setting:{VAULT_SENTINEL_KEY}"),
+            )?;
+            if !encrypted || plain.as_slice() != VAULT_SENTINEL_PAYLOAD {
+                return Err(StorageError::Crypto(CryptoError::Aead));
+            }
+        }
         let mut plain: Vec<(String, String, Vec<u8>)> = Vec::new();
         {
             let mut stmt = guard.conn.prepare(
@@ -251,7 +295,7 @@ impl Store {
                 }
             }
         }
-        if !plain.is_empty() {
+        if !plain.is_empty() || sentinel_row.is_none() {
             let tx = guard.conn.transaction()?;
             for (kind, id, body) in plain {
                 let sealed = seal_document(&candidate[..], &body, &format!("{kind}:{id}"))?;
@@ -281,10 +325,22 @@ impl Store {
                     }
                 }
             }
+            if sentinel_row.is_none() {
+                let sealed_sentinel = seal_document(
+                    &candidate[..],
+                    VAULT_SENTINEL_PAYLOAD,
+                    &format!("setting:{VAULT_SENTINEL_KEY}"),
+                )?;
+                tx.execute(
+                    "INSERT INTO settings(key, document) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET document=excluded.document, updated_at=CURRENT_TIMESTAMP",
+                    params![VAULT_SENTINEL_KEY, sealed_sentinel],
+                )?;
+            }
             tx.commit()?;
             let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
         guard.key = Some(candidate);
+        guard.encryption_required = true;
         Ok(())
     }
 
@@ -438,6 +494,15 @@ impl Store {
             )?;
             res.reset_sub_urls += 1;
         }
+        let sealed_sentinel = seal_document(
+            key,
+            VAULT_SENTINEL_PAYLOAD,
+            &format!("setting:{VAULT_SENTINEL_KEY}"),
+        )?;
+        tx.execute(
+            "INSERT INTO settings(key, document) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET document=excluded.document, updated_at=CURRENT_TIMESTAMP",
+            params![VAULT_SENTINEL_KEY, sealed_sentinel],
+        )?;
         tx.commit()?;
         let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(res)
@@ -502,6 +567,7 @@ impl Store {
 
     pub fn add_multiple(&self, nodes: &[Node]) -> Result<(), StorageError> {
         let mut guard = self.inner.lock().unwrap();
+        let req_enc = guard.encryption_required;
         let key_copy = guard.key.clone();
         let key_slice = key_copy.as_deref().map(|k| &k[..]);
         let tx = guard.conn.transaction()?;
@@ -509,7 +575,7 @@ impl Store {
             if n.id.is_empty() {
                 return Err(StorageError::Invalid("invalid node".into()));
             }
-            upsert_node_tx(&tx, key_slice, true, n)?;
+            upsert_node_tx(&tx, key_slice, req_enc, true, n)?;
         }
         tx.commit()?;
         Ok(())
@@ -520,7 +586,11 @@ impl Store {
             return Err(StorageError::Invalid("invalid node".into()));
         }
         let guard = self.inner.lock().unwrap();
-        let body = encode_node(guard.key.as_deref().map(|k| &k[..]), node)?;
+        let body = encode_node(
+            guard.key.as_deref().map(|k| &k[..]),
+            guard.encryption_required,
+            node,
+        )?;
         let affected = guard.conn.execute(
             "UPDATE nodes SET sub_id=?1, name=?2, user_alias=?3, favorite=?4, protocol=?5, engine_pref=?6, address=?7, port=?8, insecure_tls=?9, latency_ms=?10, sealed_credentials=?11, updated_at=CURRENT_TIMESTAMP WHERE id=?12",
             params![
@@ -545,15 +615,28 @@ impl Store {
     }
 
     pub fn delete_node(&self, id: &str) -> Result<(), StorageError> {
-        for inbound in self.list_listeners() {
-            if inbound.node_ids.iter().any(|nid| nid == id) {
-                return Err(StorageError::Invalid(format!(
-                    "node is referenced by inbound {:?}",
-                    inbound.name
-                )));
+        let guard = self.inner.lock().unwrap();
+        let key_slice = guard.key.as_deref().map(|k| &k[..]);
+        {
+            let mut stmt = guard
+                .conn
+                .prepare("SELECT id, document FROM inbounds ORDER BY rowid ASC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let lid: String = r.get(0)?;
+                let body: Vec<u8> = r.get(1)?;
+                if let Ok((plain, _)) = open_document(key_slice, &body, &format!("inbound:{lid}")) {
+                    if let Ok(inbound) = serde_json::from_slice::<ListenConfig>(&plain) {
+                        if inbound.node_ids.iter().any(|nid| nid == id) {
+                            return Err(StorageError::Invalid(format!(
+                                "node is referenced by inbound {:?}",
+                                inbound.name
+                            )));
+                        }
+                    }
+                }
             }
         }
-        let guard = self.inner.lock().unwrap();
         let affected = guard
             .conn
             .execute("DELETE FROM nodes WHERE id=?1", params![id])?;
@@ -581,6 +664,7 @@ impl Store {
             return Ok(());
         }
         let mut guard = self.inner.lock().unwrap();
+        let req_enc = guard.encryption_required;
         let key_copy = guard.key.clone();
         let key_slice = key_copy.as_deref().map(|k| &k[..]);
         let tx = guard.conn.transaction()?;
@@ -614,7 +698,7 @@ impl Store {
             if let Some(up) = u.up_mbps {
                 n.up_speed_mbps = up;
             }
-            let updated_body = encode_node(key_slice, &n)?;
+            let updated_body = encode_node(key_slice, req_enc, &n)?;
             tx.execute(
                 "UPDATE nodes SET latency_ms=?1, sealed_credentials=?2 WHERE id=?3",
                 params![cur_lat, updated_body, u.id],
@@ -654,6 +738,7 @@ impl Store {
             }
         }
         let mut guard = self.inner.lock().unwrap();
+        let req_enc = guard.encryption_required;
         let key_copy = guard.key.clone();
         let key_slice = key_copy.as_deref().map(|k| &k[..]);
         let tx = guard.conn.transaction()?;
@@ -670,9 +755,10 @@ impl Store {
         let mut existing: HashMap<String, Node> = HashMap::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, sealed_credentials FROM nodes WHERE sub_id=?1 OR id LIKE ?2",
+                "SELECT id, sealed_credentials FROM nodes WHERE sub_id=?1 OR id LIKE ?2 ESCAPE '\\'",
             )?;
-            let like_pat = format!("{id_prefix}%");
+            let escaped_prefix = escape_sql_like(id_prefix);
+            let like_pat = format!("{escaped_prefix}%");
             let mut rows = stmt.query(params![sub_id, like_pat])?;
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
@@ -727,7 +813,7 @@ impl Store {
                     n.up_speed_mbps = prev.up_speed_mbps;
                 }
             }
-            upsert_node_tx(&tx, key_slice, false, n)?;
+            upsert_node_tx(&tx, key_slice, req_enc, false, n)?;
         }
         tx.commit()?;
         Ok(())
@@ -791,7 +877,11 @@ impl Store {
             return Err(StorageError::Invalid("invalid listener".into()));
         }
         let guard = self.inner.lock().unwrap();
-        let body = encode_inbound(guard.key.as_deref().map(|k| &k[..]), l)?;
+        let body = encode_inbound(
+            guard.key.as_deref().map(|k| &k[..]),
+            guard.encryption_required,
+            l,
+        )?;
         guard.conn.execute(
             "INSERT INTO inbounds(id, document) VALUES(?1, ?2)",
             params![l.id, body],
@@ -804,7 +894,11 @@ impl Store {
             return Err(StorageError::Invalid("invalid listener".into()));
         }
         let guard = self.inner.lock().unwrap();
-        let body = encode_inbound(guard.key.as_deref().map(|k| &k[..]), l)?;
+        let body = encode_inbound(
+            guard.key.as_deref().map(|k| &k[..]),
+            guard.encryption_required,
+            l,
+        )?;
         let affected = guard.conn.execute(
             "UPDATE inbounds SET document=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
             params![body, l.id],
@@ -829,16 +923,17 @@ impl Store {
     pub fn restore(&self, nodes: &[Node], listeners: &[ListenConfig]) -> Result<(), StorageError> {
         validate_restore(nodes, listeners)?;
         let mut guard = self.inner.lock().unwrap();
+        let req_enc = guard.encryption_required;
         let key_copy = guard.key.clone();
         let key_slice = key_copy.as_deref().map(|k| &k[..]);
         let tx = guard.conn.transaction()?;
         tx.execute("DELETE FROM inbounds", [])?;
         tx.execute("DELETE FROM nodes", [])?;
         for n in nodes {
-            upsert_node_tx(&tx, key_slice, true, n)?;
+            upsert_node_tx(&tx, key_slice, req_enc, true, n)?;
         }
         for l in listeners {
-            let body = encode_inbound(key_slice, l)?;
+            let body = encode_inbound(key_slice, req_enc, l)?;
             tx.execute(
                 "INSERT INTO inbounds(id, document) VALUES(?1, ?2)",
                 params![l.id, body],
@@ -893,6 +988,9 @@ impl Store {
 
     pub fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
         let guard = self.inner.lock().unwrap();
+        let Some(ref k) = guard.key else {
+            return Err(StorageError::Locked);
+        };
         let body: Option<Vec<u8>> = guard
             .conn
             .query_row(
@@ -904,11 +1002,7 @@ impl Store {
         let Some(bytes) = body else {
             return Ok(None);
         };
-        let (plain, _) = open_document(
-            guard.key.as_deref().map(|k| &k[..]),
-            &bytes,
-            &format!("setting:{key}"),
-        )?;
+        let (plain, _) = open_document(Some(&k[..]), &bytes, &format!("setting:{key}"))?;
         Ok(Some(Zeroizing::new(plain)))
     }
 
@@ -1191,15 +1285,26 @@ impl Store {
     }
 
     pub fn save_subscription(&self, rec: &SubscriptionRecord) -> Result<(), StorageError> {
-        if rec.id.trim().is_empty() || rec.name.trim().is_empty() {
+        let sub_id = rec.id.trim();
+        if sub_id.is_empty() || rec.name.trim().is_empty() {
             return Err(StorageError::Invalid(
                 "subscription id and name are required".into(),
+            ));
+        }
+        if sub_id.len() > 64
+            || !sub_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(StorageError::Invalid(
+                "subscription id may only contain letters, digits, '-' and '_'".into(),
             ));
         }
         let warnings_json = serde_json::to_string(&rec.warnings)?;
         let guard = self.inner.lock().unwrap();
         let url_sealed = match guard.key.as_deref() {
             Some(k) => seal_document(&k[..], rec.url.as_bytes(), &format!("sub:{}", rec.id))?,
+            None if guard.encryption_required => return Err(StorageError::Locked),
             None => rec.url.as_bytes().to_vec(),
         };
         guard.conn.execute(
@@ -1588,18 +1693,80 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> Result
     Ok(())
 }
 
-fn encode_node(key: Option<&[u8]>, n: &Node) -> Result<Vec<u8>, StorageError> {
+fn detect_existing_encryption(conn: &Connection) -> bool {
+    let has_sec: bool = conn
+        .query_row(
+            "SELECT 1 FROM settings WHERE key IN ('security.account', ?1) LIMIT 1",
+            params![VAULT_SENTINEL_KEY],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if has_sec {
+        return true;
+    }
+    let has_sealed_doc = |sql: &str| -> bool {
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return false;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return false;
+        };
+        while let Ok(Some(r)) = rows.next() {
+            if let Ok(body) = r.get::<_, Vec<u8>>(0) {
+                if serde_json::from_slice::<crate::crypto::SealedDocument>(&body)
+                    .map(|d| d.encrypted)
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    has_sealed_doc("SELECT sealed_credentials FROM nodes LIMIT 8")
+        || has_sealed_doc("SELECT document FROM inbounds LIMIT 8")
+        || has_sealed_doc("SELECT url_sealed FROM subscriptions LIMIT 8")
+}
+
+fn escape_sql_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn encode_node(
+    key: Option<&[u8]>,
+    encryption_required: bool,
+    n: &Node,
+) -> Result<Vec<u8>, StorageError> {
     let body = serde_json::to_vec(n)?;
     match key {
         Some(k) => Ok(seal_document(k, &body, &format!("node:{}", n.id))?),
+        None if encryption_required => Err(StorageError::Locked),
         None => Ok(body),
     }
 }
 
-fn encode_inbound(key: Option<&[u8]>, l: &ListenConfig) -> Result<Vec<u8>, StorageError> {
+fn encode_inbound(
+    key: Option<&[u8]>,
+    encryption_required: bool,
+    l: &ListenConfig,
+) -> Result<Vec<u8>, StorageError> {
     let body = serde_json::to_vec(l)?;
     match key {
         Some(k) => Ok(seal_document(k, &body, &format!("inbound:{}", l.id))?),
+        None if encryption_required => Err(StorageError::Locked),
         None => Ok(body),
     }
 }
@@ -1663,10 +1830,11 @@ fn decode_subscription_row(
 fn upsert_node_tx(
     tx: &rusqlite::Transaction<'_>,
     key: Option<&[u8]>,
+    encryption_required: bool,
     insert_only: bool,
     n: &Node,
 ) -> Result<(), StorageError> {
-    let body = encode_node(key, n)?;
+    let body = encode_node(key, encryption_required, n)?;
     if insert_only {
         tx.execute(
             "INSERT INTO nodes(id, sub_id, name, user_alias, favorite, protocol, engine_pref, address, port, insecure_tls, latency_ms, sealed_credentials)
@@ -1818,5 +1986,59 @@ fn engine_pref_or_default(pref: &str) -> &str {
     match pref {
         "sing-box" | "xray" => pref,
         _ => "auto",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_locks_closed_and_verifies_empty_db_vault_sentinel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("prismray.db");
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+
+        let st = Store::open(&db).unwrap();
+        st.unlock(&k1).unwrap();
+        st.put_secret("k", b"v").unwrap();
+        st.lock();
+        assert!(matches!(
+            st.put_secret("k", b"v2"),
+            Err(StorageError::Locked)
+        ));
+        assert!(matches!(st.get_secret("k"), Err(StorageError::Locked)));
+        let n = Node {
+            id: "n1".into(),
+            name: "N1".into(),
+            protocol: crate::config::Protocol::Trojan,
+            address: "198.51.100.1".into(),
+            port: 443,
+            password: "pw".into(),
+            ..Default::default()
+        };
+        assert!(matches!(st.add_node(&n), Err(StorageError::Locked)));
+        drop(st);
+
+        let st2 = Store::open(&db).unwrap();
+        assert!(
+            st2.unlock(&k2).is_err(),
+            "wrong key must be rejected via persisted vault sentinel"
+        );
+        st2.unlock(&k1).unwrap();
+        assert_eq!(st2.get_secret("k").unwrap().unwrap().as_slice(), b"v");
+
+        // Also verify empty DB rejects wrong key via sentinel.
+        let db_empty = dir.path().join("empty.db");
+        let st_e = Store::open(&db_empty).unwrap();
+        st_e.unlock(&k1).unwrap();
+        drop(st_e);
+        let st_e2 = Store::open(&db_empty).unwrap();
+        assert!(
+            st_e2.unlock(&k2).is_err(),
+            "wrong key must be rejected via persisted vault sentinel even on empty DB"
+        );
+        st_e2.unlock(&k1).unwrap();
     }
 }

@@ -479,6 +479,7 @@ impl AuthManager {
             let idle_limit = Duration::from_secs((st.policy.idle_lock_minutes as u64) * 60);
             if st.desktop_last_active.elapsed() > idle_limit {
                 st.ui_locked = true;
+                self.signal_revocation();
                 return true;
             }
         }
@@ -486,11 +487,25 @@ impl AuthManager {
     }
 
     pub fn initialize(&self, password: &str, bootstrap: &str, trusted: bool) -> Result<(), String> {
+        self.initialize_with_ip(password, bootstrap, trusted, "")
+    }
+
+    pub fn initialize_with_ip(
+        &self,
+        password: &str,
+        bootstrap: &str,
+        trusted: bool,
+        client_ip: &str,
+    ) -> Result<(), String> {
         if password.len() < 8 {
             return Err("管理密码至少需要 8 个字符".into());
         }
         let data_key: Zeroizing<[u8; 32]> = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            let now = Instant::now();
+            if !trusted {
+                check_lockout(&st, client_ip, now)?;
+            }
             if st.ready && (st.password_locked || !trusted) {
                 return Err("already initialized".into());
             }
@@ -498,6 +513,7 @@ impl AuthManager {
                 && !trusted
                 && !bool::from(bootstrap.as_bytes().ct_eq(st.bootstrap.as_bytes()))
             {
+                record_failure(&mut st, client_ip, now);
                 return Err("invalid initialization token".into());
             }
             if let Some(ref existing) = st.data_key {
@@ -554,13 +570,7 @@ impl AuthManager {
             prune_expired_sessions(&mut st, now);
             if !st.password_locked && st.unlocked {
                 let token = random_url_token(32);
-                st.sessions.insert(
-                    token.clone(),
-                    SessionEntry {
-                        expires: now + Duration::from_secs(12 * 3600),
-                        last_active: now,
-                    },
-                );
+                insert_session_capped(&mut st, token.clone(), now);
                 st.ui_locked = false;
                 st.desktop_last_active = now;
                 return Ok(token);
@@ -631,13 +641,7 @@ impl AuthManager {
             let now = Instant::now();
             st.data_key = Some(data_key.clone());
             prune_expired_sessions(&mut st, now);
-            st.sessions.insert(
-                token.clone(),
-                SessionEntry {
-                    expires: now + Duration::from_secs(12 * 3600),
-                    last_active: now,
-                },
-            );
+            insert_session_capped(&mut st, token.clone(), now);
             st.ip_limits.remove(&normalize_rate_limit_key(client_ip));
             st.unlocked = true;
             st.ui_locked = false;
@@ -709,6 +713,7 @@ impl AuthManager {
         st.desktop_last_active = Instant::now();
         st.ip_limits.clear();
         st.sessions.clear();
+        self.signal_revocation();
         Ok(())
     }
 
@@ -907,13 +912,7 @@ impl AuthManager {
         let now = Instant::now();
         st.data_key = Some(data_key);
         prune_expired_sessions(&mut st, now);
-        st.sessions.insert(
-            token.clone(),
-            SessionEntry {
-                expires: now + Duration::from_secs(12 * 3600),
-                last_active: now,
-            },
-        );
+        insert_session_capped(&mut st, token.clone(), now);
         st.unlocked = true;
         st.ui_locked = false;
         st.desktop_last_active = now;
@@ -952,13 +951,7 @@ impl AuthManager {
         let now = Instant::now();
         st.data_key = Some(data_key);
         prune_expired_sessions(&mut st, now);
-        st.sessions.insert(
-            token.clone(),
-            SessionEntry {
-                expires: now + Duration::from_secs(12 * 3600),
-                last_active: now,
-            },
-        );
+        insert_session_capped(&mut st, token.clone(), now);
         st.unlocked = true;
         st.ui_locked = false;
         st.desktop_last_active = now;
@@ -1007,13 +1000,7 @@ impl AuthManager {
         let token = random_url_token(32);
         let now = Instant::now();
         prune_expired_sessions(&mut st, now);
-        st.sessions.insert(
-            token.clone(),
-            SessionEntry {
-                expires: now + Duration::from_secs(12 * 3600),
-                last_active: now,
-            },
-        );
+        insert_session_capped(&mut st, token.clone(), now);
         st.ui_locked = false;
         st.desktop_last_active = now;
         Ok(token)
@@ -1054,6 +1041,7 @@ impl AuthManager {
                 let idle_limit = Duration::from_secs((st.policy.idle_lock_minutes as u64) * 60);
                 if now.saturating_duration_since(st.desktop_last_active) > idle_limit {
                     st.ui_locked = true;
+                    self.signal_revocation();
                     return false;
                 }
             }
@@ -1096,8 +1084,24 @@ impl AuthManager {
 
     pub fn logout(&self, token: &str) {
         let mut st = self.state.lock().unwrap();
-        st.sessions.remove(token);
-        self.signal_revocation();
+        if st.sessions.remove(token).is_some() {
+            self.signal_revocation();
+        }
+    }
+
+    pub fn check_ip_rate_limit(&self, client_ip: &str) -> Result<(), String> {
+        let st = self.state.lock().unwrap();
+        check_lockout(&st, client_ip, Instant::now())
+    }
+
+    pub fn record_ip_failure(&self, client_ip: &str) {
+        let mut st = self.state.lock().unwrap();
+        record_failure(&mut st, client_ip, Instant::now());
+    }
+
+    pub fn clear_ip_rate_limit(&self, client_ip: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.ip_limits.remove(&normalize_rate_limit_key(client_ip));
     }
 
     pub fn try_lock(&self) -> Result<(), String> {
@@ -1252,7 +1256,7 @@ fn check_lockout(st: &AuthState, client_ip: &str, now: Instant) -> Result<(), St
 
 fn record_failure(st: &mut AuthState, client_ip: &str, now: Instant) {
     let key = normalize_rate_limit_key(client_ip);
-    if st.ip_limits.len() >= 256 {
+    if !st.ip_limits.contains_key(&key) && st.ip_limits.len() >= 256 {
         st.ip_limits.retain(|_, v| {
             let locked = v.retry_at.map(|r| now < r).unwrap_or(false);
             locked || now.saturating_duration_since(v.last_seen) <= Duration::from_secs(600)
@@ -1263,17 +1267,12 @@ fn record_failure(st: &mut AuthState, client_ip: &str, now: Instant) {
                 .iter()
                 .filter(|(_, v)| !v.retry_at.map(|r| now < r).unwrap_or(false))
                 .min_by_key(|(_, v)| v.last_seen)
-                .map(|(k, _)| k.clone())
-                .or_else(|| {
-                    st.ip_limits
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_seen)
-                        .map(|(k, _)| k.clone())
-                });
+                .map(|(k, _)| k.clone());
             if let Some(vk) = victim {
                 st.ip_limits.remove(&vk);
             } else {
-                break;
+                // Never evict actively locked IPs; refuse to expand table further under flood.
+                return;
             }
         }
     }
@@ -1288,6 +1287,29 @@ fn record_failure(st: &mut AuthState, client_ip: &str, now: Instant) {
         lim.retry_at = Some(now + Duration::from_secs(30));
         lim.failures = 0;
     }
+}
+
+const MAX_ACTIVE_SESSIONS: usize = 64;
+
+fn insert_session_capped(st: &mut AuthState, token: String, now: Instant) {
+    while st.sessions.len() >= MAX_ACTIVE_SESSIONS {
+        let oldest = st
+            .sessions
+            .iter()
+            .min_by_key(|(_, s)| s.last_active)
+            .map(|(k, _)| k.clone());
+        let Some(k) = oldest else {
+            break;
+        };
+        st.sessions.remove(&k);
+    }
+    st.sessions.insert(
+        token,
+        SessionEntry {
+            expires: now + Duration::from_secs(12 * 3600),
+            last_active: now,
+        },
+    );
 }
 
 fn prune_expired_sessions(st: &mut AuthState, now: Instant) {
@@ -1307,6 +1329,21 @@ fn prune_expired_sessions(st: &mut AuthState, now: Instant) {
 }
 
 fn read_appliance_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("appliance key file must be a regular non-symlink file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return Err("appliance key file owner mismatch".into());
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err("appliance key file permissions are too permissive".into());
+        }
+    }
     let raw = std::fs::read(path).map_err(|e| e.to_string())?;
     let trimmed = String::from_utf8_lossy(&raw).trim().to_string();
     if let Ok(decoded) = general_purpose::STANDARD_NO_PAD.decode(&trimmed) {

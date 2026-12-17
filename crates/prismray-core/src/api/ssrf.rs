@@ -82,6 +82,48 @@ fn is_link_local_multicast_v6(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xff0f) == 0xff02
 }
 
+fn is_reserved_or_special_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // 192.0.0.0/24 (IETF protocol assignments)
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return true;
+    }
+    // 198.18.0.0/15 (benchmarking / sing-box default FakeIP)
+    if o[0] == 198 && (o[1] & 0xfe) == 18 {
+        return true;
+    }
+    // 240.0.0.0/4 (reserved / future use)
+    if o[0] >= 240 {
+        return true;
+    }
+    false
+}
+
+fn is_special_or_transition_v6(v6: Ipv6Addr) -> bool {
+    let s = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return true;
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return true;
+    }
+    // Deprecated IPv4-compatible IPv6 ::/96 (excluding :: and ::1 already checked)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return true;
+    }
+    // 6to4 2002::/16 (embeds arbitrary IPv4 including loopback/private/metadata)
+    if s[0] == 0x2002 {
+        return true;
+    }
+    // Teredo 2001:0000::/32
+    if s[0] == 0x2001 && s[1] == 0x0000 {
+        return true;
+    }
+    false
+}
+
 pub fn is_blocked_ssrf_ip_with_policy(addr: IpAddr, allow_private_lan: bool) -> bool {
     let ip = unmap_ip(addr);
     if ip.is_loopback() {
@@ -94,6 +136,7 @@ pub fn is_blocked_ssrf_ip_with_policy(addr: IpAddr, allow_private_lan: bool) -> 
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || is_this_net_v4(v4)
+                || is_reserved_or_special_v4(v4)
             {
                 return true;
             }
@@ -107,6 +150,7 @@ pub fn is_blocked_ssrf_ip_with_policy(addr: IpAddr, allow_private_lan: bool) -> 
                 || is_link_local_multicast_v6(v6)
                 || v6.is_multicast()
                 || v6.is_unspecified()
+                || is_special_or_transition_v6(v6)
             {
                 return true;
             }
@@ -197,7 +241,9 @@ pub async fn validate_fetch_target_url_with_options(
     if let Ok(Ok(addrs)) = resolved {
         for sa in addrs {
             let ip = unmap_ip(sa.ip());
-            if is_fake_ip_default(ip) {
+            // Do not exempt fc00::/18 ULA addresses here; only tolerate IPv4 TUN FakeIP
+            // during local pre-check (SsrfDnsResolver still blocks FakeIP on direct connect).
+            if matches!(ip, IpAddr::V4(_)) && is_fake_ip_default(ip) {
                 continue;
             }
             if is_blocked_ssrf_ip_with_policy(ip, allow_private_lan) {
@@ -313,20 +359,33 @@ pub fn safe_proxy_http_client_with_host_and_policy(
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .user_agent(USER_AGENT)
+        .no_proxy()
         .proxy(proxy)
-        .redirect(Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 5 {
-                return attempt.error("too many redirects");
-            }
-            if let Err(e) =
-                validate_fetch_target_url_sync(attempt.url().as_str(), allow_private_lan)
-            {
-                return attempt.error(e);
-            }
-            attempt.follow()
-        }))
+        // Redirects over a proxy MUST be validated hop-by-hop (including DoH IP checks) by callers
+        // such as `ssrf_safe_get`, never blindly followed by reqwest without DNS verification.
+        .redirect(Policy::none())
         .build()
         .map_err(|e| format!("build proxy http client: {e}"))
+}
+
+/// Streams a `reqwest::Response` body up to `max_bytes`, aborting early if the limit is exceeded.
+pub async fn read_response_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("response exceeds {} bytes", max_bytes));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response exceeds {} bytes", max_bytes));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 #[derive(Deserialize)]
@@ -341,15 +400,16 @@ struct DohJsonAnswer {
     data: String,
 }
 
-/// Verifies a proxied hostname resolves strictly to public IPs using DoH over the SAME proxy
-/// (zero local OS DNS leak, immune to GFW local DNS poisoning).
+/// Verifies a proxied hostname resolves strictly to allowed IPs using DoH over the SAME proxy
+/// (zero local OS DNS leak, immune to GFW local DNS poisoning). Even when `allow_private_lan`
+/// is true, loopback and link-local/metadata targets remain strictly blocked.
 pub async fn verify_proxied_hostname_public(
     client: &reqwest::Client,
     raw_url: &str,
     allow_private_lan: bool,
 ) -> Result<(), SsrfError> {
     let u = validate_fetch_target_url_sync(raw_url, allow_private_lan)?;
-    if allow_private_lan || allow_loopback_for_test() {
+    if allow_loopback_for_test() {
         return Ok(());
     }
     let host = u
@@ -388,15 +448,15 @@ pub async fn verify_proxied_hostname_public(
             last_err = format!("DoH HTTP {}", resp.status().as_u16());
             continue;
         }
-        let body_bytes = match tokio::time::timeout(Duration::from_millis(2500), resp.bytes()).await
+        let body_bytes = match tokio::time::timeout(
+            Duration::from_millis(2500),
+            read_response_limited(resp, 256 << 10),
+        )
+        .await
         {
-            Ok(Ok(b)) if b.len() <= (256 << 10) => b,
-            Ok(Ok(_)) => {
-                last_err = "DoH response too large".into();
-                continue;
-            }
+            Ok(Ok(b)) => b,
             Ok(Err(e)) => {
-                last_err = e.to_string();
+                last_err = e;
                 continue;
             }
             Err(_) => {
@@ -414,18 +474,18 @@ pub async fn verify_proxied_hostname_public(
         verified_count += 1;
         for ans in parsed.answer {
             if let Ok(addr) = ans.data.trim().parse::<IpAddr>() {
-                if is_blocked_ssrf_ip_with_policy(addr, false) {
+                if is_blocked_ssrf_ip_with_policy(addr, allow_private_lan) {
                     return Err(SsrfError(format!(
-                        "proxied DNS resolved private/internal address {} for host {host}",
+                        "proxied DNS resolved blocked address {} for host {host}",
                         unmap_ip(addr)
                     )));
                 }
             }
         }
     }
-    if verified_count == 0 {
+    if verified_count < 2 {
         if last_err.is_empty() {
-            last_err = "no DoH response".into();
+            last_err = "incomplete DoH A/AAAA verification".into();
         }
         return Err(SsrfError(format!(
             "proxied DNS verification failed for {host}: {last_err}"
@@ -434,25 +494,113 @@ pub async fn verify_proxied_hostname_public(
     Ok(())
 }
 
-/// Validates and executes an SSRF-safe GET request over either a proxied or direct client.
+/// Validates and executes an SSRF-safe GET request over either a proxied or direct client,
+/// enforcing full SSRF + proxied DoH checks on every redirect hop (up to 5 hops).
 pub async fn ssrf_safe_get(
     client: &reqwest::Client,
     url: &str,
     via_proxy: bool,
     allow_private_lan: bool,
 ) -> Result<reqwest::Response, String> {
-    validate_fetch_target_url_with_options(url, allow_private_lan, via_proxy)
-        .await
-        .map_err(|e| e.to_string())?;
-    if via_proxy {
-        verify_proxied_hostname_public(client, url, allow_private_lan)
+    let mut current = Url::parse(url.trim())
+        .map_err(|_| SsrfError("invalid http(s) target url".into()).to_string())?;
+    for hop in 0..=5usize {
+        let cur_str = current.as_str().to_string();
+        validate_fetch_target_url_with_options(&cur_str, allow_private_lan, via_proxy)
             .await
             .map_err(|e| e.to_string())?;
+        if via_proxy {
+            verify_proxied_hostname_public(client, &cur_str, allow_private_lan)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let resp = client
+            .get(&cur_str)
+            .header("User-Agent", USER_AGENT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_redirection() {
+            if hop >= 5 {
+                return Err("too many redirects".into());
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(resp);
+            };
+            current = current
+                .join(loc)
+                .map_err(|_| SsrfError("invalid redirect location".into()).to_string())?;
+            continue;
+        }
+        return Ok(resp);
     }
-    client
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .send()
+    Err("too many redirects".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_blocks_transition_and_special_ipv4_ipv6_ranges() {
+        let blocked = [
+            "127.0.0.1",
+            "169.254.169.254",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b:1::10.0.0.1",
+            "2002:0a00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "::127.0.0.1",
+            "::ffff:169.254.169.254",
+        ];
+        for s in blocked {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(
+                is_blocked_ssrf_ip_with_policy(ip, false),
+                "expected {s} to be blocked with allow_private_lan=false"
+            );
+            assert!(
+                is_blocked_ssrf_ip_with_policy(ip, true),
+                "expected {s} to remain blocked even with allow_private_lan=true"
+            );
+        }
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+        assert!(is_blocked_ssrf_ip_with_policy(lan, false));
+        assert!(!is_blocked_ssrf_ip_with_policy(lan, true));
+
+        let public_v4: IpAddr = "1.1.1.1".parse().unwrap();
+        let public_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        assert!(!is_blocked_ssrf_ip_with_policy(public_v4, false));
+        assert!(!is_blocked_ssrf_ip_with_policy(public_v6, false));
+    }
+
+    #[tokio::test]
+    async fn allow_private_lan_never_permits_loopback_or_imds() {
+        assert!(
+            validate_fetch_target_url_with_options("http://127.0.0.1:8080/sub", true, false)
+                .await
+                .is_err()
+        );
+        assert!(validate_fetch_target_url_with_options(
+            "http://169.254.169.254/latest/meta-data/",
+            true,
+            false
+        )
         .await
-        .map_err(|e| e.to_string())
+        .is_err());
+        assert!(
+            validate_fetch_target_url_with_options("http://192.168.1.50/sub", true, false)
+                .await
+                .is_ok()
+        );
+    }
 }

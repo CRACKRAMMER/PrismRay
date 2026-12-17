@@ -19,7 +19,12 @@ const DARWIN_TUN_DNS_SERVER_IPV4: &str = "172.19.0.2";
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PrivilegeInfo {
     pub os: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        rename = "singbox_path",
+        alias = "sing_box_path",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub sing_box_path: String,
     pub has_cap_admin: bool,
     pub is_root: bool,
@@ -29,21 +34,31 @@ pub struct PrivilegeInfo {
     pub detail: String,
 }
 
+/// Resolves privileged system utilities strictly from trusted root-owned system directories
+/// (`/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`) — never searching user-writable `PATH`.
 #[cfg_attr(target_os = "android", allow(dead_code))]
-fn find_admin_tool(name: &str) -> Option<String> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let p = dir.join(name);
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
-            }
-        }
+pub fn find_admin_tool(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
     }
     for dir in ["/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
         let p = Path::new(dir).join(name);
-        if p.is_file() {
-            return Some(p.to_string_lossy().into_owned());
+        if !p.is_file() {
+            continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if let Ok(meta) = std::fs::metadata(&canon) {
+                if !meta.is_file() || meta.uid() != 0 || (meta.permissions().mode() & 0o022) != 0 {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        return Some(p.to_string_lossy().into_owned());
     }
     None
 }
@@ -241,6 +256,13 @@ pub fn has_mark_capability(binary_path: &str) -> bool {
 }
 
 pub fn authorize_with_pkexec(singbox_binary: &str) -> Result<(), String> {
+    authorize_binaries_with_pkexec(singbox_binary, "")
+}
+
+pub fn authorize_binaries_with_pkexec(
+    singbox_binary: &str,
+    xray_binary: &str,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         if singbox_binary.trim().is_empty() {
@@ -268,13 +290,38 @@ pub fn authorize_with_pkexec(singbox_binary: &str) -> Result<(), String> {
         }
         let pkexec = find_admin_tool("pkexec")
             .ok_or_else(|| "pkexec is not available in this environment".to_string())?;
-        let setcap = find_admin_tool("setcap").unwrap_or_else(|| "setcap".into());
+        let setcap = find_admin_tool("setcap")
+            .ok_or_else(|| "setcap is not available in trusted system paths".to_string())?;
+        let mut args: Vec<String> = vec![
+            setcap,
+            "cap_net_admin,cap_net_raw,cap_net_bind_service+ep".into(),
+            real_path.to_string_lossy().into_owned(),
+        ];
+        // Also authorize managed xray binary in the same pkexec prompt so Xray outbound sockets
+        // can set SO_MARK under Linux TUN auto_redirect / Desktop TPROXY without routing loops.
+        let mut xray_candidate: Option<std::path::PathBuf> = None;
+        if !xray_binary.trim().is_empty() {
+            if let Ok(xp) = std::fs::canonicalize(xray_binary.trim()) {
+                xray_candidate = Some(xp);
+            }
+        } else if let Some(parent) = real_path.parent() {
+            let sibling = parent.join("xray");
+            if sibling.is_file() {
+                xray_candidate = std::fs::canonicalize(&sibling).ok();
+            }
+        }
+        if let Some(xp) = xray_candidate {
+            let xname = xp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if (xname == "xray" || xname.starts_with("xray-"))
+                && !xp.to_string_lossy().starts_with("/tmp/.mount_")
+                && xp.is_file()
+            {
+                args.push("cap_net_admin+ep".into());
+                args.push(xp.to_string_lossy().into_owned());
+            }
+        }
         let out = Command::new(pkexec)
-            .args([
-                &setcap,
-                "cap_net_admin,cap_net_raw,cap_net_bind_service+ep",
-                real_path.to_string_lossy().as_ref(),
-            ])
+            .args(&args)
             .output()
             .map_err(|e| format!("pkexec authorization failed: {e}"))?;
         if !out.status.success() {
@@ -285,6 +332,7 @@ pub fn authorize_with_pkexec(singbox_binary: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = xray_binary;
         if singbox_binary.trim().is_empty() {
             return Err("sing-box binary path is empty".into());
         }
@@ -351,7 +399,10 @@ fn run_privileged_cmd(sudo_password: &[u8], argv: &[&str]) -> bool {
             .status()
             .is_ok_and(|s| s.success());
     }
-    let mut child = match Command::new("sudo")
+    let Some(sudo_bin) = find_admin_tool("sudo") else {
+        return false;
+    };
+    let mut child = match Command::new(&sudo_bin)
         .args(["-S", "-k", "-p", "", "--"])
         .args(argv)
         .stdin(Stdio::piped())

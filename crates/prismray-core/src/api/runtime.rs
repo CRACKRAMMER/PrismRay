@@ -175,13 +175,18 @@ impl ApiServer {
     }
 
     pub fn is_managed_singbox_path(&self, bin_path: &str) -> bool {
+        self.is_managed_core_path(bin_path, "sing-box")
+    }
+
+    pub fn is_managed_core_path(&self, bin_path: &str, expected_name: &str) -> bool {
         let real_bin = std::fs::canonicalize(bin_path)
             .or_else(|_| std::path::absolute(bin_path))
             .unwrap_or_else(|_| PathBuf::from(bin_path));
         let Some(base) = real_bin.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if base != "sing-box" && !base.starts_with("sing-box-") {
+        let prefix = format!("{expected_name}-");
+        if base != expected_name && !base.starts_with(&prefix) {
             return false;
         }
         let mut allowed_roots = vec![
@@ -341,18 +346,6 @@ impl ApiServer {
         let mut routing = self.routing_profile().map_err(ApiError::internal)?;
         let rule_sets = self.effective_rule_sets().map_err(ApiError::internal)?;
 
-        let sudo_pass =
-            if enable_tun && cfg!(any(target_os = "linux", target_os = "macos")) && !android_mode {
-                let sb_bin = orch.resolve_singbox_binary().unwrap_or_default();
-                if !tun::check_privilege(&sb_bin).ready_without_password {
-                    self.effective_sudo_password()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
         let mut mixed_listen = String::new();
         let mut mixed_port = 10808i32;
         let mut default_interface = String::new();
@@ -381,6 +374,30 @@ impl ApiServer {
             clash_port = cfg.sing_box.clash_api_port as i32;
             clash_secret = cfg.sing_box.clash_api_secret;
         }
+
+        let sudo_pass = if cfg!(any(target_os = "linux", target_os = "macos")) && !android_mode {
+            let need_sb_sudo = enable_tun && {
+                let sb_bin = orch.resolve_singbox_binary().unwrap_or_default();
+                !tun::check_privilege(&sb_bin).ready_without_password
+            };
+            let need_xray_mark_sudo = cfg!(target_os = "linux")
+                && (enable_tun
+                    || tproxy_port > 0
+                    || !router_tun_stack.is_empty()
+                    || default_mark != 0)
+                && nodes.iter().any(|n| n.requires_xray())
+                && {
+                    let xray_bin = orch.resolve_xray_binary().unwrap_or_default();
+                    !xray_bin.is_empty() && !tun::has_mark_capability(&xray_bin)
+                };
+            if need_sb_sudo || need_xray_mark_sudo {
+                self.effective_sudo_password()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let hs = self.health_settings().unwrap_or_default();
         let mut ts_cfg_opt = None;
@@ -422,7 +439,10 @@ impl ApiServer {
         let mut effective_default_interface = default_interface.clone();
         let mut secondary_nic_subnets = Vec::new();
         if !android_mode && cfg!(any(target_os = "linux", target_os = "macos")) {
-            let (ifaces, primary_default, phys_count) = inspect_network_interfaces();
+            let (ifaces, primary_default, phys_count) =
+                tokio::task::spawn_blocking(inspect_network_interfaces)
+                    .await
+                    .unwrap_or_default();
             let resolved = resolve_effective_multi_nic_routing(
                 &default_interface,
                 &ifaces,
@@ -468,12 +488,27 @@ impl ApiServer {
         let mut sys_zt = None;
         let mut tun_exclude_ifaces = None;
         if !android_mode {
-            if ts_cfg_opt.is_none() && routing.bypass_system_tailscale_enabled() {
-                sys_ts = Some(detect_system_tailscale());
-            }
-            sys_zt = Some(detect_system_zerotier());
-            if enable_tun && cfg!(target_os = "linux") {
-                tun_exclude_ifaces = Some(detect_tun_exclude_interfaces());
+            let want_ts = ts_cfg_opt.is_none() && routing.bypass_system_tailscale_enabled();
+            let want_tun_excl = enable_tun && cfg!(target_os = "linux");
+            if let Ok((ts_res, zt_res, excl_res)) = tokio::task::spawn_blocking(move || {
+                let ts = if want_ts {
+                    Some(detect_system_tailscale())
+                } else {
+                    None
+                };
+                let zt = Some(detect_system_zerotier());
+                let excl = if want_tun_excl {
+                    Some(detect_tun_exclude_interfaces())
+                } else {
+                    None
+                };
+                (ts, zt, excl)
+            })
+            .await
+            {
+                sys_ts = ts_res;
+                sys_zt = zt_res;
+                tun_exclude_ifaces = excl_res;
             }
         }
 
@@ -484,7 +519,7 @@ impl ApiServer {
             sys_zt.as_ref(),
             tun_exclude_ifaces.as_deref(),
         );
-        let (android_native_tun, android_tun_fd, android_tun_mtu) =
+        let (android_native_tun, android_tun_fd, android_tun_mtu, android_tun_generation) =
             self.active_android_native_tun();
         let input = ApplyInput {
             nodes,
@@ -516,8 +551,10 @@ impl ApiServer {
             android_native_tun,
             android_tun_fd,
             android_tun_mtu,
+            android_tun_generation,
             sudo_password: sudo_pass,
             high_latency_ms: hs.high_latency_ms,
+            health_priority_rule: hs.priority_rule,
             probe_url: hs.url,
             connect_timeout_seconds: hs.connect_timeout_seconds,
             resolved_node_ips: resolved_node_ips.clone(),
@@ -792,7 +829,10 @@ impl ApiServer {
             }
         }
 
-        let (ifaces, primary_default_iface, phys_ipv4_count) = inspect_network_interfaces();
+        let (ifaces, primary_default_iface, phys_ipv4_count) =
+            tokio::task::spawn_blocking(inspect_network_interfaces)
+                .await
+                .unwrap_or_default();
         let nic_res = resolve_effective_multi_nic_routing(
             &default_interface,
             &ifaces,
@@ -1304,10 +1344,17 @@ pub async fn handle_tun_authorize(
         ));
     }
     let sb_clone = sb_bin.clone();
-    tokio::task::spawn_blocking(move || tun::authorize_with_pkexec(&sb_clone))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(ApiError::bad_gateway)?;
+    let xray_managed = s
+        .ensure_orchestrator()
+        .resolve_xray_binary()
+        .ok()
+        .filter(|p| !p.trim().is_empty() && s.is_managed_core_path(p, "xray"));
+    tokio::task::spawn_blocking(move || {
+        tun::authorize_binaries_with_pkexec(&sb_clone, xray_managed.as_deref().unwrap_or(""))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(ApiError::bad_gateway)?;
 
     let info = tun::check_privilege(&sb_bin);
     let mut reconciled = false;

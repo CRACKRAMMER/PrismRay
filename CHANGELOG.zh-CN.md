@@ -10,6 +10,7 @@ PrismRay 的所有重要变更均记录于此文件。
 - **桌面端与 Android 进程内集成**：桌面端将 `prismray-core` 直接编译进 Tauri 主进程（不再附带 `prismray-server` sidecar 进程，生物识别 HMAC 密钥进程内共享）；Android 端将 `prismray-core` 编入 `libfrontend_lib.so` 并通过 JNI（`PrismRayCoreNative`）在 `MainActivity`、`ProxyVpnService`、快捷磁贴、桌面小组件与开机自启之间共享同一核心实例（不再附带 `libprismray.so` 子进程）。
 - **OpenWrt / 无桌面静态 `musl` 构建**：`prismray-server` 采用静态链接的 `aarch64-unknown-linux-musl` 构建（二进制约 6.3 MiB，原 Go 版本约 16.4 MiB），512 MiB OpenWrt 路由器实测匿名堆内存 `RssAnon` 约 1.7 MiB、3 线程、无 GC 停顿；兼容 [deploy-openwrt.sh](scripts/deploy-openwrt.sh) 与 [tproxy-openwrt.sh](scripts/tproxy-openwrt.sh)。
 - **数据与接口兼容**：兼容既有 `v1.2.x` SQLite `v100` 数据库、Argon2id/AES-256-GCM 密文、v5 加密备份、`.appliance.key` / `.device.key` 密钥环、`settings.json` 及全部前后端 HTTP/WebSocket API，并通过 33 份 `sing-box` / `Xray` Golden-File 编译一致性测试与 `sing-box check` 校验。
+- **代理、测速、故障切换与安全审计修复**：修复 Linux 桌面 TUN 下沙盒延迟/速度测试回环（自动附加 `SO_MARK`、`default_interface`、`disable_ipv6` 与沙盒进程 `Drop` 回收）、`urltest`/`failover` 与 `speed_first` 策略组选路、负载均衡分片 `direct_fallback` 回落及切网退避重置；修复 Android TUN 接收线程 `poll()` 自管道关闭竞态、Fail-Open 停机清理顺序与 Tailscale 状态令牌文件传递；加固 SSRF（拦截 NAT64/6to4/Teredo/保留段与代理重定向绕过）、`system-proxy.json` 恢复命令白名单、Windows DPAPI 密钥环、SQLite 锁态 fail-closed 与密钥哨兵校验、以及内核/规则集受限流式下载。
 
 ## [1.2.2] - 2026-12-16
 

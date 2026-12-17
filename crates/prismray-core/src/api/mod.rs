@@ -162,6 +162,7 @@ pub struct AndroidVpnState {
     pub tun_active: bool,
     pub tun_fd: i32,
     pub tun_mtu: i32,
+    pub tun_generation: u64,
     pub netif_fingerprint: String,
 }
 
@@ -173,6 +174,7 @@ impl Default for AndroidVpnState {
             tun_active: false,
             tun_fd: -1,
             tun_mtu: 0,
+            tun_generation: 0,
             netif_fingerprint: String::new(),
         }
     }
@@ -232,6 +234,7 @@ pub struct ApiServer {
     pub(crate) reconciling: AtomicI32,
     pub(crate) auto_synced_rule_sets: AtomicBool,
     shutdown_tx_mu: StdMutex<Option<oneshot::Sender<()>>>,
+    ws_shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl ApiServer {
@@ -355,6 +358,7 @@ impl ApiServer {
             reconciling: AtomicI32::new(0),
             auto_synced_rule_sets: AtomicBool::new(false),
             shutdown_tx_mu: StdMutex::new(None),
+            ws_shutdown_tx: tokio::sync::watch::channel(false).0,
         });
         let _ = server.ensure_orchestrator();
         server.wire_orchestrator_callbacks();
@@ -1083,23 +1087,30 @@ impl ApiServer {
         self.start_with_listener(listener, rx).await
     }
 
-    /// Signals HTTP server graceful shutdown, flushes telemetry ledger, and stops the orchestrator.
+    pub fn subscribe_ws_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.ws_shutdown_tx.subscribe()
+    }
+
+    pub fn signal_ws_shutdown(&self) {
+        let _ = self.ws_shutdown_tx.send(true);
+    }
+
+    /// Signals WebSocket/HTTP shutdown, flushes telemetry ledger, and runs Fail-Open teardown.
     pub async fn shutdown(&self) {
+        self.signal_ws_shutdown();
         if let Some(tx) = self.shutdown_tx_mu.lock().unwrap().take() {
             let _ = tx.send(());
         }
         self.stop_hub_and_flush_ledger();
-        let orch = self.orch_mu.lock().unwrap().clone();
-        if let Some(o) = orch {
-            o.stop().await;
-        }
+        let _ = self.shutdown_cleanup().await;
     }
 
-    /// Tears down managed proxy cores, TUN routes, transparent firewall rules, and restores system proxy.
+    /// Tears down transparent firewall rules and system proxy FIRST (Fail-Open while sing-box
+    /// is still alive), then stops managed proxy cores and cleans stale TUN routes/DNS.
     pub async fn shutdown_cleanup(&self) -> Result<(), String> {
-        self.release_android_native_tun();
         self.stop_desktop_tproxy_if_active().await;
         self.stop_router_tproxy_if_active().await;
+        self.release_android_native_tun();
         self.stop_core_and_cleanup_routes(true).await
     }
 }
@@ -1234,8 +1245,9 @@ async fn auth_csrf_middleware(
         // Android native VpnService & widget background IPC callbacks must keep operating while UI is locked.
         let is_android_runtime = s.mode() == MODE_ANDROID || auth.mode() == MODE_ANDROID;
         let allow_android_bg = trusted_desktop
+            && is_android_runtime
             && (path.starts_with("/api/vpn/android/")
-                || (is_android_runtime && method == Method::GET && path == "/api/process/status"));
+                || (method == Method::GET && path == "/api/process/status"));
         if !allow_android_bg {
             let count_activity = !is_background_polling_route(&method, &path);
             if !s.request_authenticated_with_activity(

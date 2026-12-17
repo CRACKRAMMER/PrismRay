@@ -474,11 +474,14 @@ export function ProxiesView() {
       return next;
     });
     try {
-      await api.probeNode(id, { mode: probeMode });
-      await refreshAll();
+      const res = await api.probeNode(id, { mode: probeMode });
+      if (res?.error) {
+        notify(res.error, "error");
+      }
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
+      await refreshAll();
       setProbingNodeIds((prev) => {
         const next = new Set(prev);
         next.delete(id);
@@ -496,7 +499,11 @@ export function ProxiesView() {
     try {
       const effectiveRule = group.priority_rule || healthSettings?.priority_rule || "latency_first";
       const groupProbeMode: ProbeMode =
-        effectiveRule === "speed_first" ? "speed_down" : probeMode === "ping" ? "ping" : "urltest";
+        probeMode === "urltest"
+          ? effectiveRule === "speed_first"
+            ? "speed_down"
+            : "urltest"
+          : probeMode;
       await api.probeGroup(group.id, { mode: groupProbeMode });
       await refreshAll();
       notify(tr("proxies.groupProbed", { name: group.name }));
@@ -953,9 +960,17 @@ export function ProxiesView() {
             ? groupSelectedNodeId
             : groupNodeIds[0] || "";
       } else if (groupStrategy === "urltest" || groupStrategy === "failover") {
+        const effectiveRule = groupPriorityRule || healthSettings?.priority_rule || "latency_first";
         if (groupManualPin && groupSelectedNodeId && groupNodeIds.includes(groupSelectedNodeId)) {
           nextSelected = groupSelectedNodeId;
           nextManualPin = true;
+        } else if (
+          effectiveRule === "speed_first" &&
+          groupSelectedNodeId &&
+          groupNodeIds.includes(groupSelectedNodeId)
+        ) {
+          nextSelected = groupSelectedNodeId;
+          nextManualPin = false;
         }
       }
       const selectorFailoverActive =
@@ -1734,12 +1749,19 @@ export function ProxiesView() {
                               );
                             }
 
+                            const effectiveGroupRule =
+                              g.priority_rule || healthSettings?.priority_rule || "latency_first";
                             const isManualSelected =
                               strat === "selector"
                                 ? g.selected_node_id === nid
-                                : Boolean(g.manual_pin && g.selected_node_id === nid);
+                                : Boolean(
+                                    (g.manual_pin || effectiveGroupRule === "speed_first") &&
+                                      g.selected_node_id === nid,
+                                  );
                             const isLiveAuto =
-                              (strat === "urltest" || strat === "failover") && !g.manual_pin && liveNodeId === nid;
+                              (strat === "urltest" || strat === "failover") &&
+                              !isManualSelected &&
+                              liveNodeId === nid;
                             return (
                               <button
                                 key={nid}

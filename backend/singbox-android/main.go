@@ -253,6 +253,15 @@ func runService(args []string) error {
 	tsStatusPath := strings.TrimSpace(os.Getenv("PRISMRAY_TAILSCALE_STATUS_PATH"))
 	tsStatusToken := strings.TrimSpace(os.Getenv("PRISMRAY_TAILSCALE_STATUS_TOKEN"))
 	_ = os.Unsetenv("PRISMRAY_TAILSCALE_STATUS_TOKEN")
+	if tsTokenFile := strings.TrimSpace(os.Getenv("PRISMRAY_TAILSCALE_STATUS_TOKEN_FILE")); tsTokenFile != "" {
+		_ = os.Unsetenv("PRISMRAY_TAILSCALE_STATUS_TOKEN_FILE")
+		if raw, rErr := os.ReadFile(tsTokenFile); rErr == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				tsStatusToken = tok
+			}
+		}
+		_ = os.Remove(tsTokenFile)
+	}
 	tsStateDir := strings.TrimSpace(os.Getenv("PRISMRAY_TAILSCALE_STATE_DIR"))
 	cacheDBPath := strings.TrimSpace(os.Getenv("PRISMRAY_CACHE_DB_PATH"))
 	ctrlAddr := strings.TrimSpace(os.Getenv("PRISMRAY_CORE_CTRL_ADDR"))

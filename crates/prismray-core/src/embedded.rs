@@ -284,17 +284,21 @@ impl EmbeddedHandle {
 
     pub async fn shutdown(mut self) {
         let _ = self.bg_cancel_tx.send(true);
+        for t in self.bg_tasks.drain(..) {
+            t.abort();
+        }
+        // Close active WebSockets and flush traffic ledger first so HTTP server drains quickly.
+        self.server.signal_ws_shutdown();
+        self.server.stop_hub_and_flush_ledger();
+        // Run Fail-Open teardown (unmount TPROXY/restore system proxy) BEFORE stopping sing-box
+        // and BEFORE waiting on the HTTP server drain timeout.
+        let _ = self.server.shutdown_cleanup().await;
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(handle) = self.server_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
         }
-        for t in self.bg_tasks.drain(..) {
-            t.abort();
-        }
-        self.server.shutdown().await;
-        let _ = self.server.shutdown_cleanup().await;
     }
 }
 

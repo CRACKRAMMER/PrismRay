@@ -119,15 +119,40 @@ pub(crate) fn parse_structured_resilient(
 ) -> Result<SubscriptionImportResult, String> {
     // Reject multiple YAML documents explicitly (matching Go yaml.NewDecoder extra check).
     let root: Value = serde_json::from_str(content).or_else(|_| {
-        // Check for multi-document separator line `\n---` after first document
+        // Check for multi-document separator line `\n---` and YAML anchor/alias bomb patterns
         let mut doc_count = 0usize;
+        let mut anchor_count = 0usize;
+        let mut alias_count = 0usize;
         for line in content.lines() {
-            if line.trim() == "---" {
+            let trimmed = line.trim();
+            if trimmed == "---" {
                 doc_count += 1;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            // Count YAML anchor (`&name`) and alias (`*name`) tokens outside simple quoted strings
+            for tok in trimmed
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '{' | '}'))
+            {
+                if tok.len() >= 2
+                    && tok.starts_with('&')
+                    && tok.as_bytes()[1].is_ascii_alphanumeric()
+                {
+                    anchor_count += 1;
+                } else if tok.len() >= 2
+                    && tok.starts_with('*')
+                    && tok.as_bytes()[1].is_ascii_alphanumeric()
+                {
+                    alias_count += 1;
+                }
             }
         }
         if doc_count > 1 {
             return Err("multiple YAML documents are not supported".to_string());
+        }
+        if anchor_count > 64 || alias_count > 256 {
+            return Err("YAML subscription contains excessive anchors/aliases".to_string());
         }
         serde_yaml_ng::from_str::<Value>(content)
             .map_err(|_| "invalid JSON/YAML subscription".to_string())
@@ -184,7 +209,7 @@ fn extract_resilient(
         );
     };
 
-    if list.len() + endpoints.len() > 10000 {
+    if list.len() + endpoints.len() + res.nodes.len() + res.skipped.len() > 10000 {
         return Err("too many subscription nodes".into());
     }
 

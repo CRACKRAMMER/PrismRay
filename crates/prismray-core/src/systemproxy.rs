@@ -244,6 +244,22 @@ impl SystemProxyManager {
     }
 
     pub fn restore(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+                if meta.file_type().is_symlink() {
+                    return Err("refusing to load system proxy snapshot through symlink".into());
+                }
+                let my_uid = unsafe { libc::geteuid() };
+                if meta.uid() != my_uid || (meta.permissions().mode() & 0o077) != 0 {
+                    return Err(
+                        "refusing to load system proxy snapshot with unsafe ownership/permissions"
+                            .into(),
+                    );
+                }
+            }
+        }
         let raw = match std::fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -251,9 +267,22 @@ impl SystemProxyManager {
         };
         let settings: Vec<ProxySetting> =
             serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let active_mac_services: Option<std::collections::HashSet<String>> =
+            run_cmd(&["networksetup".into(), "-listallnetworkservices".into()])
+                .ok()
+                .map(|s| {
+                    s.lines()
+                        .skip(1)
+                        .filter(|l| !l.is_empty() && !l.starts_with('*'))
+                        .map(|l| l.to_string())
+                        .collect()
+                });
+        let mut errors: Vec<String> = Vec::new();
         for s in settings.iter().rev() {
             if s.write.is_empty() && s.restore_args.is_empty() {
-                return Err("invalid proxy snapshot".into());
+                errors.push("invalid proxy snapshot entry".into());
+                continue;
             }
             let args = if !s.restore_args.is_empty() {
                 s.restore_args.clone()
@@ -262,9 +291,28 @@ impl SystemProxyManager {
                 a.push(s.value.clone());
                 a
             };
-            run_cmd(&args)?;
+            if let Err(e) = validate_restore_command(&args) {
+                errors.push(e);
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if args.first().map(String::as_str) == Some("networksetup") && args.len() >= 3 {
+                if let Some(ref active) = active_mac_services {
+                    if !active.contains(&args[2]) {
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = run_cmd(&args) {
+                errors.push(e);
+            }
         }
-        std::fs::remove_file(&self.path).map_err(|e| e.to_string())
+        let _ = std::fs::remove_file(&self.path);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
     fn kde_settings(&self, port: i32) -> Result<Vec<ProxySetting>, String> {
@@ -424,14 +472,25 @@ impl SystemProxyManager {
                     ],
                     ..Default::default()
                 });
-                settings.push(ProxySetting {
-                    restore_args: vec![
+                let mut set_restore = vec![
+                    "networksetup".into(),
+                    format!("-set{kind}"),
+                    service.into(),
+                    host.clone(),
+                    old_port.clone(),
+                ];
+                if state == "off" && host.is_empty() {
+                    // When proxy was previously disabled with an empty server, restoring state="off"
+                    // suffices and avoids networksetup rejecting empty host arguments on newer macOS.
+                    set_restore = vec![
                         "networksetup".into(),
-                        format!("-set{kind}"),
+                        format!("-set{kind}state"),
                         service.into(),
-                        host,
-                        old_port,
-                    ],
+                        "off".into(),
+                    ];
+                }
+                settings.push(ProxySetting {
+                    restore_args: set_restore,
                     apply_args: vec![
                         "networksetup".into(),
                         format!("-set{kind}state"),
@@ -526,6 +585,167 @@ fn look_binary(name: &str) -> bool {
         }
     }
     Path::new(name).is_file()
+}
+
+/// Validates persisted restore commands against a strict per-platform allowlist so a tampered
+/// `system-proxy.json` can never execute arbitrary programs or scripts.
+fn validate_restore_command(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("empty proxy restore command".into());
+    }
+    let bin = Path::new(&args[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(args[0].as_str());
+    match bin {
+        "gsettings" => {
+            if args.len() == 5 && args[1] == "set" && args[2].starts_with("org.gnome.system.proxy")
+            {
+                return Ok(());
+            }
+        }
+        "kwriteconfig5" | "kwriteconfig6" => {
+            if args.len() == 8
+                && args[1] == "--file"
+                && args[3] == "--group"
+                && args[4] == "Proxy Settings"
+                && args[5] == "--key"
+            {
+                return Ok(());
+            }
+        }
+        "dbus-send" => {
+            if args.len() == 6
+                && args[1] == "--session"
+                && args[2] == "--type=signal"
+                && args[3] == "/KIO/Scheduler"
+                && args[4] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration"
+            {
+                return Ok(());
+            }
+        }
+        "qdbus" | "qdbus6" => {
+            if args.len() == 5
+                && matches!(
+                    args[1].as_str(),
+                    "org.kde.klauncher5" | "org.kde.klauncher6"
+                )
+                && args[2] == "/KIO/Scheduler"
+                && args[3] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration"
+            {
+                return Ok(());
+            }
+        }
+        "networksetup" => {
+            if args.len() >= 4
+                && matches!(
+                    args[1].as_str(),
+                    "-setwebproxy"
+                        | "-setwebproxystate"
+                        | "-setsecurewebproxy"
+                        | "-setsecurewebproxystate"
+                )
+            {
+                return Ok(());
+            }
+        }
+        "powershell.exe" | "powershell" => {
+            if args.len() == 5
+                && args[1].eq_ignore_ascii_case("-NoProfile")
+                && args[2].eq_ignore_ascii_case("-NonInteractive")
+                && args[3].eq_ignore_ascii_case("-EncodedCommand")
+            {
+                if let Ok(raw) = general_purpose::STANDARD.decode(&args[4]) {
+                    if raw.len() % 2 == 0 {
+                        let u16s: Vec<u16> = raw
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        if let Ok(script) = String::from_utf16(&u16s) {
+                            const EXPECTED_PREFIX: &str =
+                                "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';";
+                            const EXPECTED_REFRESH: &str = r#";Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class PrismRayWinInet { [DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h,int option,IntPtr buffer,int length); }';[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0)|Out-Null;[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0)|Out-Null"#;
+                            if let Some(rest) = script.strip_prefix(EXPECTED_PREFIX) {
+                                let body = rest.strip_suffix(EXPECTED_REFRESH).unwrap_or(rest);
+                                // Split on `;` only outside PowerShell single-quoted strings
+                                // (where `''` represents an escaped literal single quote).
+                                let mut stmts: Vec<&str> = Vec::new();
+                                let bytes = body.as_bytes();
+                                let mut in_quote = false;
+                                let mut start = 0usize;
+                                let mut i = 0usize;
+                                while i < bytes.len() {
+                                    if bytes[i] == b'\'' {
+                                        if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\''
+                                        {
+                                            i += 2;
+                                            continue;
+                                        }
+                                        in_quote = !in_quote;
+                                    } else if bytes[i] == b';' && !in_quote {
+                                        if start < i {
+                                            stmts.push(&body[start..i]);
+                                        }
+                                        start = i + 1;
+                                    }
+                                    i += 1;
+                                }
+                                if start < body.len() {
+                                    stmts.push(&body[start..]);
+                                }
+                                let valid_body = !in_quote
+                                    && !stmts.is_empty()
+                                    && stmts.iter().all(|stmt| {
+                                        if let Some(after) = stmt.strip_prefix(
+                                            "Remove-ItemProperty -LiteralPath $p -Name ",
+                                        ) {
+                                            matches!(
+                                                after,
+                                                "ProxyEnable -ErrorAction SilentlyContinue"
+                                                    | "ProxyServer -ErrorAction SilentlyContinue"
+                                                    | "ProxyOverride -ErrorAction SilentlyContinue"
+                                            )
+                                        } else if let Some(after) = stmt
+                                            .strip_prefix("Set-ItemProperty -LiteralPath $p -Name ")
+                                        {
+                                            if let Some(v) =
+                                                after.strip_prefix("ProxyEnable -Value ")
+                                            {
+                                                !v.is_empty()
+                                                    && v.chars().all(|c| c.is_ascii_digit())
+                                            } else if let Some(v) =
+                                                after.strip_prefix("ProxyServer -Value ").or_else(
+                                                    || after.strip_prefix("ProxyOverride -Value "),
+                                                )
+                                            {
+                                                v.len() >= 2
+                                                    && v.starts_with('\'')
+                                                    && v.ends_with('\'')
+                                                    && !v[1..v.len() - 1]
+                                                        .replace("''", "")
+                                                        .contains('\'')
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                if valid_body {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Err(format!(
+        "refusing to execute untrusted command from system-proxy.json: {:?}",
+        args[0]
+    ))
 }
 
 fn run_cmd(args: &[String]) -> Result<String, String> {
@@ -707,5 +927,92 @@ pub fn sanitize_self_loop_snapshot(settings: &mut [ProxySetting], port: i32) {
         if settings[idx].value.trim() == "1" && kde_http == self_http {
             settings[idx].value = "0".into();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gnome_proxy_settings, powershell_cmd, validate_restore_command};
+
+    #[test]
+    fn restore_command_allowlist_blocks_arbitrary_binaries() {
+        for s in gnome_proxy_settings("127.0.0.1", 10808) {
+            let mut args = s.write.clone();
+            args.push("'none'".into());
+            assert!(
+                validate_restore_command(&args).is_ok(),
+                "expected GNOME restore args {args:?} to be allowed"
+            );
+        }
+        assert!(validate_restore_command(&[
+            "kwriteconfig6".into(),
+            "--file".into(),
+            "kioslaverc".into(),
+            "--group".into(),
+            "Proxy Settings".into(),
+            "--key".into(),
+            "ProxyType".into(),
+            "0".into(),
+        ])
+        .is_ok());
+        assert!(validate_restore_command(&[
+            "dbus-send".into(),
+            "--session".into(),
+            "--type=signal".into(),
+            "/KIO/Scheduler".into(),
+            "org.kde.KIO.Scheduler.reparseSlaveConfiguration".into(),
+            "string:".into(),
+        ])
+        .is_ok());
+        assert!(validate_restore_command(&[
+            "qdbus6".into(),
+            "org.kde.klauncher6".into(),
+            "/KIO/Scheduler".into(),
+            "org.kde.KIO.Scheduler.reparseSlaveConfiguration".into(),
+            "".into(),
+        ])
+        .is_ok());
+        assert!(validate_restore_command(&[
+            "networksetup".into(),
+            "-setwebproxystate".into(),
+            "Wi-Fi".into(),
+            "off".into(),
+        ])
+        .is_ok());
+        let valid_ps = powershell_cmd(concat!(
+            "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';",
+            "Set-ItemProperty -LiteralPath $p -Name ProxyEnable -Value 1;",
+            "Set-ItemProperty -LiteralPath $p -Name ProxyServer -Value 'http=127.0.0.1:8080;https=127.0.0.1:8080';",
+            "Set-ItemProperty -LiteralPath $p -Name ProxyOverride -Value 'localhost;127.*;<local>';",
+            ";Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class PrismRayWinInet { [DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr h,int option,IntPtr buffer,int length); }';[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0)|Out-Null;[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0)|Out-Null"
+        ));
+        assert!(validate_restore_command(&valid_ps).is_ok());
+
+        let evil_ps = powershell_cmd(
+            "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';calc.exe",
+        );
+        assert!(validate_restore_command(&evil_ps).is_err());
+
+        let evil_ps_add_type = powershell_cmd(
+            "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';Set-ItemProperty -LiteralPath $p -Name ProxyEnable -Value 0;Add-Type -TypeDefinition 'evil'",
+        );
+        assert!(validate_restore_command(&evil_ps_add_type).is_err());
+
+        assert!(validate_restore_command(&["/bin/sh".into(), "-c".into(), "id".into()]).is_err());
+        assert!(validate_restore_command(&[
+            "gsettings".into(),
+            "set".into(),
+            "org.gnome.desktop.background".into(),
+            "picture-uri".into(),
+            "'x'".into(),
+        ])
+        .is_err());
+        assert!(validate_restore_command(&[
+            "networksetup".into(),
+            "-setdnsservers".into(),
+            "Wi-Fi".into(),
+            "1.1.1.1".into(),
+        ])
+        .is_err());
     }
 }

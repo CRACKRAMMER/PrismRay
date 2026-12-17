@@ -1018,16 +1018,29 @@ if [ -f \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" ]; then prev_fwd=\"$(cat \"{DESKTO
     )
 }
 
+struct TmpScriptGuard(PathBuf);
+impl Drop for TmpScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn run_desktop_tproxy_privileged(
+    script_dir: &Path,
     script: &str,
     sudo_pass: Option<&Zeroizing<Vec<u8>>>,
 ) -> Result<String, String> {
-    let tmp_path = std::env::temp_dir().join(format!(
+    let base_dir = if !script_dir.as_os_str().is_empty() {
+        script_dir.join("tproxy")
+    } else {
+        std::env::temp_dir().join(format!("prismray-tproxy-{}", std::process::id()))
+    };
+    let tmp_path = base_dir.join(format!(
         "prismray-tproxy-{}.sh",
         crate::orchestrator::random_hex_secret(8)
     ));
     write_private(&tmp_path, script.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = crate::fileutil::chmod_executable(&tmp_path);
+    let _cleanup = TmpScriptGuard(tmp_path.clone());
 
     let is_root = {
         #[cfg(unix)]
@@ -1041,51 +1054,40 @@ async fn run_desktop_tproxy_privileged(
     };
 
     let res = if is_root {
-        tokio::time::timeout(
-            Duration::from_secs(25),
-            Command::new("/bin/sh").arg(&tmp_path).output(),
-        )
-        .await
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&tmp_path).kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(25), cmd.output()).await
     } else if let Some(pass) = sudo_pass.filter(|p| !p.is_empty()) {
+        let sudo_bin = crate::tun::find_admin_tool("sudo")
+            .ok_or_else(|| "sudo 未在受信任系统路径中找到".to_string())?;
         let mut buf = Zeroizing::new(Vec::with_capacity(pass.len() + 1));
         buf.extend_from_slice(pass);
         buf.push(b'\n');
-        let mut child = match Command::new("sudo")
+        let mut child = Command::new(&sudo_bin)
             .args(["-S", "-k", "-p", "", "/bin/sh"])
             .arg(&tmp_path)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e.to_string());
-            }
-        };
+            .map_err(|e| e.to_string())?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(&buf).await;
             let _ = stdin.shutdown().await;
         }
         tokio::time::timeout(Duration::from_secs(25), child.wait_with_output()).await
-    } else if which_exists("pkexec") {
-        tokio::time::timeout(
-            Duration::from_secs(25),
-            Command::new("pkexec")
-                .arg("/bin/sh")
-                .arg(&tmp_path)
-                .output(),
-        )
-        .await
+    } else if let Some(pkexec_bin) = crate::tun::find_admin_tool("pkexec") {
+        let mut cmd = Command::new(&pkexec_bin);
+        cmd.arg("/bin/sh").arg(&tmp_path).kill_on_drop(true);
+        tokio::time::timeout(Duration::from_secs(25), cmd.output()).await
     } else {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(
             "需要管理员权限挂载 nftables 透明代理规则：请先在安全设置中缓存 sudo 密码或使用桌面 pkexec 授权"
                 .into(),
         );
     };
-    let _ = std::fs::remove_file(&tmp_path);
+    drop(_cleanup);
     match res {
         Ok(Ok(out)) => {
             let combined = format!(
@@ -1452,12 +1454,15 @@ impl ApiServer {
         }
         let script = build_desktop_tproxy_down_script(&cfg.fwmark, cfg.route_table);
         let sudo = self.effective_sudo_password();
-        let _ = tokio::time::timeout(
+        let rt_dir = self.runtime_dir();
+        let res = tokio::time::timeout(
             Duration::from_secs(8),
-            run_desktop_tproxy_privileged(&script, sudo.as_ref()),
+            run_desktop_tproxy_privileged(&rt_dir, &script, sudo.as_ref()),
         )
         .await;
-        self.desktop_tproxy_mounted.store(false, Ordering::SeqCst);
+        if matches!(res, Ok(Ok(_))) || !linux_ip_rule_present(&cfg.fwmark, cfg.route_table) {
+            self.desktop_tproxy_mounted.store(false, Ordering::SeqCst);
+        }
     }
 
     pub async fn sync_desktop_tproxy_after_start(&self) {
@@ -1478,7 +1483,8 @@ impl ApiServer {
         let (built_in_ts, block_v6) = self.desktop_transparent_runtime_flags(&cfg);
         let script = build_desktop_tproxy_up_script(&cfg, built_in_ts, block_v6);
         let sudo = self.effective_sudo_password();
-        match run_desktop_tproxy_privileged(&script, sudo.as_ref()).await {
+        let rt_dir = self.runtime_dir();
+        match run_desktop_tproxy_privileged(&rt_dir, &script, sudo.as_ref()).await {
             Ok(_) => {
                 self.desktop_tproxy_mounted.store(true, Ordering::SeqCst);
                 if cfg.lan_relay_enabled {
@@ -2339,7 +2345,8 @@ impl ApiServer {
         {
             let down = build_desktop_tproxy_down_script(&prev_cfg.fwmark, prev_cfg.route_table);
             let sudo = self.effective_sudo_password();
-            let _ = run_desktop_tproxy_privileged(&down, sudo.as_ref()).await;
+            let rt_dir = self.runtime_dir();
+            let _ = run_desktop_tproxy_privileged(&rt_dir, &down, sudo.as_ref()).await;
             self.desktop_tproxy_mounted.store(false, Ordering::SeqCst);
         }
 
@@ -2453,9 +2460,12 @@ impl ApiServer {
             let (built_in_ts, block_v6) = self.desktop_transparent_runtime_flags(&next);
             let up_script = build_desktop_tproxy_up_script(&next, built_in_ts, block_v6);
             let sudo = self.effective_sudo_password();
-            if let Err(detail) = run_desktop_tproxy_privileged(&up_script, sudo.as_ref()).await {
+            let rt_dir = self.runtime_dir();
+            if let Err(detail) =
+                run_desktop_tproxy_privileged(&rt_dir, &up_script, sudo.as_ref()).await
+            {
                 let down = build_desktop_tproxy_down_script(&next.fwmark, next.route_table);
-                let _ = run_desktop_tproxy_privileged(&down, sudo.as_ref()).await;
+                let _ = run_desktop_tproxy_privileged(&rt_dir, &down, sudo.as_ref()).await;
                 self.desktop_tproxy_mounted.store(false, Ordering::SeqCst);
                 restore_settings();
                 if st.running {

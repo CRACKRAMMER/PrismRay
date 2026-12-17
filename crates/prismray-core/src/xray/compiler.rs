@@ -535,5 +535,13 @@ pub fn generate_sidecar_config_with_interface(
 }
 
 pub fn generate_probe_config(specs: &[BridgeSpec]) -> Result<XrayConfig, String> {
-    generate_sidecar_config(specs, "error", 0)
+    generate_probe_config_with_opts(specs, 0, "")
+}
+
+pub fn generate_probe_config_with_opts(
+    specs: &[BridgeSpec],
+    mark: u32,
+    default_interface: &str,
+) -> Result<XrayConfig, String> {
+    generate_sidecar_config_with_interface(specs, "error", mark, default_interface)
 }

@@ -19,8 +19,8 @@ use url::Url;
 use crate::config::models::Node;
 use crate::ruleset::{
     builtin_rule_sets, default_common_custom_rules, migrate_builtin_ruleset_url, mirror_urls,
-    simulate_with_bypass_targets, sync_rule_set, ProxyNodeBypassTarget, RoutingProfile,
-    RuleSetSpec, SimulationInput, SimulationResult,
+    simulate_with_bypass_targets, ProxyNodeBypassTarget, RoutingProfile, RuleSetSpec,
+    SimulationInput, SimulationResult,
 };
 use crate::singbox::compiler::effective_load_balance_shards;
 use crate::singbox::route::domain_hash_shard_index;
@@ -781,15 +781,15 @@ impl ApiServer {
                 continue;
             }
 
-            let mut attempts: Vec<(&reqwest::Client, String)> = Vec::new();
+            let mut attempts: Vec<(&reqwest::Client, String, bool)> = Vec::new();
             if let Some(ref pc) = proxy_client {
-                attempts.push((pc, clean_url.clone()));
+                attempts.push((pc, clean_url.clone(), true));
             }
             if validate_fetch_target_url_with_options(&clean_url, allow_lan, false)
                 .await
                 .is_ok()
             {
-                attempts.push((&direct_client, clean_url.clone()));
+                attempts.push((&direct_client, clean_url.clone(), false));
             }
             for mirror in mirror_urls(&clean_url) {
                 if validate_fetch_target_url_with_options(
@@ -806,19 +806,23 @@ impl ApiServer {
                     .await
                     .is_ok()
                 {
-                    attempts.push((&direct_client, mirror.clone()));
+                    attempts.push((&direct_client, mirror.clone(), false));
                 }
                 if let Some(ref pc) = proxy_client {
-                    attempts.push((pc, mirror));
+                    attempts.push((pc, mirror, true));
                 }
             }
 
             let mut synced_ok: Option<RuleSetSpec> = None;
             let mut last_err = String::from("no reachable rule-set URL");
-            for (client, url) in attempts {
+            for (client, url, via_proxy) in attempts {
                 let mut try_spec = spec.clone();
                 try_spec.url = url;
-                match sync_rule_set(client, try_spec).await {
+                match crate::ruleset::sync_rule_set_with_policy(
+                    client, try_spec, via_proxy, allow_lan,
+                )
+                .await
+                {
                     Ok(mut synced) => {
                         synced.url = clean_url.clone();
                         synced_ok = Some(synced);
@@ -1182,6 +1186,24 @@ impl ApiServer {
                     if !p.ips.is_empty() {
                         resolved_by_domain.insert(dom.clone(), p.ips.clone());
                     }
+                }
+            }
+            const MAX_NODE_IP_CACHE_ENTRIES: usize = 512;
+            if cache.entries.len() > MAX_NODE_IP_CACHE_ENTRIES {
+                let max_age = Duration::from_secs(6 * 3600);
+                cache
+                    .entries
+                    .retain(|_, v| now.saturating_duration_since(v.updated_at) <= max_age);
+                while cache.entries.len() > MAX_NODE_IP_CACHE_ENTRIES {
+                    let oldest = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, v)| v.updated_at)
+                        .map(|(k, _)| k.clone());
+                    let Some(k) = oldest else {
+                        break;
+                    };
+                    cache.entries.remove(&k);
                 }
             }
         }

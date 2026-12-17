@@ -687,7 +687,16 @@ pub fn mirror_urls(raw_url: &str) -> Vec<String> {
 
 pub async fn sync_rule_set(
     client: &reqwest::Client,
+    spec: RuleSetSpec,
+) -> Result<RuleSetSpec, String> {
+    sync_rule_set_with_policy(client, spec, false, true).await
+}
+
+pub async fn sync_rule_set_with_policy(
+    client: &reqwest::Client,
     mut spec: RuleSetSpec,
+    via_proxy: bool,
+    allow_private_lan: bool,
 ) -> Result<RuleSetSpec, String> {
     let raw_url = spec.url.trim();
     if raw_url.is_empty() || spec.local_path.trim().is_empty() {
@@ -702,21 +711,24 @@ pub async fn sync_rule_set(
         return Err("rule set local path cannot contain '..'".into());
     }
 
-    let resp = client
-        .get(parsed)
-        .send()
-        .await
-        .map_err(|e| format!("rule set download failed: {e}"))?;
+    let resp = if via_proxy {
+        crate::api::ssrf::ssrf_safe_get(client, parsed.as_str(), true, allow_private_lan).await?
+    } else {
+        client
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| format!("rule set download failed: {e}"))?
+    };
     if !resp.status().is_success() {
         return Err(format!("rule set download HTTP {}", resp.status().as_u16()));
     }
     const MAX_RULESET_BYTES: usize = 32 * 1024 * 1024;
-    let bytes = resp
-        .bytes()
+    let bytes = crate::api::ssrf::read_response_limited(resp, MAX_RULESET_BYTES)
         .await
         .map_err(|e| format!("rule set read failed: {e}"))?;
-    if bytes.is_empty() || bytes.len() > MAX_RULESET_BYTES {
-        return Err(format!("invalid rule set size {}", bytes.len()));
+    if bytes.is_empty() {
+        return Err("invalid rule set size 0".into());
     }
     let path = PathBuf::from(&spec.local_path);
     fileutil::write_private(&path, &bytes).map_err(|e| format!("write rule set: {e}"))?;

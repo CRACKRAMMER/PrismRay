@@ -195,6 +195,7 @@ fn read_tailscale_live_snapshot(
     expected_pid: u32,
     expected_token: &str,
 ) -> Option<TailscaleLiveSnapshot> {
+    use subtle::ConstantTimeEq;
     let raw = std::fs::read(path).ok()?;
     if raw.is_empty() {
         return None;
@@ -202,11 +203,11 @@ fn read_tailscale_live_snapshot(
     let snap: TailscaleLiveSnapshot = serde_json::from_slice(&raw).ok()?;
     let exp_tok = expected_token.trim();
     let snap_tok = snap.instance_token.trim();
-    if !exp_tok.is_empty() && !snap_tok.is_empty() {
-        if snap_tok != exp_tok {
-            return None;
-        }
-        return Some(snap);
+    if !exp_tok.is_empty()
+        && (snap_tok.len() != exp_tok.len()
+            || !bool::from(snap_tok.as_bytes().ct_eq(exp_tok.as_bytes())))
+    {
+        return None;
     }
     if expected_pid > 0 && snap.pid > 0 && snap.pid != expected_pid {
         return None;
@@ -607,19 +608,22 @@ pub async fn handle_tailscale_reset_state(
                 let mut buf = Zeroizing::new(Vec::with_capacity(sudo_pass.len() + 1));
                 buf.extend_from_slice(&sudo_pass);
                 buf.push(b'\n');
-                if let Ok(mut child) = Command::new("sudo")
-                    .args(["-S", "-k", "-p", "", "rm", "-rf", "--"])
-                    .arg(&dir)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(&buf).await;
-                        let _ = stdin.shutdown().await;
+                if let Some(sudo_bin) = crate::tun::find_admin_tool("sudo") {
+                    if let Ok(mut child) = Command::new(&sudo_bin)
+                        .args(["-S", "-k", "-p", "", "rm", "-rf", "--"])
+                        .arg(&dir)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(&buf).await;
+                            let _ = stdin.shutdown().await;
+                        }
+                        let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
                     }
-                    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
                 }
             }
         }
@@ -668,6 +672,12 @@ pub async fn handle_tailscale_exit_node(
     let exit_node_val = req.exit_node.trim().to_string();
     let payload = serde_json::to_vec(&json!({"stable_id": stable_id})).unwrap_or_default();
 
+    let _op = s.op_mu.lock().await;
+    let mut cfg = s
+        .tailscale_config(false)
+        .unwrap_or_else(|_| TailscaleConfig::default_config());
+    let prev_exit = cfg.exit_node.trim().to_string();
+
     let mut hot_switched = false;
     if let Ok(resp) = s
         .core_control_request(
@@ -693,25 +703,30 @@ pub async fn handle_tailscale_exit_node(
         }
     }
 
-    let _op = s.op_mu.lock().await;
-    let mut cfg = s
-        .tailscale_config(false)
-        .unwrap_or_else(|_| TailscaleConfig::default_config());
     if !exit_node_val.is_empty() {
         cfg.exit_node = exit_node_val;
     } else if stable_id.is_empty() {
         cfg.exit_node.clear();
     }
+    let next_exit = cfg.exit_node.trim().to_string();
     let mut to_save = cfg.clone();
     to_save.auth_key.clear();
     to_save.has_auth_key = false;
     to_save.clear_auth_key = false;
     let _ = s.store.put_setting(TAILSCALE_SETTING_KEY, &to_save);
 
-    if !hot_switched && s.ensure_orchestrator().status().running && cfg.enabled {
+    let route_all_topology_changed =
+        cfg.exit_node_route_all && (prev_exit.is_empty() != next_exit.is_empty());
+    if (!hot_switched || route_all_topology_changed)
+        && s.ensure_orchestrator().status().running
+        && cfg.enabled
+    {
         let rs = s.runtime_state();
         s.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
             .await?;
+        if route_all_topology_changed {
+            hot_switched = false;
+        }
     }
     drop(_op);
 
@@ -849,10 +864,25 @@ pub async fn handle_taildrop_file(
     Path(name): Path<String>,
 ) -> Result<Response, ApiError> {
     let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("file name required"));
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(ApiError::bad_request("invalid file name"));
     }
-    let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+    // RFC 3986 path-segment percent encoding (encode spaces as %20, not '+').
+    let mut encoded = String::with_capacity(name.len());
+    for b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
     let ctrl_path = format!("/tailscale/taildrop/file/{encoded}");
     let req_method = if method == Method::DELETE {
         reqwest::Method::DELETE
@@ -880,16 +910,6 @@ pub async fn handle_taildrop_file(
             raw.trim().to_string(),
         ));
     }
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let cd = resp
-        .headers()
-        .get(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
     let cl = resp
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
@@ -899,10 +919,24 @@ pub async fn handle_taildrop_file(
     let stream = resp.bytes_stream().map_err(std::io::Error::other);
     let mut out = Response::new(Body::from_stream(stream));
     *out.status_mut() = StatusCode::OK;
-    if let Some(v) = ct.and_then(|v| HeaderValue::from_str(&v).ok()) {
-        out.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
-    let disp = cd.unwrap_or_else(|| format!("attachment; filename=\"{}\"", name.replace('"', "")));
+    out.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    out.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    let ascii_safe: String = name
+        .chars()
+        .filter(|c| c.is_ascii() && !matches!(c, '"' | '\\' | ';' | '\r' | '\n'))
+        .collect();
+    let fallback_name = if ascii_safe.is_empty() {
+        "download".to_string()
+    } else {
+        ascii_safe
+    };
+    let disp = format!("attachment; filename=\"{fallback_name}\"; filename*=UTF-8''{encoded}");
     if let Ok(v) = HeaderValue::from_str(&disp) {
         out.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }

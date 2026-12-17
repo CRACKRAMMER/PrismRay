@@ -302,31 +302,54 @@ pub fn is_host_local_interface_ip(target: IpAddr) -> bool {
 }
 
 fn run_quick_cmd_output(timeout: Duration, prog: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
     let mut child = Command::new(prog)
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout on a helper thread concurrently so large outputs (>64 KiB pipe buffer)
+    // cannot deadlock child exit while we poll try_wait().
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = (&mut pipe).take(4 << 20);
+            let _ = limited.read_to_end(&mut buf);
+            buf
+        })
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let bytes = stdout_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 if !status.success() {
                     return None;
                 }
-                let out = child.wait_with_output().ok()?;
-                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_reader {
+                    let _ = h.join();
+                }
+                return None;
+            }
         }
     }
 }
@@ -485,10 +508,31 @@ pub fn parse_tailscale_status_json(raw: &str) -> (bool, Vec<String>, Vec<String>
         primary_routes: Option<Vec<String>>,
     }
     #[derive(Deserialize)]
-    struct Doc {
-        #[serde(default, rename = "MagicDNSSuffix")]
+    struct CurrentTailnet {
+        #[serde(default, rename = "MagicDNSEnabled")]
+        magic_dns_enabled: bool,
+        #[serde(
+            default,
+            rename = "MagicDNSSuffix",
+            deserialize_with = "deserialize_null_default"
+        )]
         magic_dns_suffix: String,
-        #[serde(default, rename = "Peer")]
+    }
+    #[derive(Deserialize)]
+    struct Doc {
+        #[serde(
+            default,
+            rename = "MagicDNSSuffix",
+            deserialize_with = "deserialize_null_default"
+        )]
+        magic_dns_suffix: String,
+        #[serde(default, rename = "CurrentTailnet")]
+        current_tailnet: Option<CurrentTailnet>,
+        #[serde(
+            default,
+            rename = "Peer",
+            deserialize_with = "deserialize_null_default"
+        )]
         peer: HashMap<String, Peer>,
     }
     let Ok(doc) = serde_json::from_str::<Doc>(raw) else {
@@ -496,11 +540,23 @@ pub fn parse_tailscale_status_json(raw: &str) -> (bool, Vec<String>, Vec<String>
     };
     let mut magic_active = false;
     let mut domains = Vec::new();
-    let suffix = doc
+    let mut suffix = doc
         .magic_dns_suffix
         .trim()
         .trim_matches('.')
         .to_ascii_lowercase();
+    if let Some(ct) = doc.current_tailnet {
+        if ct.magic_dns_enabled {
+            magic_active = true;
+        }
+        if suffix.is_empty() {
+            suffix = ct
+                .magic_dns_suffix
+                .trim()
+                .trim_matches('.')
+                .to_ascii_lowercase();
+        }
+    }
     if !suffix.is_empty() {
         magic_active = true;
         domains.push(suffix);
@@ -909,4 +965,22 @@ pub fn analyze_system_tailscale(
     }
     info.search_domains.sort();
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tailscale_status_json;
+
+    #[test]
+    fn parse_tailscale_status_json_handles_null_peer_and_suffix() {
+        let raw = r#"{
+            "MagicDNSSuffix": null,
+            "CurrentTailnet": { "MagicDNSEnabled": true, "MagicDNSSuffix": "example.ts.net" },
+            "Peer": null
+        }"#;
+        let (magic, domains, subnets) = parse_tailscale_status_json(raw);
+        assert!(magic);
+        assert_eq!(domains, vec!["example.ts.net".to_string()]);
+        assert!(subnets.is_empty());
+    }
 }

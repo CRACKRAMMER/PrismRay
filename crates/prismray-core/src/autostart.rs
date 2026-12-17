@@ -233,15 +233,25 @@ impl AutostartManager {
             }
             "windows" => {
                 if !enabled {
+                    let exists = Command::new("reg.exe")
+                        .args(["query", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if !exists {
+                        return Ok(self.status());
+                    }
                     let out = Command::new("reg.exe")
                         .args(["delete", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"])
                         .output()
                         .map_err(|e| e.to_string())?;
                     if !out.status.success() {
-                        let txt = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-                        if !txt.contains("unable to find") {
-                            return Err(txt.trim().to_string());
-                        }
+                        let txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(if txt.is_empty() {
+                            "failed to remove Windows startup registry entry".into()
+                        } else {
+                            txt
+                        });
                     }
                     return Ok(self.status());
                 }

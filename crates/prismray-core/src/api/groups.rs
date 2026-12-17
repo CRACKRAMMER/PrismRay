@@ -378,8 +378,12 @@ impl ApiServer {
                 let mut tasks = Vec::new();
 
                 for (idx, n) in member_nodes.iter().enumerate() {
-                    let scoped = group_scoped_node_tag(&n.id, &target.id);
-                    if !orch.has_loaded_tag(&scoped) {
+                    let probe_tag = if n.requires_xray() {
+                        node_tag(&n.id)
+                    } else {
+                        group_scoped_node_tag(&n.id, &target.id)
+                    };
+                    if !orch.has_loaded_tag(&probe_tag) {
                         fallback_nodes.push(n.clone());
                         fallback_idx.insert(n.id.clone(), idx);
                         continue;
@@ -396,7 +400,7 @@ impl ApiServer {
                     tasks.push(tokio::spawn(async move {
                         let _permit = sem_c.acquire_owned().await.ok();
                         let res = match orch_c
-                            .probe_proxy_delay(&scoped, &url_c, member_timeout_ms)
+                            .probe_proxy_delay(&probe_tag, &url_c, member_timeout_ms)
                             .await
                         {
                             Ok(d) if d > 0 => {

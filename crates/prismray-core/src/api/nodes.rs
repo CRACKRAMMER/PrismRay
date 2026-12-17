@@ -15,7 +15,9 @@ use crate::config::models::{ListenConfig, Node};
 use crate::deserialize_null_default;
 use crate::orchestrator::{ProbeOptions, ProbeResult};
 use crate::ruleset::{TAG_GEOIP_CN, TAG_GEOSITE_ADS, TAG_GEOSITE_CN};
-use crate::singbox::outbounds::{validate_all_detours, validate_detour_target};
+use crate::singbox::outbounds::{
+    validate_all_detours, validate_detour_target, LINUX_AUTO_REDIRECT_OUTPUT_MARK,
+};
 use crate::storage::{NodeProbeMetricUpdate, StorageError};
 
 use super::recovery::{
@@ -32,12 +34,27 @@ fn matches_node_search(values: &[&str], query: &str) -> bool {
         .any(|v| v.to_ascii_lowercase().contains(query))
 }
 
+pub struct ProbeEnvOptions {
+    pub local_dns: String,
+    pub android_mode: bool,
+    pub protect_path: String,
+    pub android_netif_path: String,
+    pub default_mark: u32,
+    pub default_interface: String,
+    pub disable_ipv6: bool,
+}
+
 impl ApiServer {
-    pub fn probe_env_options(&self) -> (String, bool, String, String, u32) {
-        let local_dns = self
-            .routing_profile()
+    pub fn probe_env_options(&self) -> ProbeEnvOptions {
+        let profile = self.routing_profile().ok();
+        let local_dns = profile
+            .as_ref()
             .map(|p| p.local_dns.trim().to_string())
             .unwrap_or_default();
+        let disable_ipv6 = profile
+            .as_ref()
+            .and_then(|p| p.disable_ipv6)
+            .unwrap_or(false);
         let android_mode = self.mode() == MODE_ANDROID;
         let protect_path = self.effective_protect_path();
         let android_netif_path = if android_mode {
@@ -45,17 +62,34 @@ impl ApiServer {
         } else {
             String::new()
         };
-        let default_mark = self
-            .config_snapshot()
+        let cfg_snap = self.config_snapshot();
+        let mut default_mark = cfg_snap
+            .as_ref()
             .map(|c| c.sing_box.default_mark)
             .unwrap_or(0);
-        (
+        // Under Linux desktop TUN (auto_redirect), unmarked sandbox sockets loop right back
+        // into the active TUN unless stamped with LINUX_AUTO_REDIRECT_OUTPUT_MARK (0x21782).
+        if default_mark == 0 && cfg!(target_os = "linux") && !android_mode {
+            let st = self.ensure_orchestrator().status();
+            if st.running && st.tun_enabled {
+                default_mark = LINUX_AUTO_REDIRECT_OUTPUT_MARK;
+            }
+        }
+        let mut default_interface = self.state_mu.read().unwrap().active_pinned_nic.clone();
+        if default_interface.is_empty() {
+            if let Some(ref c) = cfg_snap {
+                default_interface = c.sing_box.default_interface.trim().to_string();
+            }
+        }
+        ProbeEnvOptions {
             local_dns,
             android_mode,
             protect_path,
             android_netif_path,
             default_mark,
-        )
+            default_interface,
+            disable_ipv6,
+        }
     }
 
     pub async fn probe_nodes_and_persist(
@@ -93,8 +127,7 @@ impl ApiServer {
         let norm_mode = normalize_probe_mode(mode);
         let all_nodes = self.store.list_nodes();
         let all_groups = self.store.list_groups().unwrap_or_default();
-        let (local_dns, android_mode, protect_path, android_netif_path, default_mark) =
-            self.probe_env_options();
+        let env = self.probe_env_options();
         let raw_results = self
             .ensure_orchestrator()
             .probe_nodes_with_options(
@@ -104,11 +137,13 @@ impl ApiServer {
                     test_url: test_url.to_string(),
                     speed_down_url: speed_down_url.to_string(),
                     speed_up_url: speed_up_url.to_string(),
-                    local_dns,
-                    android_mode,
-                    protect_path,
-                    android_netif_path,
-                    default_mark,
+                    local_dns: env.local_dns,
+                    android_mode: env.android_mode,
+                    protect_path: env.protect_path,
+                    android_netif_path: env.android_netif_path,
+                    default_mark: env.default_mark,
+                    default_interface: env.default_interface,
+                    disable_ipv6: env.disable_ipv6,
                     timeout,
                     all_nodes,
                     all_groups,
@@ -151,12 +186,8 @@ impl ApiServer {
                     down_opt = Some(res.down_speed_mbps);
                 }
                 "speed" => {
-                    if res.down_speed_mbps > 0.0 || res.error.is_empty() {
-                        down_opt = Some(res.down_speed_mbps);
-                    }
-                    if res.up_speed_mbps > 0.0 || res.error.is_empty() {
-                        up_opt = Some(res.up_speed_mbps);
-                    }
+                    down_opt = Some(res.down_speed_mbps);
+                    up_opt = Some(res.up_speed_mbps);
                     if !res.error.is_empty()
                         && res.down_speed_mbps == 0.0
                         && res.up_speed_mbps == 0.0
@@ -202,7 +233,22 @@ impl ApiServer {
     }
 
     pub async fn probe_single_node(&self, n: &Node, target: &str) -> Result<i64, String> {
-        let clean_url = validate_https_probe_url(target)?;
+        let hs = self.health_settings().unwrap_or_default();
+        let raw_target = if target.trim().is_empty() {
+            hs.url.as_str()
+        } else {
+            target
+        };
+        let clean_url = validate_https_probe_url(raw_target)?;
+        let all_nodes = self.store.list_nodes();
+        let all_groups = self.store.list_groups().unwrap_or_default();
+        let hops = detour_chain_hops_for_node(&n.id, "", &all_nodes, &all_groups);
+        if hops > 0 {
+            let clash = self.ensure_orchestrator().clash_client();
+            self.probe_upstream_detour_groups(&n.id, "", &clean_url, &hs, clash.as_ref())
+                .await;
+        }
+        let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops).max(10_000);
         let (_, results) = self
             .probe_nodes_and_persist(
                 std::slice::from_ref(n),
@@ -210,7 +256,7 @@ impl ApiServer {
                 &clean_url,
                 "",
                 "",
-                Duration::from_secs(10),
+                Duration::from_millis(timeout_ms as u64),
             )
             .await;
         let Some(res) = results.get(&n.id) else {
@@ -389,6 +435,10 @@ pub struct ListNodesQuery {
     search: String,
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    favorite: String,
 }
 
 pub async fn handle_list_nodes(
@@ -400,6 +450,12 @@ pub async fn handle_list_nodes(
     if search.is_empty() {
         search = query.q.trim().to_ascii_lowercase();
     }
+    let proto_filter = query.protocol.trim().to_ascii_lowercase();
+    let fav_filter = match query.favorite.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    };
     let mut allowed_ids: Option<HashSet<String>> = None;
     if !group_id.is_empty() {
         let groups = s
@@ -417,6 +473,14 @@ pub async fn handle_list_nodes(
     for n in nodes {
         if let Some(ref allowed) = allowed_ids {
             if !allowed.contains(&n.id) {
+                continue;
+            }
+        }
+        if !proto_filter.is_empty() && !n.protocol.as_str().eq_ignore_ascii_case(&proto_filter) {
+            continue;
+        }
+        if let Some(want_fav) = fav_filter {
+            if n.favorite != want_fav {
                 continue;
             }
         }
@@ -808,12 +872,33 @@ pub async fn handle_probe_nodes(
         }
     }
 
+    let norm_mode = normalize_probe_mode(&req.mode);
+    if norm_mode != "ping" {
+        let clash = s.ensure_orchestrator().clash_client();
+        if clash.is_some() {
+            let mut visited = HashSet::new();
+            for t in &targets {
+                if !t.detour_id.trim().is_empty() {
+                    s.probe_upstream_detour_groups_dedup(
+                        &t.id,
+                        "",
+                        &clean_url,
+                        &hs,
+                        clash.as_ref(),
+                        &mut visited,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     let (ordered, raw_results) = s
-        .probe_nodes_and_persist(&targets, &req.mode, &clean_url, &down_url, &up_url, timeout)
+        .probe_nodes_and_persist(&targets, norm_mode, &clean_url, &down_url, &up_url, timeout)
         .await;
     s.maybe_recover_outage_from_manual_probe(&raw_results).await;
     Ok(Json(json!({
-        "mode": normalize_probe_mode(&req.mode),
+        "mode": norm_mode,
         "results": ordered,
         "by_id": raw_results,
         "tested": ordered.len(),

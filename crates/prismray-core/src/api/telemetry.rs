@@ -872,8 +872,13 @@ async fn serve_logs_ws(
     let orch = s.ensure_orchestrator();
     let mut rx = orch.subscribe_logs();
     let mut rev_rx = s.auth().map(|a| a.subscribe_revocation());
+    let mut ws_shutdown_rx = s.subscribe_ws_shutdown();
     let mut auth_tick = tokio::time::interval(Duration::from_secs(2));
     auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    if *ws_shutdown_rx.borrow() {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
 
     let mut last_seq = 0u64;
     for entry in orch.log_history(200) {
@@ -891,6 +896,12 @@ async fn serve_logs_ws(
 
     loop {
         tokio::select! {
+            _ = ws_shutdown_rx.changed() => {
+                if *ws_shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            }
             _ = async {
                 if let Some(ref mut r) = rev_rx {
                     let _ = r.changed().await;
@@ -1016,8 +1027,13 @@ async fn serve_traffic_ws(
     let hub = s.ensure_connections_hub();
     let (mut rx, initial) = hub.subscribe_traffic();
     let mut rev_rx = s.auth().map(|a| a.subscribe_revocation());
+    let mut ws_shutdown_rx = s.subscribe_ws_shutdown();
     let mut auth_tick = tokio::time::interval(Duration::from_secs(2));
     auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    if *ws_shutdown_rx.borrow() {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
 
     if let Some(rates) = initial {
         if !s.ws_auth_active(&headers, "/api/traffic", query.as_deref()) {
@@ -1033,6 +1049,12 @@ async fn serve_traffic_ws(
 
     loop {
         tokio::select! {
+            _ = ws_shutdown_rx.changed() => {
+                if *ws_shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            }
             _ = async {
                 if let Some(ref mut r) = rev_rx {
                     let _ = r.changed().await;
@@ -1142,8 +1164,13 @@ async fn serve_connections_ws(
     let hub = s.ensure_connections_hub();
     let (mut rx, initial) = hub.subscribe_connections();
     let mut rev_rx = s.auth().map(|a| a.subscribe_revocation());
+    let mut ws_shutdown_rx = s.subscribe_ws_shutdown();
     let mut auth_tick = tokio::time::interval(Duration::from_secs(2));
     auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    if *ws_shutdown_rx.borrow() {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
 
     if let Some(snap) = initial {
         if !s.ws_auth_active(&headers, "/api/connections", query.as_deref()) {
@@ -1159,6 +1186,12 @@ async fn serve_connections_ws(
 
     loop {
         tokio::select! {
+            _ = ws_shutdown_rx.changed() => {
+                if *ws_shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            }
             _ = async {
                 if let Some(ref mut r) = rev_rx {
                     let _ = r.changed().await;
