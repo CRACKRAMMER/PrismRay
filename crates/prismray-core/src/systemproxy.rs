@@ -598,45 +598,43 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or(args[0].as_str());
     match bin {
-        "gsettings" => {
-            if args.len() == 5 && args[1] == "set" && args[2].starts_with("org.gnome.system.proxy")
-            {
-                return Ok(());
-            }
+        "gsettings"
+            if args.len() == 5
+                && args[1] == "set"
+                && args[2].starts_with("org.gnome.system.proxy") =>
+        {
+            return Ok(());
         }
-        "kwriteconfig5" | "kwriteconfig6" => {
+        "kwriteconfig5" | "kwriteconfig6"
             if args.len() == 8
                 && args[1] == "--file"
                 && args[3] == "--group"
                 && args[4] == "Proxy Settings"
-                && args[5] == "--key"
-            {
-                return Ok(());
-            }
+                && args[5] == "--key" =>
+        {
+            return Ok(());
         }
-        "dbus-send" => {
+        "dbus-send"
             if args.len() == 6
                 && args[1] == "--session"
                 && args[2] == "--type=signal"
                 && args[3] == "/KIO/Scheduler"
-                && args[4] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration"
-            {
-                return Ok(());
-            }
+                && args[4] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration" =>
+        {
+            return Ok(());
         }
-        "qdbus" | "qdbus6" => {
+        "qdbus" | "qdbus6"
             if args.len() == 5
                 && matches!(
                     args[1].as_str(),
                     "org.kde.klauncher5" | "org.kde.klauncher6"
                 )
                 && args[2] == "/KIO/Scheduler"
-                && args[3] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration"
-            {
-                return Ok(());
-            }
+                && args[3] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration" =>
+        {
+            return Ok(());
         }
-        "networksetup" => {
+        "networksetup"
             if args.len() >= 4
                 && matches!(
                     args[1].as_str(),
@@ -644,96 +642,86 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
                         | "-setwebproxystate"
                         | "-setsecurewebproxy"
                         | "-setsecurewebproxystate"
-                )
-            {
-                return Ok(());
-            }
+                ) =>
+        {
+            return Ok(());
         }
-        "powershell.exe" | "powershell" => {
+        "powershell.exe" | "powershell"
             if args.len() == 5
                 && args[1].eq_ignore_ascii_case("-NoProfile")
                 && args[2].eq_ignore_ascii_case("-NonInteractive")
-                && args[3].eq_ignore_ascii_case("-EncodedCommand")
-            {
-                if let Ok(raw) = general_purpose::STANDARD.decode(&args[4]) {
-                    if raw.len() % 2 == 0 {
-                        let u16s: Vec<u16> = raw
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        if let Ok(script) = String::from_utf16(&u16s) {
-                            const EXPECTED_PREFIX: &str =
-                                "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';";
-                            const EXPECTED_REFRESH: &str = r#";Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class PrismRayWinInet { [DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h,int option,IntPtr buffer,int length); }';[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0)|Out-Null;[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0)|Out-Null"#;
-                            if let Some(rest) = script.strip_prefix(EXPECTED_PREFIX) {
-                                let body = rest.strip_suffix(EXPECTED_REFRESH).unwrap_or(rest);
-                                // Split on `;` only outside PowerShell single-quoted strings
-                                // (where `''` represents an escaped literal single quote).
-                                let mut stmts: Vec<&str> = Vec::new();
-                                let bytes = body.as_bytes();
-                                let mut in_quote = false;
-                                let mut start = 0usize;
-                                let mut i = 0usize;
-                                while i < bytes.len() {
-                                    if bytes[i] == b'\'' {
-                                        if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\''
-                                        {
-                                            i += 2;
-                                            continue;
-                                        }
-                                        in_quote = !in_quote;
-                                    } else if bytes[i] == b';' && !in_quote {
-                                        if start < i {
-                                            stmts.push(&body[start..i]);
-                                        }
-                                        start = i + 1;
+                && args[3].eq_ignore_ascii_case("-EncodedCommand") =>
+        {
+            if let Ok(raw) = general_purpose::STANDARD.decode(&args[4]) {
+                let (chunks, rem) = raw.as_chunks::<2>();
+                if rem.is_empty() {
+                    let u16s: Vec<u16> = chunks.iter().map(|&c| u16::from_le_bytes(c)).collect();
+                    if let Ok(script) = String::from_utf16(&u16s) {
+                        const EXPECTED_PREFIX: &str = "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';";
+                        const EXPECTED_REFRESH: &str = r#";Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class PrismRayWinInet { [DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h,int option,IntPtr buffer,int length); }';[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0)|Out-Null;[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0)|Out-Null"#;
+                        if let Some(rest) = script.strip_prefix(EXPECTED_PREFIX) {
+                            let body = rest.strip_suffix(EXPECTED_REFRESH).unwrap_or(rest);
+                            // Split on `;` only outside PowerShell single-quoted strings
+                            // (where `''` represents an escaped literal single quote).
+                            let mut stmts: Vec<&str> = Vec::new();
+                            let bytes = body.as_bytes();
+                            let mut in_quote = false;
+                            let mut start = 0usize;
+                            let mut i = 0usize;
+                            while i < bytes.len() {
+                                if bytes[i] == b'\'' {
+                                    if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                                        i += 2;
+                                        continue;
                                     }
-                                    i += 1;
+                                    in_quote = !in_quote;
+                                } else if bytes[i] == b';' && !in_quote {
+                                    if start < i {
+                                        stmts.push(&body[start..i]);
+                                    }
+                                    start = i + 1;
                                 }
-                                if start < body.len() {
-                                    stmts.push(&body[start..]);
-                                }
-                                let valid_body = !in_quote
-                                    && !stmts.is_empty()
-                                    && stmts.iter().all(|stmt| {
-                                        if let Some(after) = stmt.strip_prefix(
-                                            "Remove-ItemProperty -LiteralPath $p -Name ",
-                                        ) {
-                                            matches!(
-                                                after,
-                                                "ProxyEnable -ErrorAction SilentlyContinue"
-                                                    | "ProxyServer -ErrorAction SilentlyContinue"
-                                                    | "ProxyOverride -ErrorAction SilentlyContinue"
-                                            )
-                                        } else if let Some(after) = stmt
-                                            .strip_prefix("Set-ItemProperty -LiteralPath $p -Name ")
+                                i += 1;
+                            }
+                            if start < body.len() {
+                                stmts.push(&body[start..]);
+                            }
+                            let valid_body = !in_quote
+                                && !stmts.is_empty()
+                                && stmts.iter().all(|stmt| {
+                                    if let Some(after) = stmt
+                                        .strip_prefix("Remove-ItemProperty -LiteralPath $p -Name ")
+                                    {
+                                        matches!(
+                                            after,
+                                            "ProxyEnable -ErrorAction SilentlyContinue"
+                                                | "ProxyServer -ErrorAction SilentlyContinue"
+                                                | "ProxyOverride -ErrorAction SilentlyContinue"
+                                        )
+                                    } else if let Some(after) =
+                                        stmt.strip_prefix("Set-ItemProperty -LiteralPath $p -Name ")
+                                    {
+                                        if let Some(v) = after.strip_prefix("ProxyEnable -Value ") {
+                                            !v.is_empty() && v.chars().all(|c| c.is_ascii_digit())
+                                        } else if let Some(v) = after
+                                            .strip_prefix("ProxyServer -Value ")
+                                            .or_else(|| after.strip_prefix("ProxyOverride -Value "))
                                         {
-                                            if let Some(v) =
-                                                after.strip_prefix("ProxyEnable -Value ")
-                                            {
-                                                !v.is_empty()
-                                                    && v.chars().all(|c| c.is_ascii_digit())
-                                            } else if let Some(v) =
-                                                after.strip_prefix("ProxyServer -Value ").or_else(
-                                                    || after.strip_prefix("ProxyOverride -Value "),
-                                                )
-                                            {
-                                                v.len() >= 2
-                                                    && v.starts_with('\'')
-                                                    && v.ends_with('\'')
-                                                    && !v[1..v.len() - 1]
-                                                        .replace("''", "")
-                                                        .contains('\'')
-                                            } else {
-                                                false
-                                            }
+                                            v.len() >= 2
+                                                && v.starts_with('\'')
+                                                && v.ends_with('\'')
+                                                && !v[1..v.len() - 1]
+                                                    .replace("''", "")
+                                                    .contains('\'')
                                         } else {
                                             false
                                         }
-                                    });
-                                if valid_body {
-                                    return Ok(());
-                                }
+                                    } else {
+                                        false
+                                    }
+                                });
+                            if valid_body {
+                                return Ok(());
                             }
                         }
                     }

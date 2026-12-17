@@ -2795,13 +2795,11 @@ impl Orchestrator {
                                 tokio::time::timeout(Duration::from_secs(2), resp.bytes()).await;
                             res.up_speed_mbps = round_mbps(2 << 20, ul_start.elapsed());
                         }
-                        Ok(Ok(resp)) => {
-                            if res.error.is_empty() && res.down_speed_mbps <= 0.0 {
-                                res.error = format!(
-                                    "upload speed probe returned HTTP {}",
-                                    resp.status().as_u16()
-                                );
-                            }
+                        Ok(Ok(resp)) if res.error.is_empty() && res.down_speed_mbps <= 0.0 => {
+                            res.error = format!(
+                                "upload speed probe returned HTTP {}",
+                                resp.status().as_u16()
+                            );
                         }
                         _ => {}
                     }
