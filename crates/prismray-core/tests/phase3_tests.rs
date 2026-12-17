@@ -111,7 +111,8 @@ resolver #3
     assert!(kill_script.contains("PRISMRAY_KILL_CFG="));
     assert!(kill_script.contains("kill -s TERM"));
 
-    let ps = " 100 /usr/bin/sing-box run -c /tmp/work/sing-box.json\n 200 /usr/bin/other\n";
+    let ps =
+        " 100 /usr/bin/sing-box run -D /tmp/work -c /tmp/work/sing-box.json\n 200 /usr/bin/other\n";
     assert_eq!(
         parse_orphaned_core_pids(ps, "/tmp/work/sing-box.json", 999, 1),
         vec![100]
@@ -276,6 +277,17 @@ async fn orchestrator_live_singbox_apply_hotswitch_and_stop() {
     assert_eq!(st1.active_tag, "node-n1");
     let pid1 = st1.singbox_pid;
     assert!(pid1 > 0);
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cwd) = std::fs::read_link(format!("/proc/{pid1}/cwd")) {
+            let expected =
+                std::fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
+            assert_eq!(
+                cwd, expected,
+                "sing-box must run with work_dir as cwd (prevents /Taildrop on read-only root)"
+            );
+        }
+    }
 
     // Hot-switch to n2 without restarting sing-box!
     input.active_node_id = "n2".into();

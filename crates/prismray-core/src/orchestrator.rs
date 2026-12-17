@@ -705,8 +705,13 @@ impl Orchestrator {
             let xp = self.work_dir.join("xray-sidecar.json");
             fileutil::write_private(&xp, &xray_json).map_err(|e| e.to_string())?;
             xray_cfg_path = xp.to_string_lossy().into_owned();
-            if let Err(e) =
-                run_preflight(&xray_bin, &["run", "-test", "-config", &xray_cfg_path]).await
+            let wd = self.effective_work_dir();
+            if let Err(e) = run_preflight(
+                &xray_bin,
+                &["run", "-test", "-config", &xray_cfg_path],
+                Some(&wd),
+            )
+            .await
             {
                 let msg = self.redact_string(&format!("xray config check failed: {e}"));
                 self.append_log("xray", "error", &msg);
@@ -776,10 +781,18 @@ impl Orchestrator {
             msg
         })?;
 
+        let sb_work_dir_buf = self.effective_work_dir();
+        let sb_work_dir = sb_work_dir_buf.to_string_lossy().into_owned();
         let sb_cfg_path_buf = self.work_dir.join("sing-box.json");
         fileutil::write_private(&sb_cfg_path_buf, &compiled.raw).map_err(|e| e.to_string())?;
         let sb_cfg_path = sb_cfg_path_buf.to_string_lossy().into_owned();
-        if let Err(e) = run_preflight(&sb_bin, &["check", "-c", &sb_cfg_path]).await {
+        if let Err(e) = run_preflight(
+            &sb_bin,
+            &["check", "-D", &sb_work_dir, "-c", &sb_cfg_path],
+            Some(&sb_work_dir_buf),
+        )
+        .await
+        {
             let msg = self.redact_string(&format!("sing-box config check failed: {e}"));
             self.append_log("sing-box", "error", &msg);
             self.set_last_error(&msg);
@@ -1006,6 +1019,8 @@ impl Orchestrator {
                     .collect();
                 sudo_args.push(sb_bin.clone());
                 sudo_args.push("run".into());
+                sudo_args.push("-D".into());
+                sudo_args.push(sb_work_dir.clone());
                 sudo_args.push("-c".into());
                 sudo_args.push(sb_cfg_path.clone());
                 let refs: Vec<&str> = sudo_args.iter().map(String::as_str).collect();
@@ -1021,7 +1036,7 @@ impl Orchestrator {
                 self.spawn_with_sudo(
                     "sing-box",
                     &sb_bin,
-                    &["run", "-c", &sb_cfg_path],
+                    &["run", "-D", &sb_work_dir, "-c", &sb_cfg_path],
                     pw,
                     Some(Arc::clone(&boot_tail)),
                 )
@@ -1031,7 +1046,7 @@ impl Orchestrator {
             self.spawn_managed(
                 "sing-box",
                 &sb_bin,
-                &["run", "-c", &sb_cfg_path],
+                &["run", "-D", &sb_work_dir, "-c", &sb_cfg_path],
                 &sb_extra_env,
                 inherit_fd,
                 Some(Arc::clone(&boot_tail)),
@@ -2062,11 +2077,18 @@ impl Orchestrator {
             android_sandbox_extra_env(android_mode, protect_path, android_netif_path);
         extra_env.push(("TMPDIR".into(), tmp_dir.to_string_lossy().into_owned()));
         let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(8)));
+        let tmp_dir_str = tmp_dir.to_string_lossy().into_owned();
         let mut sb_proc = match self
             .spawn_managed(
                 "sing-box-probe",
                 sb_bin,
-                &["run", "-c", sb_cfg.to_string_lossy().as_ref()],
+                &[
+                    "run",
+                    "-D",
+                    &tmp_dir_str,
+                    "-c",
+                    sb_cfg.to_string_lossy().as_ref(),
+                ],
                 &extra_env,
                 None,
                 Some(Arc::clone(&stderr_tail)),
@@ -2381,11 +2403,18 @@ impl Orchestrator {
             android_sandbox_extra_env(android_mode, protect_path, android_netif_path);
         extra_env.push(("TMPDIR".into(), tmp_dir.to_string_lossy().into_owned()));
         let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(8)));
+        let tmp_dir_str = tmp_dir.to_string_lossy().into_owned();
         let mut sb_proc = match self
             .spawn_managed(
                 "sing-box-speed",
                 sb_bin,
-                &["run", "-c", sb_cfg.to_string_lossy().as_ref()],
+                &[
+                    "run",
+                    "-D",
+                    &tmp_dir_str,
+                    "-c",
+                    sb_cfg.to_string_lossy().as_ref(),
+                ],
                 &extra_env,
                 None,
                 Some(Arc::clone(&stderr_tail)),
@@ -2565,6 +2594,23 @@ impl Orchestrator {
             .await
     }
 
+    fn effective_work_dir(&self) -> PathBuf {
+        if !self.work_dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&self.work_dir);
+            if self.work_dir.is_absolute() {
+                return self.work_dir.clone();
+            }
+            if let Ok(abs) = std::fs::canonicalize(&self.work_dir) {
+                return abs;
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                return cwd.join(&self.work_dir);
+            }
+            return self.work_dir.clone();
+        }
+        std::env::temp_dir()
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn spawn_inner(
         self: &Arc<Self>,
@@ -2578,6 +2624,10 @@ impl Orchestrator {
     ) -> Result<ManagedProc, String> {
         let mut cmd = TokioCommand::new(bin);
         cmd.args(args);
+        let work_dir = self.effective_work_dir();
+        if work_dir.is_dir() {
+            cmd.current_dir(&work_dir);
+        }
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         if stdin_data.is_some() {
@@ -3315,14 +3365,18 @@ pub fn resolve_binary(
     Err(format!("{name} binary not found"))
 }
 
-async fn run_preflight(bin: &str, args: &[&str]) -> Result<(), String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(10),
-        TokioCommand::new(bin).args(args).output(),
-    )
-    .await
-    .map_err(|_| format!("{bin} preflight timed out"))?
-    .map_err(|e| e.to_string())?;
+async fn run_preflight(bin: &str, args: &[&str], work_dir: Option<&Path>) -> Result<(), String> {
+    let mut cmd = TokioCommand::new(bin);
+    cmd.args(args);
+    if let Some(wd) = work_dir {
+        if wd.is_dir() {
+            cmd.current_dir(wd);
+        }
+    }
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| format!("{bin} preflight timed out"))?
+        .map_err(|e| e.to_string())?;
     if !out.status.success() {
         let mut combined = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if combined.is_empty() {

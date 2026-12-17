@@ -77,6 +77,7 @@ pub fn ensure_android_core(
     }
 
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data_dir: {e}"))?;
+    let _ = std::env::set_current_dir(&data_dir);
     std::env::set_var("HOME", &data_dir);
     if let Some(ref tmp) = cache_dir {
         let _ = std::fs::create_dir_all(tmp);
