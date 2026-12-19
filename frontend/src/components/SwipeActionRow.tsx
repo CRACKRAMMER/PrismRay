@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useRef, useState } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { useIsMobile } from "./ContextInspector.tsx";
@@ -64,7 +65,7 @@ export function SwipeActionRow({
     >
       <div className="SwipeReveal-content flex items-center gap-1 min-w-0">
         <div className="flex-1 min-w-0">{children}</div>
-        <button
+        <InlineButton
           type="button"
           onClick={toggleReveal}
           aria-expanded={expanded}
@@ -72,7 +73,7 @@ export function SwipeActionRow({
           className="shrink-0 min-h-12 min-w-10 inline-flex items-center justify-center text-muted-foreground hover:text-foreground px-1.5"
         >
           <MoreHorizontal className="w-4 h-4" />
-        </button>
+        </InlineButton>
       </div>
       <div className="SwipeReveal-panel bg-muted/95 border-l border-border">
         {actions.map((act) => {
@@ -83,7 +84,7 @@ export function SwipeActionRow({
                 ? "bg-primary text-primary-foreground"
                 : "bg-secondary text-secondary-foreground";
           return (
-            <button
+            <InlineButton
               key={act.key}
               type="button"
               tabIndex={expanded ? 0 : -1}
@@ -98,7 +99,7 @@ export function SwipeActionRow({
             >
               {act.icon}
               <span className="truncate max-w-[56px]">{act.label}</span>
-            </button>
+            </InlineButton>
           );
         })}
       </div>

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineTextarea } from "@/components/ui/inline.tsx";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -330,7 +331,7 @@ export function SubscriptionsView() {
                 onChange={(e) => setImportUrl(e.target.value)}
                 placeholder={`${tr("subs.url")} (optional)`}
               />
-              <textarea
+              <InlineTextarea
                 rows={4}
                 className="w-full min-h-[5.5rem] rounded-[6px] border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 placeholder={tr("subs.rawContent")}
@@ -440,7 +441,7 @@ export function SubscriptionsView() {
                         </div>
                       </div>
                       <div className="hidden md:flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                        <button
+                        <InlineButton
                           type="button"
                           onClick={() => openQrShare(sub)}
                           title={tr("subs.shareQr")}
@@ -448,16 +449,16 @@ export function SubscriptionsView() {
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
                           <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
+                        </InlineButton>
+                        <InlineButton
                           type="button"
                           onClick={() => openEditDialog(sub)}
                           aria-label={`${tr("subs.edit")} ${sub.name}`}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
                           <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
+                        </InlineButton>
+                        <InlineButton
                           type="button"
                           onClick={() => void handleRefresh(sub.id)}
                           disabled={refreshingId === sub.id}
@@ -468,15 +469,15 @@ export function SubscriptionsView() {
                             className={`h-3.5 w-3.5 ${refreshingId === sub.id ? "animate-spin" : ""}`}
                             aria-hidden="true"
                           />
-                        </button>
-                        <button
+                        </InlineButton>
+                        <InlineButton
                           type="button"
                           onClick={() => void handleDelete(sub.id)}
                           aria-label={`${tr("action.delete")} ${sub.name}`}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
+                        </InlineButton>
                       </div>
                     </div>
 
@@ -529,7 +530,7 @@ export function SubscriptionsView() {
                     ) : null}
 
                     {sub.warnings && sub.warnings.length > 0 ? (
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -543,7 +544,7 @@ export function SubscriptionsView() {
                       >
                         <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
                         {sub.warnings.length} warnings
-                      </button>
+                      </InlineButton>
                     ) : null}
                   </div>
                 </SwipeActionRow>

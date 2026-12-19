@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Fingerprint, KeyRound, Loader2, Lock, ShieldCheck } from "lucide-react";
 import {
@@ -327,13 +328,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
             </span>
           </span>
         </div>
-        <button
+        <InlineButton
           type="button"
           onClick={() => setLocale(locale === "zh-CN" ? "en-US" : "zh-CN")}
           className="rounded-lg border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
         >
           {locale === "zh-CN" ? "English" : "中文"}
-        </button>
+        </InlineButton>
       </div>
 
       <Card className="w-full max-w-md shadow-lg">

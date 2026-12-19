@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
+import { PrismProvider, handleBack } from "@crackrammer/prism-design-react";
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -176,7 +178,7 @@ function loadSidebarWidth(): number {
   return computeDefaultSidebarWidth();
 }
 
-function Shell() {
+function Shell({ appearance }: { appearance: AppearanceConfig }) {
   const {
     activeTab,
     setActiveTab,
@@ -224,7 +226,6 @@ function Shell() {
       latestVersion: cached?.latest_version || "",
     };
   });
-  const [appearance, setAppearance] = useState<AppearanceConfig>(() => loadAppearanceConfig());
   const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => loadSidebarWidth());
@@ -449,30 +450,11 @@ function Shell() {
 
   useEffect(() => {
     let active = true;
-    const syncWallpaper = () => {
-      void loadWallpaperDataUrl().then((url) => {
-        if (active) setWallpaperUrl(url);
-      });
-    };
-    syncWallpaper();
-
-    const onAppearanceChange = () => {
-      setAppearance(loadAppearanceConfig());
-      syncWallpaper();
-    };
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key === null || ev.key === "prismray-appearance-v1") {
-        setAppearance(loadAppearanceConfig());
-      }
-    };
-    window.addEventListener(APPEARANCE_EVENT, onAppearanceChange);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      active = false;
-      window.removeEventListener(APPEARANCE_EVENT, onAppearanceChange);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, []);
+    void loadWallpaperDataUrl().then((url) => {
+      if (active) setWallpaperUrl(url);
+    });
+    return () => { active = false; };
+  }, [appearance]);
 
   useEffect(() => {
     applyAppearanceToDocument(appearance, resolvedTheme, Boolean(wallpaperUrl));
@@ -613,7 +595,7 @@ function Shell() {
                       ? `v${status.app_version.replace(/^v/i, "")}`
                       : tr("app.version");
                     return (
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={openUpdateSection}
                         title={
@@ -627,13 +609,13 @@ function Shell() {
                         {updateBadge.hasUpdate ? (
                           <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
                         ) : null}
-                      </button>
+                      </InlineButton>
                     );
                   })()}
                 </div>
               </div>
             ) : (
-              <button
+              <InlineButton
                 type="button"
                 onClick={() => setSidebarCollapsed(false)}
                 title={tr("sidebar.expand")}
@@ -641,7 +623,7 @@ function Shell() {
                 className="inline-flex h-8 w-8 items-center justify-center rounded-[7px] transition-opacity hover:opacity-90"
               >
                 <PrismRayLogo className="h-7 w-7" />
-              </button>
+              </InlineButton>
             )}
 
             {!sidebarCollapsed && (
@@ -662,7 +644,7 @@ function Shell() {
                   />
                   {isProxyRunning ? "ON" : "OFF"}
                 </span>
-                <button
+                <InlineButton
                   type="button"
                   onClick={() => setSidebarCollapsed(true)}
                   title={tr("sidebar.collapse")}
@@ -670,12 +652,12 @@ function Shell() {
                   className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
                 >
                   <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                </InlineButton>
               </div>
             )}
           </div>
 
-          <button
+          <InlineButton
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
             title={`${tr("cmd.trigger")} (Ctrl+K)`}
@@ -694,12 +676,12 @@ function Shell() {
                 ⌘K
               </kbd>
             )}
-          </button>
+          </InlineButton>
         </div>
 
         <nav aria-label="Main navigation" className="flex-1 space-y-0.5 overflow-y-auto p-2">
           {sidebarCollapsed && (
-            <button
+            <InlineButton
               type="button"
               onClick={() => setSidebarCollapsed(false)}
               title={tr("sidebar.expand")}
@@ -707,13 +689,13 @@ function Shell() {
               className="mb-1 flex w-full items-center justify-center rounded-[6px] py-1.5 text-muted-foreground hover:bg-muted/70 hover:text-foreground transition-colors"
             >
               <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
-            </button>
+            </InlineButton>
           )}
           {NAV_ITEMS.map(({ id, icon: Icon }) => {
             const active = activeTab === id;
             const labelKey = `nav.${id}` as const;
             return (
-              <button
+              <InlineButton
                 key={id}
                 type="button"
                 title={sidebarCollapsed ? tr(labelKey) : undefined}
@@ -736,7 +718,7 @@ function Shell() {
                 <Icon className="h-4 w-4 shrink-0 transition-transform duration-150 group-hover:scale-105" />
                 {!sidebarCollapsed && <span className="truncate flex-1">{tr(labelKey)}</span>}
                 {!sidebarCollapsed && id === "connections" ? <ConnectionsCountBadge /> : null}
-              </button>
+              </InlineButton>
             );
           })}
         </nav>
@@ -802,7 +784,7 @@ function Shell() {
                       {activeTargetLabel}
                     </div>
                   </div>
-                  <button
+                  <InlineButton
                     type="button"
                     disabled={busy}
                     onClick={() => void toggleConnect()}
@@ -816,7 +798,7 @@ function Shell() {
                     ].join(" ")}
                   >
                     <Power className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
+                  </InlineButton>
                 </div>
               ) : null}
 
@@ -836,7 +818,7 @@ function Shell() {
                   ).map((m) => {
                     const active = currentRoutingMode === m.id;
                     return (
-                      <button
+                      <InlineButton
                         key={m.id}
                         type="button"
                         disabled={busy}
@@ -850,7 +832,7 @@ function Shell() {
                         ].join(" ")}
                       >
                         {m.label}
-                      </button>
+                      </InlineButton>
                     );
                   })}
                 </div>
@@ -861,7 +843,7 @@ function Shell() {
                 <SidebarTrafficRates />
                 <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums">
                   {sidebarRouterTProxySupported ? (
-                    <button
+                    <InlineButton
                       type="button"
                       disabled={busy || tproxyBusy}
                       onClick={() => void toggleSidebarTProxy(!sidebarTProxyActive)}
@@ -874,9 +856,9 @@ function Shell() {
                       ].join(" ")}
                     >
                       {sidebarTProxyActive ? tr("sidebar.tproxyOn") : tr("sidebar.tproxyOff")}
-                    </button>
+                    </InlineButton>
                   ) : (
-                    <button
+                    <InlineButton
                       type="button"
                       disabled={busy || sidebarTunUnsupported}
                       onClick={() => void toggleTUN(!isTunActive)}
@@ -895,9 +877,9 @@ function Shell() {
                       ].join(" ")}
                     >
                       {!sidebarTunUnsupported && isTunActive ? tr("sidebar.tunOn") : tr("sidebar.tunOff")}
-                    </button>
+                    </InlineButton>
                   )}
-                  <button
+                  <InlineButton
                     type="button"
                     disabled={busy || sidebarSysProxyUnsupported}
                     onClick={() => void toggleSystemProxy(!systemProxyEnabled)}
@@ -916,14 +898,14 @@ function Shell() {
                     ].join(" ")}
                   >
                     {!sidebarSysProxyUnsupported && systemProxyEnabled ? tr("sidebar.sysOn") : tr("sidebar.sysOff")}
-                  </button>
+                  </InlineButton>
                 </div>
               </div>
             </div>
           )}
           {/* 4. Theme (Follow System) + Language Switcher */}
           <div className={`flex ${sidebarCollapsed ? "flex-col items-center gap-1.5" : "items-center gap-1.5"}`}>
-            <button
+            <InlineButton
               type="button"
               onClick={cycleTheme}
               title={themeLabel}
@@ -939,8 +921,8 @@ function Shell() {
                 <Sun className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               )}
               {!sidebarCollapsed && <span className="truncate whitespace-nowrap text-[11px] font-medium">{themeLabel}</span>}
-            </button>
-            <button
+            </InlineButton>
+            <InlineButton
               type="button"
               onClick={() => setLocale(locale === "zh-CN" ? "en-US" : "zh-CN")}
               title={tr("settings.language")}
@@ -951,9 +933,9 @@ function Shell() {
             >
               <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               {!sidebarCollapsed && <span>{locale === "zh-CN" ? "EN" : "中文"}</span>}
-            </button>
+            </InlineButton>
             {canQuickLockPanel ? (
-              <button
+              <InlineButton
                 type="button"
                 onClick={() => void handleQuickLockPanel()}
                 title={tr("sidebar.lockPanel")}
@@ -961,7 +943,7 @@ function Shell() {
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted/45 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
               >
                 <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              </button>
+              </InlineButton>
             ) : null}
           </div>
         </div>
@@ -990,15 +972,15 @@ function Shell() {
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
+            <InlineButton
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
               aria-label={tr("cmd.trigger")}
               className="inline-flex h-[var(--m-btn-icon)] w-[var(--m-btn-icon)] min-h-[var(--m-btn-icon)] min-w-[var(--m-btn-icon)] items-center justify-center rounded-[6px] border border-border bg-background text-foreground"
             >
               <Search className="h-4 w-4" aria-hidden="true" />
-            </button>
-            <button
+            </InlineButton>
+            <InlineButton
               type="button"
               onClick={cycleTheme}
               aria-label={tr("settings.appearance")}
@@ -1009,9 +991,9 @@ function Shell() {
               ) : (
                 <Sun className="h-4 w-4" aria-hidden="true" />
               )}
-            </button>
+            </InlineButton>
             {canQuickLockPanel ? (
-              <button
+              <InlineButton
                 type="button"
                 onClick={() => void handleQuickLockPanel()}
                 title={tr("sidebar.lockPanel")}
@@ -1019,7 +1001,7 @@ function Shell() {
                 className="inline-flex h-[var(--m-btn-icon)] w-[var(--m-btn-icon)] min-h-[var(--m-btn-icon)] min-w-[var(--m-btn-icon)] items-center justify-center rounded-[6px] border border-border bg-background text-foreground hover:text-destructive"
               >
                 <Lock className="h-4 w-4" aria-hidden="true" />
-              </button>
+              </InlineButton>
             ) : null}
           </div>
         </header>
@@ -1062,7 +1044,7 @@ function Shell() {
           ).map(({ id, icon: Icon, label }) => {
             const active = activeTab === id;
             return (
-              <button
+              <InlineButton
                 key={id}
                 type="button"
                 aria-current={active ? "page" : undefined}
@@ -1075,22 +1057,22 @@ function Shell() {
                 {active && <span className="absolute top-0 inset-x-4 h-0.5 rounded-b bg-primary" aria-hidden="true" />}
                 <Icon className="h-4 w-4 shrink-0" />
                 <span className="max-w-full truncate">{label}</span>
-              </button>
+              </InlineButton>
             );
           })}
 
           <div className="flex items-center justify-center">
-            <button
+            <InlineButton
               type="button"
               onClick={() => setQuickCreateOpen(true)}
               aria-label={tr("mobile.quickCreate")}
               className="inline-flex h-10 w-12 items-center justify-center rounded-[10px] bg-primary text-primary-foreground hover:opacity-90 transition-opacity"
             >
               <Plus className="h-5 w-5" aria-hidden="true" />
-            </button>
+            </InlineButton>
           </div>
 
-          <button
+          <InlineButton
             type="button"
             aria-current={activeTab === "routing" ? "page" : undefined}
             onClick={() => setActiveTab("routing")}
@@ -1104,9 +1086,9 @@ function Shell() {
             )}
             <Route className="h-4 w-4 shrink-0" />
             <span className="max-w-full truncate">{tr("nav.routing")}</span>
-          </button>
+          </InlineButton>
 
-          <button
+          <InlineButton
             type="button"
             onClick={() => setMobileMoreOpen(true)}
             aria-expanded={mobileMoreOpen}
@@ -1122,12 +1104,12 @@ function Shell() {
             )}
             <MoreHorizontal className="h-4 w-4 shrink-0" />
             <span className="max-w-full truncate">{tr("mobile.more")}</span>
-          </button>
+          </InlineButton>
         </nav>
 
         <BottomSheetDialog open={quickCreateOpen} title={tr("mobile.quickCreate")} onClose={() => setQuickCreateOpen(false)}>
           <div className="space-y-2">
-            <button
+            <InlineButton
               type="button"
               onClick={() => {
                 setQuickCreateOpen(false);
@@ -1137,31 +1119,31 @@ function Shell() {
             >
               <QrCode className="h-4 w-4 shrink-0" />
               <span>{tr("mobile.scanQr")}</span>
-            </button>
-            <button
+            </InlineButton>
+            <InlineButton
               type="button"
               onClick={() => triggerQuickCreate("proxies", "node")}
               className="w-full min-h-12 flex items-center gap-3 rounded-[6px] border border-border bg-card px-3.5 py-2 text-left text-[15px] font-medium hover:bg-muted"
             >
               <Layers className="h-4 w-4 text-primary shrink-0" />
               <span>{tr("mobile.createNode")}</span>
-            </button>
-            <button
+            </InlineButton>
+            <InlineButton
               type="button"
               onClick={() => triggerQuickCreate("subscriptions", "subscription")}
               className="w-full min-h-12 flex items-center gap-3 rounded-[6px] border border-border bg-card px-3.5 py-2 text-left text-[15px] font-medium hover:bg-muted"
             >
               <Rss className="h-4 w-4 text-primary shrink-0" />
               <span>{tr("mobile.createSub")}</span>
-            </button>
-            <button
+            </InlineButton>
+            <InlineButton
               type="button"
               onClick={() => triggerQuickCreate("routing", "rule")}
               className="w-full min-h-12 flex items-center gap-3 rounded-[6px] border border-border bg-card px-3.5 py-2 text-left text-[15px] font-medium hover:bg-muted"
             >
               <Route className="h-4 w-4 text-primary shrink-0" />
               <span>{tr("mobile.createRule")}</span>
-            </button>
+            </InlineButton>
           </div>
         </BottomSheetDialog>
 
@@ -1174,7 +1156,7 @@ function Shell() {
                 { id: "settings", icon: Settings },
               ] as const
             ).map(({ id, icon: Icon }) => (
-              <button
+              <InlineButton
                 key={id}
                 type="button"
                 onClick={() => {
@@ -1190,25 +1172,25 @@ function Shell() {
                   <span>{tr(`nav.${id}`)}</span>
                 </span>
                 {id === "connections" ? <ConnectionsCountBadge mobile /> : null}
-              </button>
+              </InlineButton>
             ))}
             <div className="pt-2 border-t border-border grid grid-cols-2 gap-2">
-              <button
+              <InlineButton
                 type="button"
                 onClick={cycleTheme}
                 className="min-h-12 flex items-center justify-center gap-2 rounded-[6px] border border-border bg-card px-3 text-sm"
               >
                 {resolvedTheme === "dark" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
                 <span>{themeLabel}</span>
-              </button>
-              <button
+              </InlineButton>
+              <InlineButton
                 type="button"
                 onClick={() => setLocale(locale === "zh-CN" ? "en-US" : "zh-CN")}
                 className="min-h-12 flex items-center justify-center gap-2 rounded-[6px] border border-border bg-card px-3 text-sm"
               >
                 <Globe className="h-4 w-4" />
                 <span>{locale === "zh-CN" ? "English" : "简体中文"}</span>
-              </button>
+              </InlineButton>
             </div>
           </div>
         </BottomSheetDialog>
@@ -1258,13 +1240,48 @@ function Shell() {
   );
 }
 
+const designDensity = {
+  ultra: "compact",
+  compact: "default",
+  comfortable: "comfortable",
+} as const;
+
+function ThemedApp() {
+  const { locale, resolvedTheme } = useAppStore();
+  const [appearance, setAppearance] = useState(loadAppearanceConfig);
+
+  useEffect(() => {
+    const sync = () => setAppearance(loadAppearanceConfig());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === "prismray-appearance-v1") sync();
+    };
+    const onBack = (event: Event) => {
+      if (handleBack()) event.preventDefault();
+    };
+    window.addEventListener(APPEARANCE_EVENT, sync);
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("prismray-back", onBack);
+    return () => {
+      window.removeEventListener(APPEARANCE_EVENT, sync);
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("prismray-back", onBack);
+    };
+  }, []);
+
+  return (
+    <PrismProvider className="prismray-ui" locale={locale} mode={resolvedTheme} density={designDensity[appearance.uiDensity]}>
+      <AuthGate>
+        <Shell appearance={appearance} />
+      </AuthGate>
+      <StatusToast />
+    </PrismProvider>
+  );
+}
+
 export function App() {
   return (
     <AppStoreProvider>
-      <AuthGate>
-        <Shell />
-      </AuthGate>
-      <StatusToast />
+      <ThemedApp />
     </AppStoreProvider>
   );
 }

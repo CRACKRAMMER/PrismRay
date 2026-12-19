@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineTextarea } from "@/components/ui/inline.tsx";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckSquare, ChevronDown, RefreshCw, Search, Square, Trash2 } from "lucide-react";
 import { type AndroidAppInfo, androidBridge } from "../lib/api.ts";
@@ -521,7 +522,7 @@ export function AndroidAppPicker({
         ).map((tab) => {
           const isTabActive = filterTab === tab.id;
           return (
-            <button
+            <InlineButton
               key={tab.id}
               type="button"
               aria-pressed={isTabActive}
@@ -538,7 +539,7 @@ export function AndroidAppPicker({
             >
               <span>{tab.label}</span>
               <span className="mono-num text-[10px] opacity-75">{tab.count}</span>
-            </button>
+            </InlineButton>
           );
         })}
       </div>
@@ -548,7 +549,7 @@ export function AndroidAppPicker({
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className="text-muted-foreground">{tr("routing.perAppPresets")}:</span>
           {presetMatches.map((preset) => (
-            <button
+            <InlineButton
               key={preset.id}
               type="button"
               onClick={() => togglePreset(preset.matched, preset.allSelected)}
@@ -560,7 +561,7 @@ export function AndroidAppPicker({
             >
               <span>{tr(preset.labelKey)}</span>
               <span className="mono-num text-[10px] opacity-80">({preset.matched.length})</span>
-            </button>
+            </InlineButton>
           ))}
         </div>
       ) : null}
@@ -632,7 +633,7 @@ export function AndroidAppPicker({
       {/* Optional Collapsible Manual Package Editor */}
       {showManualToggle ? (
         <div className="rounded-[8px] border border-border bg-muted/20">
-          <button
+          <InlineButton
             type="button"
             onClick={() => setManualOpen((prev) => !prev)}
             aria-expanded={manualOpen}
@@ -643,23 +644,23 @@ export function AndroidAppPicker({
               className={`h-3.5 w-3.5 shrink-0 transition-transform ${manualOpen ? "rotate-180" : ""}`}
               aria-hidden="true"
             />
-          </button>
+          </InlineButton>
           {manualOpen ? (
             <div className="space-y-1.5 border-t border-border px-3 py-2.5">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-[11px] text-muted-foreground">{tr("routing.perAppManualHint")}</p>
                 {packages.length > 0 ? (
-                  <button
+                  <InlineButton
                     type="button"
                     onClick={clearAll}
                     className="keep-icon-size inline-flex h-6 min-h-0 shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                   >
                     <Trash2 className="h-3 w-3" aria-hidden="true" />
                     <span>{tr("routing.perAppClearAll")}</span>
-                  </button>
+                  </InlineButton>
                 ) : null}
               </div>
-              <textarea
+              <InlineTextarea
                 rows={3}
                 className="w-full min-h-[4.5rem] rounded-[6px] border border-input bg-background px-2.5 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground"
                 placeholder="com.android.chrome&#10;org.telegram.messenger"

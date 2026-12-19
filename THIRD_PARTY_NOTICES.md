@@ -16,6 +16,32 @@ Go, npm and Cargo dependencies retain their own licenses; the application licens
 
 The UI uses shadcn/ui-style components, Radix UI, Lucide and framework-generated assets. Their applicable upstream notices and asset/trademark terms remain separate from the application's license.
 
+## PrismDesign
+
+The shared frontend uses the React, headless and tokens packages from [PrismDesign](https://github.com/CRACKRAMMER/PrismDesign).
+
+MIT License
+
+Copyright (c) 2026 PrismDesign contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## Optional TUN engine
 
 The optional TUN integration downloads or invokes a separately distributed sing-box executable (https://github.com/SagerNet/sing-box). Its upstream license and notices apply to its distribution; managed runtime downloads are not application source files.

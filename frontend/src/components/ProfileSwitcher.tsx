@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useState } from "react";
 import { Check, Layers, Plus, Trash2 } from "lucide-react";
 import { androidBridge, api, formatApiError } from "../lib/api.ts";
@@ -210,14 +211,14 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
                     </Button>
                   ) : null}
                   {profiles.length > 1 ? (
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => void handleDelete(p.id)}
                       aria-label={`${tr("action.delete")} ${p.name}`}
                       className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
+                    </InlineButton>
                   ) : null}
                 </div>
               </div>

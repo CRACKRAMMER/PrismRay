@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
 import { cn } from "../../lib/utils.ts";
-import { swallowNextClickAfterDismiss } from "../../lib/overlayDismiss.ts";
-import { BottomSheetDialog } from "../ContextInspector.tsx";
+import { useSelection } from "@crackrammer/prism-design-react";
+import { usePickerLayer } from "./layers.ts";
+import { BottomSheetDialog, useIsMobile } from "../ContextInspector.tsx";
 
 export interface SelectProps
   extends Omit<React.SelectHTMLAttributes<HTMLSelectElement>, "size"> {
@@ -29,20 +31,20 @@ function extractNodeText(node: React.ReactNode): string {
   return "";
 }
 
-function parseOptions(children: React.ReactNode, groupLabel?: string): ParsedOption[] {
+function parseOptions(children: React.ReactNode, groupLabel?: string, disabled = false): ParsedOption[] {
   const result: ParsedOption[] = [];
   React.Children.forEach(children, (child) => {
     if (!React.isValidElement(child)) return;
     if (child.type === React.Fragment) {
       const fragProps = child.props as { children?: React.ReactNode };
-      result.push(...parseOptions(fragProps.children, groupLabel));
+      result.push(...parseOptions(fragProps.children, groupLabel, disabled));
       return;
     }
     if (child.type === "optgroup") {
       const ogProps = child.props as React.OptgroupHTMLAttributes<HTMLOptGroupElement> & {
         children?: React.ReactNode;
       };
-      result.push(...parseOptions(ogProps.children, ogProps.label || ""));
+      result.push(...parseOptions(ogProps.children, ogProps.label || "", disabled || ogProps.disabled));
       return;
     }
     if (child.type === "option") {
@@ -57,17 +59,12 @@ function parseOptions(children: React.ReactNode, groupLabel?: string): ParsedOpt
       result.push({
         value: val,
         label: label || val,
-        disabled: Boolean(optProps.disabled),
+        disabled: disabled || Boolean(optProps.disabled),
         group: groupLabel,
       });
     }
   });
   return result;
-}
-
-function isMobileViewport(): boolean {
-  if (typeof window === "undefined") return false;
-  return window.matchMedia("(max-width: 767px)").matches;
 }
 
 export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
@@ -101,8 +98,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
       : internalVal;
 
     const [open, setOpen] = React.useState(false);
-    const [mobileMode, setMobileMode] = React.useState(false);
-    const [activeIndex, setActiveIndex] = React.useState<number>(-1);
+    const mobileMode = useIsMobile();
     const [menuPos, setMenuPos] = React.useState<{
       top: number;
       left: number;
@@ -150,18 +146,6 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
       setMenuPos({ top, left, width, maxHeight, openAbove });
     }, [options.length]);
 
-    const openMenu = React.useCallback(() => {
-      if (disabled) return;
-      const mobile = isMobileViewport();
-      setMobileMode(mobile);
-      const idx = options.findIndex((o) => o.value === currentValue && !o.disabled);
-      setActiveIndex(idx >= 0 ? idx : options.findIndex((o) => !o.disabled));
-      if (!mobile) {
-        computeMenuPosition();
-      }
-      setOpen(true);
-    }, [disabled, options, currentValue, computeMenuPosition]);
-
     const closeMenu = React.useCallback(() => {
       setOpen(false);
     }, []);
@@ -183,88 +167,39 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
       [isControlled, name, onChange],
     );
 
-    // Promote desktop floating dropdown into browser top-layer via Popover API (falls back to fixed z-[100]).
-    React.useEffect(() => {
-      if (!open || mobileMode) return;
-      const el = popoverRef.current;
-      if (!el) return;
-      computeMenuPosition();
-      const canPopover =
-        typeof HTMLElement !== "undefined" &&
-        "showPopover" in HTMLElement.prototype &&
-        typeof (el as HTMLElement & { showPopover?: () => void }).showPopover === "function";
-      if (canPopover) {
-        try {
-          (el as HTMLElement & { showPopover: () => void }).showPopover();
-        } catch {
-          // Ignore if already open or unsupported in current engine.
-        }
+    const selection = useSelection({
+      options,
+      value: [currentValue],
+      onChange: ([next]) => commitValue(next),
+    });
+    const host = usePickerLayer(open, mobileMode, triggerRef, popoverRef, closeMenu, computeMenuPosition);
+    const activeIndex = options.indexOf(selection.active);
+    React.useLayoutEffect(() => {
+      if (host && activeIndex >= 0) {
+        document.getElementById(listboxId + "-" + activeIndex)?.scrollIntoView({ block: "nearest" });
       }
-      const onPointerDown = (e: PointerEvent) => {
-        const target = e.target as Node | null;
-        if (!target) return;
-        if (triggerRef.current?.contains(target)) return;
-        if (popoverRef.current?.contains(target)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        swallowNextClickAfterDismiss(e.clientX, e.clientY);
-        setOpen(false);
-      };
-      const onReposition = (e?: Event) => {
-        const target = e?.target as Node | null;
-        if (target && popoverRef.current?.contains(target)) return;
-        computeMenuPosition();
-      };
-      window.addEventListener("pointerdown", onPointerDown, true);
-      window.addEventListener("resize", onReposition);
-      window.addEventListener("scroll", onReposition, true);
-      return () => {
-        window.removeEventListener("pointerdown", onPointerDown, true);
-        window.removeEventListener("resize", onReposition);
-        window.removeEventListener("scroll", onReposition, true);
-        if (canPopover) {
-          try {
-            (el as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
-          } catch {
-            // Ignore close races.
-          }
-        }
-      };
-    }, [open, mobileMode, computeMenuPosition]);
-
-    const moveActive = (delta: number) => {
-      if (options.length === 0) return;
-      let next = activeIndex;
-      for (let step = 0; step < options.length; step += 1) {
-        next = (next + delta + options.length) % options.length;
-        if (!options[next].disabled) {
-          setActiveIndex(next);
-          return;
-        }
-      }
-    };
-
-    const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    }, [activeIndex, host, listboxId]);
+    const openMenu = () => {
       if (disabled) return;
-      if (e.key === "ArrowDown") {
+      selection.activate(undefined);
+      setOpen(true);
+    };
+    const choose = (key: string) => {
+      // Re-selecting an option also commits in the original Select contract.
+      if (key === currentValue) commitValue(key);
+      else selection.toggle(key);
+    };
+    const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (disabled || e.nativeEvent.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         if (!open) openMenu();
-        else moveActive(1);
-      } else if (e.key === "ArrowUp") {
+        else if (selection.active) choose(selection.active.value);
+      } else if (open) {
+        selection.navigate(e);
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        if (!open) openMenu();
-        else moveActive(-1);
-      } else if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        if (!open) {
-          openMenu();
-        } else if (activeIndex >= 0 && options[activeIndex] && !options[activeIndex].disabled) {
-          commitValue(options[activeIndex].value);
-        }
-      } else if (e.key === "Escape" && open) {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenu();
+        openMenu();
       }
     };
 
@@ -282,18 +217,19 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
                 {opt.group}
               </div>
             ) : null}
-            <button
+            <InlineButton
               type="button"
+              id={listboxId + "-" + idx}
               role="option"
               aria-selected={isSelected}
               disabled={opt.disabled}
               onPointerDown={(e) => e.stopPropagation()}
               onMouseEnter={() => {
-                if (!forMobile && !opt.disabled) setActiveIndex(idx);
+                if (!forMobile && !opt.disabled) selection.activate(opt.value);
               }}
               onClick={(e) => {
                 e.stopPropagation();
-                if (!opt.disabled) commitValue(opt.value);
+                if (!opt.disabled) choose(opt.value);
               }}
               className={cn(
                 "flex w-full items-center justify-between gap-2 text-left transition-colors disabled:opacity-45 disabled:cursor-not-allowed",
@@ -311,7 +247,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
               {isSelected ? (
                 <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
               ) : null}
-            </button>
+            </InlineButton>
           </React.Fragment>
         );
       });
@@ -326,7 +262,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
 
     return (
       <>
-        <button
+        <InlineButton
           ref={setMergedRef}
           id={id}
           type="button"
@@ -337,6 +273,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
           aria-haspopup="listbox"
           aria-expanded={open}
           aria-controls={open ? listboxId : undefined}
+          aria-activedescendant={host && activeIndex >= 0 ? listboxId + "-" + activeIndex : undefined}
           title={title}
           onClick={() => (open ? closeMenu() : openMenu())}
           onKeyDown={handleTriggerKeyDown}
@@ -358,13 +295,13 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
             )}
             aria-hidden="true"
           />
-        </button>
+        </InlineButton>
 
         {name ? <input type="hidden" name={name} value={currentValue} /> : null}
 
         {/* Desktop Viewport-Aware Glass Popover (top-layer promoted via Popover API;
             portaled into nearest <dialog> ancestor when inside a modal dialog so it is never inert) */}
-        {open && !mobileMode && typeof document !== "undefined"
+        {host
           ? createPortal(
               <div
                 ref={popoverRef}
@@ -390,7 +327,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
                   {renderOptionList(false)}
                 </div>
               </div>,
-              triggerRef.current?.closest("dialog") ?? document.body,
+              host,
             )
           : null}
 

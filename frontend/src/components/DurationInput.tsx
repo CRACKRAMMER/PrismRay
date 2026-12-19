@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineInput } from "@/components/ui/inline.tsx";
 import {
   ALL_DURATION_UNITS,
   type DurationUnit,
@@ -51,7 +52,7 @@ export function DurationInput({
         disabled ? "opacity-50 pointer-events-none" : "",
       ].join(" ")}
     >
-      <input
+      <InlineInput
         type="number"
         min={min}
         max={max}

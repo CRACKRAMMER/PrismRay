@@ -1,4 +1,7 @@
+@layer theme, base, pd, components, utilities;
 @import "tailwindcss";
+@import "@crackrammer/prism-design-react/styles.css";
+@import "./components/ui/prism.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
@@ -167,7 +170,7 @@
   :where(button:not([role="switch"]), select, textarea, input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]), [role="button"], nav a) {
     min-block-size: var(--target-size);
   }
-  button[role="switch"] {
+  [role="switch"] {
     min-block-size: 0;
     min-inline-size: 0;
   }

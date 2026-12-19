@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { Slider as PrismSlider } from "@crackrammer/prism-design-react";
 import * as React from "react";
 import { cn } from "../../lib/utils.ts";
 
-export type SliderProps = Omit<React.InputHTMLAttributes<HTMLInputElement>, "type">;
+export type SliderProps = Omit<React.InputHTMLAttributes<HTMLInputElement>, "type" | "size" | "color">;
 
 export const Slider = React.forwardRef<HTMLInputElement, SliderProps>(
   ({ className, min = 0, max = 100, value, defaultValue, style, onInput, onChange, ...props }, ref) => {
@@ -27,9 +28,8 @@ export const Slider = React.forwardRef<HTMLInputElement, SliderProps>(
     };
 
     return (
-      <input
+      <PrismSlider
         ref={ref}
-        type="range"
         min={min}
         max={max}
         value={value}

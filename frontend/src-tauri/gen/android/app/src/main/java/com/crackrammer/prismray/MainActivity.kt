@@ -200,6 +200,9 @@ class MainActivity : TauriActivity() {
                 wv.evaluateJavascript(
                     """
                     (function() {
+                      if (!window.dispatchEvent(new Event('prismray-back', { cancelable: true }))) {
+                        return 'closed_dialog';
+                      }
                       var dialogs = document.querySelectorAll('dialog[open]');
                       if (dialogs.length > 0) {
                         var top = dialogs[dialogs.length - 1];

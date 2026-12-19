@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineCheckbox } from "@/components/ui/inline.tsx";
+import { dialogClosedBy, useDialogLayer } from "./ui/layers.ts";
 import React, { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Loader2, QrCode, X } from "lucide-react";
 import QRCode from "qrcode";
@@ -102,6 +104,7 @@ function defaultSecurityForProtocol(proto: string): string {
 }
 
 export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false }: NodeEditorFormProps) {
+  const fieldId = useId();
   const { locale, tr, notify, nodes, groups, subscriptions, customNodeTabs, saveCustomNodeTabs } = useAppStore();
 
   const [form, setForm] = useState<Omit<NodeConfig, "id">>({ ...EMPTY_NODE });
@@ -465,8 +468,11 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 )}
                 {proto !== "vless" && proto !== "vmess" && (
                   <div className="space-y-1">
-                    <label className={labelClass}>{locale === "zh-CN" ? "密码 / Auth" : "Password"}</label>
+                  <label className={labelClass} htmlFor={`${fieldId}-password`}>
+                    {locale === "zh-CN" ? "密码 / Auth" : "Password"}
+                  </label>
                     <Input
+                    id={`${fieldId}-password`}
                       type="password"
                       value={form.password || ""}
                       onChange={(e) => setField("password", e.target.value)}
@@ -476,8 +482,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
               </div>
               {proto === "naive" ? (
                 <label className="flex items-center gap-2 text-xs text-foreground">
-                  <input
-                    type="checkbox"
+                  <InlineCheckbox
                     checked={Boolean(form.naive_quic)}
                     onChange={(e) => setField("naive_quic", e.target.checked)}
                   />
@@ -572,8 +577,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 </Select>
               </div>
               <label className="flex items-center gap-2 text-xs text-foreground sm:col-span-2">
-                <input
-                  type="checkbox"
+                <InlineCheckbox
                   checked={Boolean(form.zero_rtt_handshake)}
                   onChange={(e) => setField("zero_rtt_handshake", e.target.checked)}
                 />
@@ -621,8 +625,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 WireGuard Endpoint
               </div>
               <div className="space-y-1 sm:col-span-2">
-                <label className={labelClass}>Private Key</label>
+                <label className={labelClass} htmlFor={`${fieldId}-private-key`}>Private Key</label>
                 <Input
+                  id={`${fieldId}-private-key`}
                   type="password"
                   value={form.private_key || ""}
                   onChange={(e) => setField("private_key", e.target.value)}
@@ -636,8 +641,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Pre-Shared Key</label>
+                <label className={labelClass} htmlFor={`${fieldId}-pre-shared-key`}>Pre-Shared Key</label>
                 <Input
+                  id={`${fieldId}-pre-shared-key`}
                   type="password"
                   value={form.pre_shared_key || ""}
                   onChange={(e) => setField("pre_shared_key", e.target.value)}
@@ -790,8 +796,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
 
               <div className="space-y-2 sm:col-span-2">
                 <label className="flex items-center gap-2 text-xs text-foreground">
-                  <input
-                    type="checkbox"
+                  <InlineCheckbox
                     checked={Boolean(form.allow_insecure)}
                     onChange={(e) => setField("allow_insecure", e.target.checked)}
                   />
@@ -835,6 +840,7 @@ export function NodeFormModal({ open, initialNode, onClose, onSaved }: NodeFormM
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
+  useDialogLayer(open, dialogRef, pointerDownOutsideRef, onClose);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -853,7 +859,7 @@ export function NodeFormModal({ open, initialNode, onClose, onSaved }: NodeFormM
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      {...({ closedby: "any" } as Record<string, string>)}
+      closedby={dialogClosedBy()}
       className="m-auto flex max-h-[90dvh] w-[min(94vw,46rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover p-0 text-popover-foreground"
       onCancel={(e) => {
         e.preventDefault();
@@ -916,14 +922,14 @@ export function NodeFormModal({ open, initialNode, onClose, onSaved }: NodeFormM
             ? `${tr("action.edit")} — ${initialNode.user_alias || initialNode.name}`
             : tr("proxies.addNode")}
         </h2>
-        <button
+        <InlineButton
           type="button"
           onClick={onClose}
           aria-label={tr("action.close")}
           className="inline-flex h-8 w-8 max-md:h-[var(--m-btn-icon)] max-md:w-[var(--m-btn-icon)] items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           <X className="h-4 w-4" aria-hidden="true" />
-        </button>
+        </InlineButton>
       </div>
       <NodeEditorForm initialNode={initialNode} onClose={onClose} onSaved={onSaved} />
     </dialog>
@@ -991,6 +997,7 @@ export function QRShareModal({ open, nodeName, uri, onClose }: QRShareModalProps
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
+  useDialogLayer(open, dialogRef, pointerDownOutsideRef, onClose);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -1009,7 +1016,7 @@ export function QRShareModal({ open, nodeName, uri, onClose }: QRShareModalProps
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      {...({ closedby: "any" } as Record<string, string>)}
+      closedby={dialogClosedBy()}
       className="m-auto w-[min(92vw,26rem)] rounded-[12px] border border-border bg-popover p-0 text-popover-foreground"
       onCancel={(e) => {
         e.preventDefault();
@@ -1073,14 +1080,14 @@ export function QRShareModal({ open, nodeName, uri, onClose }: QRShareModalProps
             {tr("proxies.qrTitle")} — {nodeName}
           </h2>
         </div>
-        <button
+        <InlineButton
           type="button"
           onClick={onClose}
           aria-label={tr("action.close")}
           className="inline-flex h-8 w-8 max-md:h-[var(--m-btn-icon)] max-md:w-[var(--m-btn-icon)] items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           <X className="h-4 w-4" aria-hidden="true" />
-        </button>
+        </InlineButton>
       </div>
       <div className="p-4">
         <QRSharePanel nodeName={nodeName} uri={uri} onClose={onClose} />

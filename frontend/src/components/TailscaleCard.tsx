@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -536,7 +537,7 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
               <div className="flex items-start justify-between gap-2 overflow-hidden rounded-[8px] border border-border/70 bg-muted/30 px-2.5 py-2">
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1.5">
                   {tsStatus.ipv4 ? (
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => void copyText(tsStatus.ipv4 || "")}
                       title={tr("toast.clickToCopy")}
@@ -545,10 +546,10 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
                       <span className="shrink-0 font-sans text-muted-foreground">{tr("tailscale.ipLabel")}:</span>
                       <strong className="truncate">{tsStatus.ipv4}</strong>
                       <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                    </button>
+                    </InlineButton>
                   ) : null}
                   {tsStatus.dns_name ? (
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => void copyText(tsStatus.dns_name || "")}
                       title={`${tsStatus.dns_name} (${tr("toast.clickToCopy")})`}
@@ -557,7 +558,7 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
                       <span className="shrink-0 font-sans text-muted-foreground">{tr("tailscale.dnsLabel")}:</span>
                       <span className="min-w-0 flex-1 truncate text-left">{tsStatus.dns_name}</span>
                       <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                    </button>
+                    </InlineButton>
                   ) : null}
                   {(tsStatus.peers_total ?? 0) > 0 ? (
                     <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground tabular-nums">
@@ -640,7 +641,7 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
               <div className="flex items-center justify-between gap-2">
                 <label className="block font-medium text-muted-foreground">{tr("tailscale.authKey")}</label>
                 {cfg.has_auth_key && !clearAuthKey ? (
-                  <button
+                  <InlineButton
                     type="button"
                     onClick={() => {
                       setClearAuthKey(true);
@@ -649,7 +650,7 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
                     className="text-[11px] text-destructive hover:underline"
                   >
                     {tr("tailscale.clearAuthKey")}
-                  </button>
+                  </InlineButton>
                 ) : null}
               </div>
               <Input
@@ -775,7 +776,7 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
 
           {tsStatus?.state === "connected" && tsStatus.control_available ? (
             <div className="rounded-[8px] border border-border/70 bg-muted/20 p-2.5 space-y-2">
-              <button
+              <InlineButton
                 type="button"
                 onClick={() => setTaildropOpen((v) => !v)}
                 className="flex w-full items-center justify-between text-xs font-medium text-foreground"
@@ -790,7 +791,7 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
                   ) : null}
                 </span>
                 <ChevronDown className={`h-3.5 w-3.5 transition-transform ${taildropOpen ? "rotate-180" : ""}`} />
-              </button>
+              </InlineButton>
               {taildropOpen ? (
                 <div className="space-y-2 border-t border-border/60 pt-2">
                   <div className="flex flex-wrap items-center gap-2">

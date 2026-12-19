@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineSlider, InlineInput } from "@/components/ui/inline.tsx";
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Pipette, X } from "lucide-react";
-import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
+import { useLayer } from "@crackrammer/prism-design-react";
 import {
   clampNumber,
   contrastRatioForHex,
@@ -195,31 +196,16 @@ export function ColorWheelPicker({
     return () => pop.removeEventListener("toggle", onToggle);
   }, [positionPopover]);
 
+  useLayer({ open, panel: popRef, anchor: triggerRef, onDismiss: hidePicker });
   useEffect(() => {
     if (!open) return;
-    const onReposition = () => positionPopover();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") hidePicker();
-    };
-    const onDocDown = (e: PointerEvent) => {
-      const t = e.target as Node | null;
-      if (t && (triggerRef.current?.contains(t) || popRef.current?.contains(t))) return;
-      e.preventDefault();
-      e.stopPropagation();
-      swallowNextClickAfterDismiss(e.clientX, e.clientY);
-      hidePicker();
-    };
-    window.addEventListener("scroll", onReposition, true);
-    window.addEventListener("resize", onReposition);
-    window.addEventListener("keydown", onKeyDown);
-    document.addEventListener("pointerdown", onDocDown, true);
+    window.addEventListener("scroll", positionPopover, true);
+    window.addEventListener("resize", positionPopover);
     return () => {
-      window.removeEventListener("scroll", onReposition, true);
-      window.removeEventListener("resize", onReposition);
-      window.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onDocDown, true);
+      window.removeEventListener("scroll", positionPopover, true);
+      window.removeEventListener("resize", positionPopover);
     };
-  }, [open, positionPopover, hidePicker]);
+  }, [open, positionPopover]);
 
   const pickAtClientPoint = useCallback(
     (clientX: number, clientY: number) => {
@@ -292,7 +278,7 @@ export function ColorWheelPicker({
 
   return (
     <span className="inline-flex items-center">
-      <button
+      <InlineButton
         ref={triggerRef}
         type="button"
         aria-expanded={open}
@@ -312,7 +298,7 @@ export function ColorWheelPicker({
         />
         <Pipette className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
         <span>{label}</span>
-      </button>
+      </InlineButton>
 
       <div
         ref={popRef}
@@ -331,14 +317,14 @@ export function ColorWheelPicker({
             />
             <span className="truncate text-xs font-semibold text-foreground">{title}</span>
           </div>
-          <button
+          <InlineButton
             type="button"
             onClick={hidePicker}
             aria-label="Close"
             className="inline-flex h-6 w-6 min-h-0 items-center justify-center rounded-[5px] text-muted-foreground hover:bg-muted hover:text-foreground"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
+          </InlineButton>
         </div>
 
         {/* Circular HSV Color Wheel */}
@@ -372,8 +358,7 @@ export function ColorWheelPicker({
             <span>Brightness</span>
             <span className="tabular-nums font-medium text-foreground">{Math.round(hsv.v * 100)}%</span>
           </div>
-          <input
-            type="range"
+          <InlineSlider
             min={10}
             max={100}
             step={1}
@@ -391,7 +376,7 @@ export function ColorWheelPicker({
         <div className="grid grid-cols-[1.5fr_1fr_1fr_1fr] gap-1.5 text-[11px]">
           <label className="space-y-0.5">
             <span className="block text-[10px] font-medium text-muted-foreground">HEX</span>
-            <input
+            <InlineInput
               type="text"
               value={hexDraft}
               onChange={(e) => handleHexInput(e.target.value)}
@@ -402,7 +387,7 @@ export function ColorWheelPicker({
           {(["r", "g", "b"] as const).map((ch) => (
             <label key={ch} className="space-y-0.5">
               <span className="block text-[10px] font-medium uppercase text-muted-foreground">{ch}</span>
-              <input
+              <InlineInput
                 type="number"
                 min={0}
                 max={255}

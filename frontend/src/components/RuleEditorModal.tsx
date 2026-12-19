@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineCheckbox } from "@/components/ui/inline.tsx";
+import { dialogClosedBy, useDialogLayer } from "./ui/layers.ts";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronDown, Smartphone, X } from "lucide-react";
 import { androidBridge, type GroupConfig, type ListenConfig, type NodeConfig, type RoutingRule } from "../lib/api.ts";
@@ -240,8 +242,7 @@ export function RuleEditorForm({
             </div>
 
             <label className="flex cursor-pointer items-center gap-2 font-medium text-foreground">
-              <input
-                type="checkbox"
+              <InlineCheckbox
                 checked={Boolean(form.invert)}
                 onChange={(e) => setForm((p) => ({ ...p, invert: e.target.checked }))}
               />
@@ -324,8 +325,7 @@ export function RuleEditorForm({
               </div>
             </div>
             <label className="flex cursor-pointer items-center gap-2 font-medium text-foreground">
-              <input
-                type="checkbox"
+              <InlineCheckbox
                 checked={Boolean(form.ip_is_private)}
                 onChange={(e) => setForm((p) => ({ ...p, ip_is_private: e.target.checked }))}
               />
@@ -440,7 +440,7 @@ export function RuleEditorForm({
                       {locale === "zh-CN" ? "应用包名 (package_name)" : "Package Name"}
                     </label>
                     {isAndroid && androidBridge.available() ? (
-                      <button
+                      <InlineButton
                         type="button"
                         aria-expanded={appPickerOpen}
                         onClick={() => setAppPickerOpen((prev) => !prev)}
@@ -455,7 +455,7 @@ export function RuleEditorForm({
                           className={`h-3.5 w-3.5 transition-transform ${appPickerOpen ? "rotate-180" : ""}`}
                           aria-hidden="true"
                         />
-                      </button>
+                      </InlineButton>
                     ) : null}
                   </div>
                   <Input
@@ -510,6 +510,7 @@ export function RuleEditorModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
+  useDialogLayer(open, dialogRef, pointerDownOutsideRef, onClose);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -528,7 +529,7 @@ export function RuleEditorModal({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      {...({ closedby: "any" } as Record<string, string>)}
+      closedby={dialogClosedBy()}
       className="m-auto flex max-h-[88dvh] w-[min(94vw,46rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover p-0 text-popover-foreground"
       onCancel={(e) => {
         e.preventDefault();
@@ -589,14 +590,14 @@ export function RuleEditorModal({
         <h2 id={titleId} className="text-[15px] font-semibold text-foreground">
           {initialRule ? tr("routing.editRule") : tr("routing.addRule")}
         </h2>
-        <button
+        <InlineButton
           type="button"
           onClick={onClose}
           aria-label={tr("action.close")}
           className="inline-flex h-8 w-8 max-md:h-[var(--m-btn-icon)] max-md:w-[var(--m-btn-icon)] items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           <X className="h-4 w-4" aria-hidden="true" />
-        </button>
+        </InlineButton>
       </div>
       <RuleEditorForm
         initialRule={initialRule}

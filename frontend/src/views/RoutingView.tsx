@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -26,7 +27,7 @@ import {
   isAndroidClient,
 } from "../lib/api.ts";
 import { isRoutingProfileEqual, isRuleSetReady } from "../lib/helpers.ts";
-import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
+import { useLayer } from "@crackrammer/prism-design-react";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, ContextInspector, useIsMobile } from "../components/ContextInspector.tsx";
 import { DnsDiagnosticsCard } from "../components/DnsDiagnosticsCard.tsx";
@@ -310,26 +311,11 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     }
   }, [routing, baselineProfile]);
 
-  useEffect(() => {
-    if (!presetsOpen || isMobile) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (presetsMenuRef.current && !presetsMenuRef.current.contains(e.target as Node)) {
-        e.preventDefault();
-        e.stopPropagation();
-        swallowNextClickAfterDismiss(e.clientX, e.clientY);
-        setPresetsOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPresetsOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [presetsOpen, isMobile]);
+  useLayer({
+    open: presetsOpen && !isMobile,
+    panel: presetsMenuRef,
+    onDismiss: () => setPresetsOpen(false),
+  });
 
   const reorderRule = (fromIndex: number, toIndex: number) => {
     if (fromIndex === toIndex || toIndex < 0 || toIndex >= draft.custom_rules.length) return;
@@ -994,7 +980,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                     { id: "direct", label: tr("routing.modeDirect") },
                   ] as const
                 ).map((item) => (
-                  <button
+                  <InlineButton
                     key={item.id}
                     type="button"
                     onClick={() => setDraft((prev) => ({ ...prev, mode: item.id }))}
@@ -1006,7 +992,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                     ].join(" ")}
                   >
                     {item.label}
-                  </button>
+                  </InlineButton>
                 ))}
               </div>
 
@@ -1120,7 +1106,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                       ).map((opt) => {
                         const selected = effectiveRuleStrategy === opt.id;
                         return (
-                          <button
+                          <InlineButton
                             key={opt.id}
                             type="button"
                             role="radio"
@@ -1140,7 +1126,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                             ].join(" ")}
                           >
                             {opt.label}
-                          </button>
+                          </InlineButton>
                         );
                       })}
                     </div>
@@ -1193,7 +1179,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                           ).map((item) => {
                             const active = (draft.custom_final_outbound || "proxy") === item.id;
                             return (
-                              <button
+                              <InlineButton
                                 key={item.id}
                                 type="button"
                                 onClick={() =>
@@ -1209,7 +1195,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                                 }`}
                               >
                                 {item.label}
-                              </button>
+                              </InlineButton>
                             );
                           })}
                         </div>
@@ -1278,7 +1264,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                     ).map((opt) => {
                       const selected = effectiveOutagePolicy === opt.id;
                       return (
-                        <button
+                        <InlineButton
                           key={opt.id}
                           type="button"
                           role="radio"
@@ -1300,7 +1286,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                           ].join(" ")}
                         >
                           {opt.label}
-                        </button>
+                        </InlineButton>
                       );
                     })}
                   </div>
@@ -1672,7 +1658,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                   className="hidden md:block absolute right-0 top-full z-30 mt-1 max-h-[70vh] w-96 max-w-[calc(100vw-24px)] overflow-y-auto rounded-[10px] border border-border bg-popover p-1.5 text-popover-foreground shadow-sm"
                 >
                   {rulePresetMenuItems.map((item, idx) => (
-                    <button
+                    <InlineButton
                       key={item.id}
                       type="button"
                       role="menuitem"
@@ -1689,7 +1675,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                         {item.title}
                       </div>
                       <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{item.desc}</div>
-                    </button>
+                    </InlineButton>
                   ))}
                 </div>
               ) : null}
@@ -1700,7 +1686,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
               >
                 <div className="max-h-[65vh] space-y-2 overflow-y-auto pr-0.5">
                   {rulePresetMenuItems.map((item) => (
-                    <button
+                    <InlineButton
                       key={item.id}
                       type="button"
                       onClick={() => applyRulePreset(item.id)}
@@ -1715,7 +1701,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                         {item.title}
                       </div>
                       <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{item.desc}</div>
-                    </button>
+                    </InlineButton>
                   ))}
                 </div>
               </BottomSheetDialog>
@@ -1806,7 +1792,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                     onPointerLeave={clearHoldTimer}
                     className="dense-row flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs select-none hover:bg-muted/35"
                   >
-                    <button
+                    <InlineButton
                       type="button"
                       onPointerDown={(e) => {
                         e.stopPropagation();
@@ -1817,7 +1803,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                       className="inline-flex h-7 w-7 shrink-0 touch-none cursor-grab items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
                     >
                       <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
+                    </InlineButton>
 
                     <span className="w-6 shrink-0 mono-num text-[11px] font-semibold text-muted-foreground">
                       #{idx + 1}
@@ -1863,15 +1849,15 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                         checked={rule.enabled}
                         onCheckedChange={(checked) => updateRule(idx, { enabled: checked })}
                       />
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={() => openEditRuleModal(idx)}
                         aria-label={`${tr("action.edit")} ${ruleLabel}`}
                         className="hidden md:inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
                       >
                         <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                      <button
+                      </InlineButton>
+                      <InlineButton
                         type="button"
                         onClick={() => moveRule(idx, -1)}
                         disabled={idx === 0}
@@ -1879,8 +1865,8 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                         className="inline-flex h-7 w-7 max-md:min-h-10 max-md:min-w-10 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted disabled:opacity-40"
                       >
                         <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                      <button
+                      </InlineButton>
+                      <InlineButton
                         type="button"
                         onClick={() => moveRule(idx, 1)}
                         disabled={idx === draft.custom_rules.length - 1}
@@ -1888,15 +1874,15 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                         className="inline-flex h-7 w-7 max-md:min-h-10 max-md:min-w-10 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted disabled:opacity-40"
                       >
                         <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                      <button
+                      </InlineButton>
+                      <InlineButton
                         type="button"
                         onClick={() => removeRule(idx)}
                         aria-label={`${tr("action.delete")} ${ruleLabel}`}
                         className="hidden md:inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                      </InlineButton>
                     </div>
                   </div>
                   </SwipeActionRow>

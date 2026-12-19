@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
+import { Input as PrismInput } from "@crackrammer/prism-design-react";
 import * as React from "react";
 import { X } from "lucide-react";
 
@@ -36,6 +38,11 @@ export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> 
 
 const BASE_INPUT_CLASS =
   "flex min-h-8 w-full rounded-[6px] border border-input bg-background px-2.5 py-1.5 text-[13px] max-md:min-h-[var(--m-input-h)] max-md:text-[13px] ring-offset-background file:border-0 file:bg-transparent file:text-xs file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 transition-[border-color,box-shadow] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] [&::-webkit-search-cancel-button]:hidden [&::-ms-clear]:hidden [&::-ms-reveal]:hidden";
+
+function Field({ size, ...props }: React.ComponentProps<"input">) {
+  // Keep the existing password tab order and a single, app-owned clear action.
+  return <PrismInput {...props} htmlSize={size} visibilityToggle={false} />;
+}
 
 const Input = React.forwardRef<HTMLInputElement, InputProps>(
   (
@@ -134,7 +141,7 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
 
     if (!isClearableEnabled) {
       return (
-        <input
+        <Field
           type={type}
           value={value}
           defaultValue={defaultValue}
@@ -157,7 +164,7 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
 
     return (
       <div className={cn("relative flex items-center", wrapperClass)}>
-        <input
+        <Field
           type={type}
           value={value}
           defaultValue={defaultValue}
@@ -173,7 +180,7 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
           {...props}
         />
         {showClear ? (
-          <button
+          <InlineButton
             type="button"
             tabIndex={-1}
             aria-label={resolvedClearLabel}
@@ -184,7 +191,7 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
             className="keep-icon-size absolute inset-y-0 right-1 z-10 my-auto inline-flex h-6 w-6 min-h-0 min-w-0 max-md:h-7 max-md:w-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          </button>
+          </InlineButton>
         ) : null}
       </div>
     );

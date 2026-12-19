@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Compass } from "lucide-react";
 
@@ -244,7 +245,7 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
   const scrollArrows = (
     <>
       {canScrollLeft ? (
-        <button
+        <InlineButton
           type="button"
           tabIndex={-1}
           aria-label="Scroll left"
@@ -252,10 +253,10 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
           className="keep-icon-size hidden md:inline-flex h-7 w-7 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background/90 text-muted-foreground shadow-xs transition-colors hover:bg-muted hover:text-foreground"
         >
           <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
+        </InlineButton>
       ) : null}
       {canScrollRight ? (
-        <button
+        <InlineButton
           type="button"
           tabIndex={-1}
           aria-label="Scroll right"
@@ -263,7 +264,7 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
           className="keep-icon-size hidden md:inline-flex h-7 w-7 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background/90 text-muted-foreground shadow-xs transition-colors hover:bg-muted hover:text-foreground"
         >
           <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
+        </InlineButton>
       ) : null}
     </>
   );
@@ -272,7 +273,7 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
     return (
       <div className="flex min-w-0 items-center gap-1">
         {canScrollLeft ? (
-          <button
+          <InlineButton
             type="button"
             tabIndex={-1}
             aria-label="Scroll left"
@@ -280,7 +281,7 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
             className="keep-icon-size hidden md:inline-flex h-6 w-6 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background/90 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
+          </InlineButton>
         ) : null}
         <nav
           ref={navRef}
@@ -310,7 +311,7 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
           })}
         </nav>
         {canScrollRight ? (
-          <button
+          <InlineButton
             type="button"
             tabIndex={-1}
             aria-label="Scroll right"
@@ -318,7 +319,7 @@ export function SectionAnchorBar({ ariaLabel, items, embedded = false }: Section
             className="keep-icon-size hidden md:inline-flex h-6 w-6 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background/90 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
+          </InlineButton>
         ) : null}
       </div>
     );

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineTextarea } from "@/components/ui/inline.tsx";
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   Camera,
@@ -313,7 +314,7 @@ export function QrLinkImportModal({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="text-xs font-medium text-muted-foreground">{tr("qr.payloadLabel")}</label>
             <div className="inline-flex items-center rounded-[6px] border border-border bg-muted/40 p-0.5 text-[11px]">
-              <button
+              <InlineButton
                 type="button"
                 onClick={() => setImportKind("nodes")}
                 className={[
@@ -325,8 +326,8 @@ export function QrLinkImportModal({
               >
                 <DownloadCloud className="h-3 w-3" aria-hidden="true" />
                 {tr("qr.modeNodes")}
-              </button>
-              <button
+              </InlineButton>
+              <InlineButton
                 type="button"
                 disabled={!allowSwitch && importKind !== "subscription" && !/^https?:\/\//i.test(payloadText.trim())}
                 onClick={() => setImportKind("subscription")}
@@ -339,10 +340,10 @@ export function QrLinkImportModal({
               >
                 <Rss className="h-3 w-3" aria-hidden="true" />
                 {tr("qr.modeSubscription")}
-              </button>
+              </InlineButton>
             </div>
           </div>
-          <textarea
+          <InlineTextarea
             rows={4}
             value={payloadText}
             onChange={(e) => handleManualChange(e.target.value)}

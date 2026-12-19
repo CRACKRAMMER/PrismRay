@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useState } from "react";
 import { AlertTriangle, CheckCircle2, Info, Loader2, Search, ShieldCheck } from "lucide-react";
 import { api, formatApiError, type DNSDiagnosticsResponse, type SimulationResult } from "../lib/api.ts";
@@ -54,7 +55,7 @@ export function DnsDiagnosticsCard() {
               { id: "sim", label: tr("dnsDiag.tabSim") },
             ] as const
           ).map((item) => (
-            <button
+            <InlineButton
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
@@ -63,7 +64,7 @@ export function DnsDiagnosticsCard() {
               }`}
             >
               {item.label}
-            </button>
+            </InlineButton>
           ))}
         </div>
       </CardHeader>

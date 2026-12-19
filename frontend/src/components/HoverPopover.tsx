@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useLayer } from "@crackrammer/prism-design-react";
 import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 
 let hoverHintFallbackInstalled = false;
@@ -183,12 +184,11 @@ export function HoverPopover({
     return () => pop.removeEventListener("toggle", onToggle);
   }, [positionPopover]);
 
+  // Handle Esc/back as the top layer. Outside clicks still depend on pointer type.
+  useLayer({ open, panel: popRef, modal: true, onDismiss: closePopover });
   useEffect(() => {
     if (!open) return;
     const onReposition = () => positionPopover();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closePopover();
-    };
     const onDocDown = (e: PointerEvent) => {
       const t = e.target as Node | null;
       if (t && (triggerRef.current?.contains(t) || popRef.current?.contains(t))) return;
@@ -201,12 +201,10 @@ export function HoverPopover({
     };
     window.addEventListener("scroll", onReposition, true);
     window.addEventListener("resize", onReposition);
-    window.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointerdown", onDocDown, true);
     return () => {
       window.removeEventListener("scroll", onReposition, true);
       window.removeEventListener("resize", onReposition);
-      window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("pointerdown", onDocDown, true);
     };
   }, [open, positionPopover, closePopover]);

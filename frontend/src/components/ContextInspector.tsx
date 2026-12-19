@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
+import { dialogClosedBy, portalRoot, useDialogLayer } from "./ui/layers.ts";
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
@@ -74,6 +76,7 @@ export function ContextInspector({
   const isMobile = useIsMobile();
   const dlgRef = useRef<HTMLDialogElement | null>(null);
   const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
+  useDialogLayer(open, dlgRef, pointerDownOutsideRef, onClose);
   const headingId = useId();
   const [drawerWidth, setDrawerWidth] = useState<number>(() => loadStoredDrawerWidth());
   const [isResizing, setIsResizing] = useState(false);
@@ -157,7 +160,7 @@ export function ContextInspector({
           : undefined
       }
       aria-labelledby={headingId}
-      {...({ closedby: "any" } as Record<string, string>)}
+      closedby={dialogClosedBy()}
       onCancel={(e) => {
         e.stopPropagation();
         const outsidePt = pointerDownOutsideRef.current;
@@ -247,7 +250,7 @@ export function ContextInspector({
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           {headerActions}
-          <button
+          <InlineButton
             type="button"
             onClick={(e) => {
               e.stopPropagation();
@@ -260,7 +263,7 @@ export function ContextInspector({
             }`}
           >
             <X className={isMobile ? "w-5 h-5" : "w-4 h-4"} />
-          </button>
+          </InlineButton>
         </div>
       </div>
       <div
@@ -275,12 +278,12 @@ export function ContextInspector({
     </dialog>
   );
 
-  return typeof document !== "undefined" ? createPortal(dialogNode, document.body) : dialogNode;
+  return typeof document !== "undefined" ? createPortal(dialogNode, portalRoot()) : dialogNode;
 }
 
 /**
  * Reusable mobile Bottom Sheet dialog for filter/sort pickers & quick-create menus.
- * Portaled to document.body so closing a nested BottomSheetDialog never bubbles to parent dialogs.
+ * Portaled to the theme root so closing a nested BottomSheetDialog never bubbles to parent dialogs.
  */
 export function BottomSheetDialog({
   open,
@@ -296,6 +299,7 @@ export function BottomSheetDialog({
   const { tr } = useAppStore();
   const dlgRef = useRef<HTMLDialogElement | null>(null);
   const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
+  useDialogLayer(open, dlgRef, pointerDownOutsideRef, onClose);
   const headingId = useId();
 
   useEffect(() => {
@@ -321,7 +325,7 @@ export function BottomSheetDialog({
       tabIndex={-1}
       className="bottom-sheet outline-none"
       aria-labelledby={headingId}
-      {...({ closedby: "any" } as Record<string, string>)}
+      closedby={dialogClosedBy()}
       onCancel={(e) => {
         e.stopPropagation();
         const outsidePt = pointerDownOutsideRef.current;
@@ -382,7 +386,7 @@ export function BottomSheetDialog({
       </div>
       <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-card">
         <h3 id={headingId} className="text-[15px] font-semibold truncate">{title}</h3>
-        <button
+        <InlineButton
           type="button"
           onClick={(e) => {
             e.stopPropagation();
@@ -392,11 +396,11 @@ export function BottomSheetDialog({
           className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-[6px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <X className="w-5 h-5" />
-        </button>
+        </InlineButton>
       </div>
       <div className="p-4 overflow-y-auto max-h-[calc(86dvh-4.5rem)] safe-bottom space-y-2">{children}</div>
     </dialog>
   );
 
-  return typeof document !== "undefined" ? createPortal(sheetNode, document.body) : sheetNode;
+  return typeof document !== "undefined" ? createPortal(sheetNode, portalRoot()) : sheetNode;
 }

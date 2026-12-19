@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineTextarea } from "@/components/ui/inline.tsx";
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, Camera, CameraOff, Check, Copy, Download, ImageUp, QrCode, Upload } from "lucide-react";
 import QRCode from "qrcode";
@@ -318,7 +319,7 @@ export function RoutingQrModal({
     >
       <div className="space-y-4 text-xs" onPaste={handlePasteEvent}>
         <div className="grid grid-cols-2 gap-1 rounded-[8px] border border-border bg-muted/40 p-1">
-          <button
+          <InlineButton
             type="button"
             onClick={() => {
               stopCamera();
@@ -332,8 +333,8 @@ export function RoutingQrModal({
           >
             <QrCode className="mr-1.5 inline-block h-3.5 w-3.5" aria-hidden="true" />
             {tr("routing.qrTabExport")}
-          </button>
-          <button
+          </InlineButton>
+          <InlineButton
             type="button"
             onClick={() => setTab("import")}
             className={`rounded-[6px] px-3 py-1.5 font-medium transition-colors ${
@@ -344,7 +345,7 @@ export function RoutingQrModal({
           >
             <Upload className="mr-1.5 inline-block h-3.5 w-3.5" aria-hidden="true" />
             {tr("routing.qrTabImport")}
-          </button>
+          </InlineButton>
         </div>
 
         {tab === "export" ? (
@@ -385,7 +386,7 @@ export function RoutingQrModal({
             </div>
 
             {shareText ? (
-              <textarea
+              <InlineTextarea
                 readOnly
                 value={shareText}
                 rows={3}
@@ -467,7 +468,7 @@ export function RoutingQrModal({
 
             <div className="space-y-1.5">
               <label className="text-muted-foreground">{tr("routing.qrPasteHint")}</label>
-              <textarea
+              <InlineTextarea
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
                 rows={4}

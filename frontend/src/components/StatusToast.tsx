@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, Check, CheckCircle2, Copy, X } from "lucide-react";
 import { useAppStore } from "../store/appStore.ts";
@@ -171,7 +172,7 @@ export function StatusToast() {
             )}
           </div>
 
-          <button
+          <InlineButton
             type="button"
             onClick={(e) => {
               e.stopPropagation();
@@ -181,7 +182,7 @@ export function StatusToast() {
             className="keep-icon-size inline-flex h-6 w-6 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-8 md:w-8 md:rounded-lg"
           >
             <X className="h-3.5 w-3.5 md:h-4 md:w-4" aria-hidden="true" />
-          </button>
+          </InlineButton>
 
           <div
             aria-hidden="true"

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
+import { useLayer } from "@crackrammer/prism-design-react";
 import React, { useEffect, useId, useState } from "react";
 import { ArrowDown, ArrowUp, Pencil, Plus, Route, Trash2, X } from "lucide-react";
 import type {
@@ -77,16 +79,8 @@ export function ListenerRoutingModal({
     setEditingRuleIdx(null);
   }, [open, listener]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !ruleModalOpen) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, ruleModalOpen, onClose]);
+  const panel = React.useRef<HTMLDivElement>(null);
+  useLayer({ panel, open: open && !!listener, modal: true, onDismiss: onClose });
 
   if (!open || !listener) return null;
 
@@ -158,6 +152,7 @@ export function ListenerRoutingModal({
     <>
       <div
         className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+        ref={panel}
         role="dialog"
         aria-modal="true"
         aria-label={tr("settings.listenerPolicyTitle")}
@@ -182,14 +177,14 @@ export function ListenerRoutingModal({
                 {tr("settings.listenerPolicyTitle")} · {listener.name || listener.id} ({listener.protocol}:{listener.port})
               </h3>
             </div>
-            <button
+            <InlineButton
               type="button"
               onClick={onClose}
               aria-label={tr("action.cancel")}
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
             >
               <X className="h-4 w-4" aria-hidden="true" />
-            </button>
+            </InlineButton>
           </div>
 
           <form onSubmit={(e) => void handleSubmit(e)} className="flex min-h-0 flex-1 flex-col">
@@ -395,7 +390,7 @@ export function ListenerRoutingModal({
                                       })
                                     }
                                   />
-                                  <button
+                                  <InlineButton
                                     type="button"
                                     disabled={idx === 0}
                                     onClick={() => moveRule(idx, -1)}
@@ -403,8 +398,8 @@ export function ListenerRoutingModal({
                                     aria-label="Move up"
                                   >
                                     <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
-                                  <button
+                                  </InlineButton>
+                                  <InlineButton
                                     type="button"
                                     disabled={idx === rules.length - 1}
                                     onClick={() => moveRule(idx, 1)}
@@ -412,8 +407,8 @@ export function ListenerRoutingModal({
                                     aria-label="Move down"
                                   >
                                     <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
-                                  <button
+                                  </InlineButton>
+                                  <InlineButton
                                     type="button"
                                     onClick={() => {
                                       setEditingRuleIdx(idx);
@@ -423,8 +418,8 @@ export function ListenerRoutingModal({
                                     aria-label={tr("action.edit")}
                                   >
                                     <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
-                                  <button
+                                  </InlineButton>
+                                  <InlineButton
                                     type="button"
                                     onClick={() =>
                                       setDraft((prev) => ({
@@ -436,7 +431,7 @@ export function ListenerRoutingModal({
                                     aria-label={tr("action.delete")}
                                   >
                                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
+                                  </InlineButton>
                                 </div>
                               </div>
                             ))}

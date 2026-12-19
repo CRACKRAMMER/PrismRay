@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
@@ -40,7 +41,7 @@ import {
   useConnectionsTelemetry,
 } from "../store/appStore.ts";
 import { BottomSheetDialog, ContextInspector, useIsMobile } from "../components/ContextInspector.tsx";
-import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
+import { useLayer } from "@crackrammer/prism-design-react";
 import { TruncateTip } from "../components/HoverPopover.tsx";
 import { SwipeActionRow } from "../components/SwipeActionRow.tsx";
 import { ColumnResizeHandle } from "../components/ColumnResizeHandle.tsx";
@@ -226,28 +227,11 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     }
   }, [connections, paused, isActive]);
 
-  useEffect(() => {
-    if (!colMenuOpen || isMobile) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (colMenuRef.current && !colMenuRef.current.contains(e.target as Node)) {
-        e.preventDefault();
-        e.stopPropagation();
-        swallowNextClickAfterDismiss(e.clientX, e.clientY);
-        setColMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setColMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [colMenuOpen, isMobile]);
+  useLayer({
+    open: colMenuOpen && !isMobile,
+    panel: colMenuRef,
+    onDismiss: () => setColMenuOpen(false),
+  });
 
   const effectiveSnapshot = manualSnapshot ?? connections;
   const activeList = paused ? frozenList : isActive ? effectiveSnapshot.connections || [] : [];
@@ -539,14 +523,14 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     <>
       <div className="mb-2 flex items-center justify-between border-b border-border pb-2 text-xs font-semibold">
         <span>{tr("conns.columns")}</span>
-        <button
+        <InlineButton
           type="button"
           onClick={() => setConnectionColumns(DEFAULT_CONNECTION_COLUMNS)}
           className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
         >
           <RotateCcw className="h-3 w-3" aria-hidden="true" />
           {tr("conns.resetColumns")}
-        </button>
+        </InlineButton>
       </div>
       <div className="max-h-72 space-y-1 overflow-y-auto text-xs">
         {ALL_CONNECTION_COLUMNS.map((colId) => {
@@ -581,7 +565,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
               {tr("connections.title")}
             </h2>
             <div className="inline-flex rounded-[6px] border border-border bg-background p-0.5 text-[11px]" role="tablist">
-              <button
+              <InlineButton
                 type="button"
                 role="tab"
                 aria-selected={viewMode === "active"}
@@ -594,8 +578,8 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
               >
                 <span>{tr("conns.tabActive")}</span>
                 <span className="mono-num opacity-80">({activeList.length})</span>
-              </button>
-              <button
+              </InlineButton>
+              <InlineButton
                 type="button"
                 role="tab"
                 aria-selected={viewMode === "closed"}
@@ -609,7 +593,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                 <History className="h-3 w-3" aria-hidden="true" />
                 <span>{tr("conns.tabClosed")}</span>
                 <span className="mono-num opacity-80">({closedHistory.length})</span>
-              </button>
+              </InlineButton>
             </div>
             {paused && viewMode === "active" ? (
               <span className="badge-radius border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-400">
@@ -810,7 +794,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                           className="sortable-th whitespace-nowrap text-[11px] uppercase tracking-wide"
                           aria-sort={isSorted ? (sortDir === "asc" ? "ascending" : "descending") : undefined}
                         >
-                          <button type="button" onClick={() => toggleSort(sCol)}>
+                          <InlineButton type="button" onClick={() => toggleSort(sCol)}>
                             <span>{label}</span>
                             {isSorted ? (
                               sortDir === "asc" ? (
@@ -821,7 +805,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                             ) : (
                               <ArrowUpDown className="h-3 w-3 shrink-0 opacity-45" aria-hidden="true" />
                             )}
-                          </button>
+                          </InlineButton>
                           <ColumnResizeHandle
                             active={resizingConnCol === colId}
                             title={tr("table.resizeHint")}
@@ -953,14 +937,14 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                             return (
                               <td key={colId} data-label={colLabel} onClick={(e) => e.stopPropagation()}>
                                 {viewMode === "active" ? (
-                                  <button
+                                  <InlineButton
                                     type="button"
                                     onClick={() => void handleCloseOne(item.id)}
                                     aria-label={`${tr("action.close")} ${dest}`}
                                     className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                                   >
                                     <X className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </button>
+                                  </InlineButton>
                                 ) : (
                                   <span className="text-[10px] text-muted-foreground">--</span>
                                 )}

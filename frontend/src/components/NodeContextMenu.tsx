@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CheckSquare, Copy, CopyPlus, Gauge, Pencil, Play, QrCode, Square, Star, Trash2 } from "lucide-react";
 import { type NodeConfig } from "../lib/api.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, useIsMobile } from "./ContextInspector.tsx";
-import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
+import { useLayer } from "@crackrammer/prism-design-react";
+import { portalRoot } from "./ui/layers.ts";
 
 export interface NodeContextMenuState {
   x: number;
@@ -105,31 +107,12 @@ export function NodeContextMenu({
     const firstItem = el?.querySelector<HTMLButtonElement>("button:not(:disabled)");
     firstItem?.focus({ preventScroll: true });
 
-    const onPointerDown = (e: PointerEvent) => {
-      if (el && !el.contains(e.target as Node)) {
-        e.preventDefault();
-        e.stopPropagation();
-        swallowNextClickAfterDismiss(e.clientX, e.clientY);
-        onClose();
-      }
-    };
     const onScrollOrResize = () => onClose();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", onScrollOrResize);
     window.addEventListener("blur", onScrollOrResize);
     const scrollRoot = document.getElementById("prismray-scroll-root");
     scrollRoot?.addEventListener("scroll", onScrollOrResize, { passive: true });
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onScrollOrResize);
       window.removeEventListener("blur", onScrollOrResize);
       scrollRoot?.removeEventListener("scroll", onScrollOrResize);
@@ -142,6 +125,8 @@ export function NodeContextMenu({
       }
     };
   }, [state, isMobile, onClose]);
+
+  useLayer({ open: !!state && !isMobile, panel: menuRef, onDismiss: onClose });
 
   if (!state) return null;
 
@@ -189,7 +174,7 @@ export function NodeContextMenu({
 
   const menuActions = (
     <>
-      <button
+      <InlineButton
         type="button"
         {...itemRoleProps}
         onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -198,9 +183,9 @@ export function NodeContextMenu({
       >
         <Play className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-primary" aria-hidden="true" />
         <span className="flex-1 truncate">{isActive ? tr("ctx.disconnect") : tr("action.connect")}</span>
-      </button>
+      </InlineButton>
 
-      <button
+      <InlineButton
         type="button"
         {...itemRoleProps}
         disabled={probing}
@@ -210,10 +195,10 @@ export function NodeContextMenu({
       >
         <Gauge className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="flex-1 truncate">{tr("ctx.probeSingle")}</span>
-      </button>
+      </InlineButton>
 
       {selectedCount > 1 ? (
-        <button
+        <InlineButton
           type="button"
           {...itemRoleProps}
           onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -222,12 +207,12 @@ export function NodeContextMenu({
         >
           <Gauge className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-primary" aria-hidden="true" />
           <span className="flex-1 truncate">{tr("proxies.probeSelected", { count: selectedCount })}</span>
-        </button>
+        </InlineButton>
       ) : null}
 
       <hr className="my-1 border-border" />
 
-      <button
+      <InlineButton
         type="button"
         {...itemRoleProps}
         onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -240,9 +225,9 @@ export function NodeContextMenu({
           <Square className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         )}
         <span className="flex-1 truncate">{isSelected ? tr("ctx.deselectNode") : tr("ctx.selectNode")}</span>
-      </button>
+      </InlineButton>
 
-      <button
+      <InlineButton
         type="button"
         {...itemRoleProps}
         onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -255,9 +240,9 @@ export function NodeContextMenu({
           aria-hidden="true"
         />
         <span className="flex-1 truncate">{node.favorite ? tr("ctx.favoriteRemove") : tr("ctx.favoriteAdd")}</span>
-      </button>
+      </InlineButton>
 
-      <button
+      <InlineButton
         type="button"
         {...itemRoleProps}
         onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -266,9 +251,9 @@ export function NodeContextMenu({
       >
         <Pencil className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="flex-1 truncate">{tr("ctx.editNode")}</span>
-      </button>
+      </InlineButton>
 
-      <button
+      <InlineButton
         type="button"
         {...itemRoleProps}
         onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -277,10 +262,10 @@ export function NodeContextMenu({
       >
         <QrCode className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="flex-1 truncate">{tr("ctx.shareQr")}</span>
-      </button>
+      </InlineButton>
 
       {onCopyUri ? (
-        <button
+        <InlineButton
           type="button"
           {...itemRoleProps}
           onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -289,11 +274,11 @@ export function NodeContextMenu({
         >
           <Copy className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="flex-1 truncate">{tr("ctx.copyUri")}</span>
-        </button>
+        </InlineButton>
       ) : null}
 
       {onCloneNode ? (
-        <button
+        <InlineButton
           type="button"
           {...itemRoleProps}
           onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -302,12 +287,12 @@ export function NodeContextMenu({
         >
           <CopyPlus className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="flex-1 truncate">{tr("ctx.cloneNode")}</span>
-        </button>
+        </InlineButton>
       ) : null}
 
       <hr className="my-1 border-border" />
 
-      <button
+      <InlineButton
         type="button"
         {...itemRoleProps}
         onPointerMove={(e) => focusHoverItem(e.currentTarget)}
@@ -316,7 +301,7 @@ export function NodeContextMenu({
       >
         <Trash2 className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0" aria-hidden="true" />
         <span className="flex-1 truncate">{tr("action.delete")}</span>
-      </button>
+      </InlineButton>
     </>
   );
 
@@ -360,6 +345,6 @@ export function NodeContextMenu({
       <hr className="my-1 border-border" />
       {menuActions}
     </div>,
-    document.body,
+    portalRoot(),
   );
 }

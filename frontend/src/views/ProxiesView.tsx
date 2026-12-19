@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineInput } from "@/components/ui/inline.tsx";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -1303,7 +1304,7 @@ export function ProxiesView() {
     const connectTip = isActive ? tr("action.disconnect") : tr("action.connect");
     return (
       <div className={`flex flex-nowrap items-center gap-0.5 ${compact ? "justify-start" : "justify-end"}`}>
-        <button
+        <InlineButton
           type="button"
           onClick={() => void toggleConnect(isActive ? undefined : { nodeId: n.id })}
           title={connectTip}
@@ -1320,10 +1321,10 @@ export function ProxiesView() {
           ) : (
             <Play className="h-3.5 w-3.5" aria-hidden="true" />
           )}
-        </button>
+        </InlineButton>
 
         {compact ? (
-          <button
+          <InlineButton
             type="button"
             onClick={() => void handleToggleFavorite(n)}
             title={tr("proxies.tabFavorites")}
@@ -1334,10 +1335,10 @@ export function ProxiesView() {
             ].join(" ")}
           >
             <Star className="h-3.5 w-3.5" fill={n.favorite ? "currentColor" : "none"} aria-hidden="true" />
-          </button>
+          </InlineButton>
         ) : null}
 
-        <button
+        <InlineButton
           type="button"
           onClick={() => void handleProbeSingle(n.id)}
           disabled={probingNodeIds.has(n.id)}
@@ -1346,9 +1347,9 @@ export function ProxiesView() {
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-muted hover:text-foreground disabled:opacity-50"
         >
           <Gauge className={`h-3.5 w-3.5 ${probingNodeIds.has(n.id) ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
-        </button>
+        </InlineButton>
 
-        <button
+        <InlineButton
           type="button"
           onClick={() => openNodeInspector(n)}
           title={tr("action.edit")}
@@ -1356,9 +1357,9 @@ export function ProxiesView() {
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-muted hover:text-foreground"
         >
           <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
+        </InlineButton>
 
-        <button
+        <InlineButton
           type="button"
           onClick={() => void handleOpenQR(n)}
           title={tr("proxies.qrTitle")}
@@ -1366,9 +1367,9 @@ export function ProxiesView() {
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-muted hover:text-foreground"
         >
           <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
+        </InlineButton>
 
-        <button
+        <InlineButton
           type="button"
           onClick={() => void handleDeleteNode(n.id)}
           title={tr("action.delete")}
@@ -1376,7 +1377,7 @@ export function ProxiesView() {
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-destructive/15 hover:text-destructive"
         >
           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
+        </InlineButton>
       </div>
     );
   };
@@ -1431,7 +1432,7 @@ export function ProxiesView() {
         className="sortable-th whitespace-nowrap"
         aria-sort={isSorted ? (sortDir === "asc" ? "ascending" : "descending") : undefined}
       >
-        <button type="button" onClick={() => handleSortFieldChange(col)}>
+        <InlineButton type="button" onClick={() => handleSortFieldChange(col)}>
           <span>{label}</span>
           {isSorted ? (
             sortDir === "asc" ? (
@@ -1442,7 +1443,7 @@ export function ProxiesView() {
           ) : (
             <ArrowUpDown className="h-3.5 w-3.5 shrink-0 opacity-45" aria-hidden="true" />
           )}
-        </button>
+        </InlineButton>
         <ColumnResizeHandle
           active={resizingNodeCol === widthKey}
           title={tr("table.resizeHint")}
@@ -1520,7 +1521,7 @@ export function ProxiesView() {
                     <div className="flex h-7 items-center justify-between gap-2">
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         {groupSortBy === "manual" && displayedGroups.length > 1 ? (
-                          <button
+                          <InlineButton
                             type="button"
                             onPointerDown={() => {
                               groupOrderOverrideRef.current = displayedGroups.map((item) => item.id);
@@ -1532,7 +1533,7 @@ export function ProxiesView() {
                             className="drag-handle inline-flex h-6 w-6 shrink-0 cursor-grab items-center justify-center rounded-[4px] text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing max-md:min-h-10 max-md:min-w-10"
                           >
                             <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
+                          </InlineButton>
                         ) : null}
                         <span className="min-w-0 truncate text-[13px] font-semibold leading-none text-foreground" title={g.name}>
                           {g.name}
@@ -1541,7 +1542,7 @@ export function ProxiesView() {
                       <div className="flex shrink-0 flex-nowrap items-center gap-0.5">
                         {groupSortBy === "manual" && displayedGroups.length > 1 ? (
                           <>
-                            <button
+                            <InlineButton
                               type="button"
                               disabled={idx === 0}
                               onClick={() => moveGroupOrder(idx, -1)}
@@ -1550,8 +1551,8 @@ export function ProxiesView() {
                               className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30"
                             >
                               <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                            <button
+                            </InlineButton>
+                            <InlineButton
                               type="button"
                               disabled={idx === displayedGroups.length - 1}
                               onClick={() => moveGroupOrder(idx, 1)}
@@ -1560,10 +1561,10 @@ export function ProxiesView() {
                               className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30"
                             >
                               <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
+                            </InlineButton>
                           </>
                         ) : null}
-                        <button
+                        <InlineButton
                           type="button"
                           disabled={probingGroupIds.has(g.id)}
                           onClick={() => void handleProbeGroup(g)}
@@ -1572,12 +1573,12 @@ export function ProxiesView() {
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-muted hover:text-foreground disabled:opacity-50"
                         >
                           <Gauge className={`h-3.5 w-3.5 ${probingGroupIds.has(g.id) ? "animate-spin text-primary" : ""}`} aria-hidden="true" />
-                        </button>
+                        </InlineButton>
                         {(() => {
                           const groupActive = isProxyRunning && status?.active_group_id === g.id;
                           const tip = groupActive ? tr("action.disconnect") : tr("action.connect");
                           return (
-                            <button
+                            <InlineButton
                               type="button"
                               onClick={() => void toggleConnect(groupActive ? undefined : { groupId: g.id })}
                               title={tip}
@@ -1594,10 +1595,10 @@ export function ProxiesView() {
                               ) : (
                                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
                               )}
-                            </button>
+                            </InlineButton>
                           );
                         })()}
-                        <button
+                        <InlineButton
                           type="button"
                           onClick={() => openEditGroupForm(g)}
                           title={tr("proxies.editGroup")}
@@ -1605,8 +1606,8 @@ export function ProxiesView() {
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-muted hover:text-foreground"
                         >
                           <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
+                        </InlineButton>
+                        <InlineButton
                           type="button"
                           onClick={() => void handleDeleteGroup(g.id)}
                           title={tr("action.delete")}
@@ -1614,7 +1615,7 @@ export function ProxiesView() {
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-destructive/15 hover:text-destructive"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
+                        </InlineButton>
                       </div>
                     </div>
 
@@ -1626,14 +1627,14 @@ export function ProxiesView() {
                           <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-400">
                             {tr("proxies.manualPinnedBadge")}
                           </span>
-                          <button
+                          <InlineButton
                             type="button"
                             onClick={() => void handleSelectGroupNode(g.id, "", true)}
                             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-primary/35 bg-primary/10 px-2 py-0.5 text-[10px] font-medium leading-none text-primary transition-colors hover:bg-primary/20"
                           >
                             <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
                             <span>{tr("proxies.restoreAutoBtn")}</span>
-                          </button>
+                          </InlineButton>
                         </>
                       ) : null}
                       {g.priority_rule ? (
@@ -1763,7 +1764,7 @@ export function ProxiesView() {
                               !isManualSelected &&
                               liveNodeId === nid;
                             return (
-                              <button
+                              <InlineButton
                                 key={nid}
                                 type="button"
                                 onClick={() => void handleSelectGroupNode(g.id, nid)}
@@ -1795,7 +1796,7 @@ export function ProxiesView() {
                                     {formatSpeedMbps(node.down_speed_mbps)}
                                   </span>
                                 ) : null}
-                              </button>
+                              </InlineButton>
                             );
                           })}
                         </div>
@@ -1836,14 +1837,14 @@ export function ProxiesView() {
                   {tab.tagName ? <Tag className="h-3 w-3 shrink-0" aria-hidden="true" /> : null}
                   <span>{tab.tagName ? `#${tab.label}` : tab.label}</span>
                   <span className="mono-num text-[10px] opacity-75">({tab.count})</span>
-                  <button
+                  <InlineButton
                     type="button"
                     aria-label={`${tr("action.delete")} ${tab.label}`}
                     onClick={() => setSelectedTabIds((prev) => prev.filter((id) => id !== tab.id))}
                     className="rounded-full p-0.5 text-primary/70 hover:bg-primary/15 hover:text-primary"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                  </InlineButton>
                 </span>
               );
             })}
@@ -1913,19 +1914,19 @@ export function ProxiesView() {
               <option value="protocol">{tr("proxies.sortProtocol")}</option>
             </Select>
             {sortField !== "default" ? (
-              <button
+              <InlineButton
                 type="button"
                 onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
                 aria-label="Toggle sort order"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-[6px] border border-border bg-background text-muted-foreground hover:text-foreground"
               >
                 {sortDir === "asc" ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />}
-              </button>
+              </InlineButton>
             ) : null}
           </div>
 
           <div className="hidden md:inline-flex shrink-0 rounded-[6px] border border-border bg-background p-0.5" role="group" aria-label={tr("settings.nodeViewMode")}>
-            <button
+            <InlineButton
               type="button"
               aria-pressed={nodeViewMode === "grid"}
               aria-label={tr("proxies.viewGrid")}
@@ -1937,8 +1938,8 @@ export function ProxiesView() {
               ].join(" ")}
             >
               <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-            <button
+            </InlineButton>
+            <InlineButton
               type="button"
               aria-pressed={nodeViewMode === "list"}
               aria-label={tr("proxies.viewList")}
@@ -1950,7 +1951,7 @@ export function ProxiesView() {
               ].join(" ")}
             >
               <List className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
+            </InlineButton>
           </div>
 
           <label
@@ -1959,7 +1960,7 @@ export function ProxiesView() {
           >
             <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
             <span className="whitespace-nowrap">{tr("proxies.highLatencyThreshold")} ≥</span>
-            <input
+            <InlineInput
               type="number"
               min={100}
               max={10000}
@@ -2547,7 +2548,7 @@ export function ProxiesView() {
                         </div>
                       </div>
 
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={() => void handleToggleFavorite(n)}
                         aria-label={tr("proxies.tabFavorites")}
@@ -2557,7 +2558,7 @@ export function ProxiesView() {
                         ].join(" ")}
                       >
                         <Star className="h-3.5 w-3.5" fill={n.favorite ? "currentColor" : "none"} aria-hidden="true" />
-                      </button>
+                      </InlineButton>
                     </div>
 
                     {/* Lower Tier (Unified single line): Hover/Press-Hold 真连接 Telemetry + Source | Icon Actions */}

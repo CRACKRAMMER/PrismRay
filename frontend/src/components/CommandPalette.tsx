@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton, InlineInput } from "@/components/ui/inline.tsx";
+import { dialogClosedBy, useDialogLayer } from "./ui/layers.ts";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -62,6 +64,7 @@ export function CommandPalette() {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
+  useDialogLayer(commandPaletteOpen, dialogRef, pointerDownOutsideRef, () => setCommandPaletteOpen(false));
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -408,7 +411,7 @@ export function CommandPalette() {
     <dialog
       ref={dialogRef}
       className="command-palette-dialog text-popover-foreground"
-      {...({ closedby: "any" } as Record<string, string>)}
+      closedby={dialogClosedBy()}
       onClose={(e) => {
         if (e.target !== dialogRef.current) return;
         const outsidePt = pointerDownOutsideRef.current;
@@ -467,7 +470,7 @@ export function CommandPalette() {
       <div onKeyDown={handleKeyDown} className="flex flex-col max-h-[min(70dvh,540px)]">
         <div className="flex items-center gap-2.5 border-b border-border px-3.5 py-2.5">
           <Search className="w-4 h-4 shrink-0 text-muted-foreground" />
-          <input
+          <InlineInput
             ref={inputRef}
             type="text"
             value={query}
@@ -480,7 +483,7 @@ export function CommandPalette() {
             className="w-full bg-transparent text-[13px] max-md:text-[15px] text-foreground placeholder:text-muted-foreground focus:outline-none min-h-8 max-md:min-h-10"
           />
           {query ? (
-            <button
+            <InlineButton
               type="button"
               tabIndex={-1}
               onPointerDown={(e) => e.preventDefault()}
@@ -494,16 +497,16 @@ export function CommandPalette() {
               className="keep-icon-size inline-flex h-6 w-6 min-h-0 min-w-0 max-md:h-7 max-md:w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
               <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            </button>
+            </InlineButton>
           ) : (
-            <button
+            <InlineButton
               type="button"
               onClick={() => setCommandPaletteOpen(false)}
               aria-label={tr("action.close")}
               className="keep-icon-size inline-flex sm:hidden h-7 w-7 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
               <X className="h-4 w-4 shrink-0" aria-hidden="true" />
-            </button>
+            </InlineButton>
           )}
           <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[11px] mono-num rounded-[4px] border border-border bg-muted text-muted-foreground">
             ESC
@@ -523,7 +526,7 @@ export function CommandPalette() {
                   const Icon = entry.icon;
                   const isFocused = index === activeIdx;
                   return (
-                    <button
+                    <InlineButton
                       key={entry.id}
                       ref={(el) => {
                         itemRefs.current[index] = el;
@@ -549,7 +552,7 @@ export function CommandPalette() {
                       {entry.meta && (
                         <span className="text-[11px] mono-num text-muted-foreground shrink-0">{entry.meta}</span>
                       )}
-                    </button>
+                    </InlineButton>
                   );
                 })}
               </div>

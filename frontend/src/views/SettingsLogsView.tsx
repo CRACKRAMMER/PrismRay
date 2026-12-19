@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
@@ -484,17 +485,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     };
   }, [isActive, pendingAnchor, consumePendingAnchor, tproxyDraft, settingsDraft]);
-
-  useEffect(() => {
-    if (!compiledConfigModal.open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setCompiledConfigModal((m) => ({ ...m, open: false }));
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [compiledConfigModal.open]);
 
   const showDebugFilter = useMemo(
     () =>
@@ -1602,7 +1592,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     { id: "system", label: tr("settings.themeSystem", { current: currentThemeWord }) },
                   ] as const
                 ).map((opt) => (
-                  <button
+                  <InlineButton
                     key={opt.id}
                     type="button"
                     aria-pressed={themeMode === opt.id}
@@ -1615,7 +1605,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     ].join(" ")}
                   >
                     {opt.label}
-                  </button>
+                  </InlineButton>
                 ))}
               </div>
 
@@ -1651,7 +1641,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 ).map((opt) => {
                   const selected = (appearance.uiDensity || "compact") === opt.id;
                   return (
-                    <button
+                    <InlineButton
                       key={opt.id}
                       type="button"
                       aria-pressed={selected}
@@ -1664,7 +1654,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       ].join(" ")}
                     >
                       {opt.label}
-                    </button>
+                    </InlineButton>
                   );
                 })}
               </div>
@@ -1691,7 +1681,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   const swatchColor = preset.hex || (resolvedTheme === "dark" ? "#5e6ad2" : "#4f46e5");
                   const label = locale === "zh-CN" ? preset.labelZh : preset.labelEn;
                   return (
-                    <button
+                    <InlineButton
                       key={preset.id}
                       type="button"
                       aria-pressed={selected}
@@ -1710,7 +1700,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         aria-hidden="true"
                       />
                       <span>{label}</span>
-                    </button>
+                    </InlineButton>
                   );
                 })}
 
@@ -1769,7 +1759,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   const label = locale === "zh-CN" ? preset.labelZh : preset.labelEn;
                   const previewGrad = resolvedTheme === "dark" ? preset.darkGradient : preset.lightGradient;
                   return (
-                    <button
+                    <InlineButton
                       key={preset.id}
                       type="button"
                       aria-pressed={selected}
@@ -1787,11 +1777,11 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         aria-hidden="true"
                       />
                       <span>{label}</span>
-                    </button>
+                    </InlineButton>
                   );
                 })}
                 {wallpaperPreview ? (
-                  <button
+                  <InlineButton
                     type="button"
                     aria-pressed={appearance.bgPreset === "custom"}
                     onClick={() => updateAppearance({ bgPreset: "custom" })}
@@ -1808,7 +1798,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       aria-hidden="true"
                     />
                     <span>{tr("settings.bgCustomImage")}</span>
-                  </button>
+                  </InlineButton>
                 ) : null}
               </div>
 
@@ -1883,7 +1873,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     { id: "list", label: tr("proxies.viewList") },
                   ] as const
                 ).map((opt) => (
-                  <button
+                  <InlineButton
                     key={opt.id}
                     type="button"
                     aria-pressed={nodeViewMode === opt.id}
@@ -1896,7 +1886,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     ].join(" ")}
                   >
                     {opt.label}
-                  </button>
+                  </InlineButton>
                 ))}
               </div>
             </div>
@@ -2058,7 +2048,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   ).map((opt) => {
                     const selected = (gpuStatus?.configured_mode || "auto") === opt.id;
                     return (
-                      <button
+                      <InlineButton
                         key={opt.id}
                         type="button"
                         disabled={!gpuStatus || savingGpu}
@@ -2072,7 +2062,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         ].join(" ")}
                       >
                         {opt.label}
-                      </button>
+                      </InlineButton>
                     );
                   })}
                 </div>
@@ -2103,7 +2093,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 {ALL_CONNECTION_COLUMNS.map((colId) => {
                   const active = connectionColumns.includes(colId);
                   return (
-                    <button
+                    <InlineButton
                       key={colId}
                       type="button"
                       aria-pressed={active}
@@ -2116,7 +2106,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       ].join(" ")}
                     >
                       {tr(CONN_COL_LABELS[colId])}
-                    </button>
+                    </InlineButton>
                   );
                 })}
               </div>
@@ -2405,7 +2395,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         ).map((opt) => {
                           const selected = currentMode === opt.id;
                           return (
-                            <button
+                            <InlineButton
                               key={opt.id}
                               type="button"
                               role="radio"
@@ -2442,7 +2432,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                               <span className="text-[11px] leading-snug text-muted-foreground">
                                 {opt.desc}
                               </span>
-                            </button>
+                            </InlineButton>
                           );
                         })}
                       </div>
@@ -2650,7 +2640,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[11px] font-medium text-foreground">{tr("settings.tproxyCidrPreview")}</span>
                             {hasStart || hasEnd ? (
-                              <button
+                              <InlineButton
                                 type="button"
                                 onClick={() =>
                                   setTproxyDraft((prev) =>
@@ -2660,7 +2650,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                                 className="text-[11px] font-medium text-primary hover:underline"
                               >
                                 {tr("settings.tproxyClearBypass")}
-                              </button>
+                              </InlineButton>
                             ) : null}
                           </div>
                           <div className="flex flex-wrap gap-1.5">
@@ -3114,14 +3104,14 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       <Route className="h-3.5 w-3.5" aria-hidden="true" />
                       {tr("settings.listenerPolicyBtn")}
                     </Button>
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => void handleDeleteListener(l.id)}
                       aria-label={`${tr("action.delete")} ${l.name}`}
                       className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                     >
                       <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    </button>
+                    </InlineButton>
                   </div>
                 </div>
               );
@@ -3490,7 +3480,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     <span className={`whitespace-nowrap ${rs.synced ? "text-primary" : "text-amber-500"}`}>
                       {rs.synced ? formatBytes(rs.size_bytes) : tr("settings.notSynced")}
                     </span>
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => void handleDeleteCustomRuleSet(rs.id)}
                       aria-label={`${tr("action.delete")} ${rs.tag}`}
@@ -3498,7 +3488,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                     >
                       <Trash2 className="h-3 w-3" aria-hidden="true" />
-                    </button>
+                    </InlineButton>
                   </div>
                 </div>
                 <div className="truncate font-mono text-[11px] text-muted-foreground">
@@ -4795,14 +4785,14 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 <Copy className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
                 {tr("action.copy")}
               </Button>
-              <button
+              <InlineButton
                 type="button"
                 aria-label={tr("action.close")}
                 onClick={() => setCompiledConfigModal((m) => ({ ...m, open: false }))}
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
-              </button>
+              </InlineButton>
             </div>
           </div>
           <div className="scrollable-surface flex-1 overflow-auto bg-muted/40 p-4">

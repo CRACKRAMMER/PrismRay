@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { InlineButton, InlineInput } from "@/components/ui/inline.tsx";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Search, X } from "lucide-react";
 import { type GroupConfig, type NodeConfig, type SubscriptionRecord } from "../lib/api.ts";
@@ -13,7 +14,8 @@ import {
 } from "../lib/helpers.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, useIsMobile } from "./ContextInspector.tsx";
-import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
+import { useSelection } from "@crackrammer/prism-design-react";
+import { usePickerLayer } from "./ui/layers.ts";
 
 export type ListenerExitValue =
   | { kind: "default" }
@@ -50,6 +52,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
   const isMobile = useIsMobile();
 
   const [open, setOpen] = useState(false);
+  const listId = useId();
   const [search, setSearch] = useState("");
   const [tabId, setTabId] = useState("all");
   const [menuPos, setMenuPos] = useState<{
@@ -59,7 +62,6 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
     maxHeight: number;
   }>({ top: 0, left: 0, width: 380, maxHeight: 420 });
 
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -97,8 +99,6 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
     return props.value.kind === "nodes" ? props.value.nodeIds : [];
   }, [props]);
 
-  const selectedSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
-
   const updateViewportPlacement = useCallback(() => {
     if (typeof window === "undefined" || !triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
@@ -121,78 +121,24 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
     setMenuPos({ top, left, width, maxHeight });
   }, []);
 
-  useLayoutEffect(() => {
-    if (!open || isMobile) return;
-    updateViewportPlacement();
-    const raf = window.requestAnimationFrame(() => updateViewportPlacement());
-    return () => window.cancelAnimationFrame(raf);
-  }, [open, isMobile, updateViewportPlacement]);
+  const host = usePickerLayer(
+    open,
+    isMobile,
+    triggerRef,
+    popoverRef,
+    () => setOpen(false),
+    updateViewportPlacement,
+  );
 
+  // A resize remounts the search field. Keep editing without opening the
+  // virtual keyboard when a sheet is first opened on a phone.
+  const wasOpen = useRef(false);
   useEffect(() => {
-    if (!open || isMobile) return;
-    const el = popoverRef.current;
-    updateViewportPlacement();
-
-    const canPopover =
-      el !== null &&
-      typeof HTMLElement !== "undefined" &&
-      "showPopover" in HTMLElement.prototype &&
-      typeof (el as HTMLElement & { showPopover?: () => void }).showPopover === "function";
-    if (canPopover && el) {
-      try {
-        (el as HTMLElement & { showPopover: () => void }).showPopover();
-      } catch {
-        // Ignore if already open or unsupported in current engine.
-      }
-    }
-
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (containerRef.current?.contains(target)) return;
-      if (popoverRef.current?.contains(target)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      swallowNextClickAfterDismiss(e.clientX, e.clientY);
-      setOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    const onResizeOrScroll = (e?: Event) => {
-      const target = e?.target as Node | null;
-      if (target && popoverRef.current?.contains(target)) return;
-      updateViewportPlacement();
-    };
-
-    window.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
-      if (canPopover && el) {
-        try {
-          (el as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
-        } catch {
-          // Ignore close races.
-        }
-      }
-    };
-  }, [open, isMobile, updateViewportPlacement]);
-
-  useEffect(() => {
-    if (open && !isMobile) {
-      const id = window.setTimeout(() => searchInputRef.current?.focus({ preventScroll: true }), 10);
-      return () => window.clearTimeout(id);
-    }
+    const focus = open && (!isMobile || wasOpen.current);
+    wasOpen.current = open;
+    if (!focus) return;
+    const frame = requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(frame);
   }, [open, isMobile]);
 
   const commitNodeIds = (nextIds: string[]) => {
@@ -207,24 +153,21 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
     }
   };
 
-  const toggleNode = (nodeId: string) => {
-    const next = selectedSet.has(nodeId)
-      ? selectedNodeIds.filter((id) => id !== nodeId)
-      : [...selectedNodeIds, nodeId];
-    commitNodeIds(next);
-  };
-
+  const options = useMemo(
+    () => filteredNodes.map((node) => ({ value: node.id, label: node.user_alias || node.name })),
+    [filteredNodes],
+  );
+  const selection = useSelection({ options, multiple: true, value: selectedNodeIds, onChange: commitNodeIds });
   const handleSelectFiltered = () => {
-    const merged = [...selectedNodeIds];
-    const seen = new Set(merged);
-    for (const n of filteredNodes) {
-      if (!seen.has(n.id)) {
-        seen.add(n.id);
-        merged.push(n.id);
-      }
-    }
-    commitNodeIds(merged);
+    const batch = selection.batch();
+    // “Select filtered” is additive, including on repeated clicks.
+    if (!batch.checked) batch.onChange();
   };
+  const [navigating, setNavigating] = useState(false);
+  const activeId = navigating && selection.active ? listId + "-" + selection.active.value : undefined;
+  useEffect(() => {
+    if (open && activeId) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" });
+  }, [activeId, open, isMobile]);
 
   const handleClear = () => {
     if (props.mode === "nodes") {
@@ -279,7 +222,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
       {props.mode === "listener-exit" ? (
         <div className="space-y-1.5 border-b border-border pb-2.5">
           <div className="grid grid-cols-2 gap-1.5">
-            <button
+            <InlineButton
               type="button"
               onClick={() => {
                 props.onChange({ kind: "default" });
@@ -292,8 +235,8 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
               }`}
             >
               {tr("settings.targetDefaultProxy")}
-            </button>
-            <button
+            </InlineButton>
+            <InlineButton
               type="button"
               onClick={() => {
                 props.onChange({ kind: "direct" });
@@ -306,7 +249,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
               }`}
             >
               {tr("settings.targetDirect")}
-            </button>
+            </InlineButton>
           </div>
           {props.groups.length > 0 ? (
             <div className="space-y-1">
@@ -315,7 +258,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
                 {props.groups.map((g) => {
                   const active = props.value.kind === "group" && props.value.groupId === g.id;
                   return (
-                    <button
+                    <InlineButton
                       key={g.id}
                       type="button"
                       onClick={() => {
@@ -330,7 +273,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
                     >
                       <span>{g.name}</span>
                       <span className="font-mono text-[10px] text-muted-foreground">({g.strategy})</span>
-                    </button>
+                    </InlineButton>
                   );
                 })}
               </div>
@@ -347,16 +290,34 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
       {/* Search bar */}
       <div className="flex h-8 items-center gap-2 rounded-[6px] border border-input bg-card px-2.5 focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-1 max-md:h-11">
         <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <input
+        <InlineInput
           ref={searchInputRef}
           type="text"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          role="combobox"
+          aria-expanded="true"
+          aria-controls={listId}
+          aria-activedescendant={activeId}
+          aria-label={tr("proxies.searchPlaceholder")}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setNavigating(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              if (selection.active && !e.repeat) selection.toggle(selection.active.value);
+            } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              selection.navigate(e);
+              if (e.defaultPrevented) setNavigating(true);
+            }
+          }}
           placeholder={tr("proxies.searchPlaceholder")}
           className="h-full min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none max-md:text-[15px]"
         />
         {search ? (
-          <button
+          <InlineButton
             type="button"
             tabIndex={-1}
             onPointerDown={(e) => e.preventDefault()}
@@ -369,7 +330,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
             className="keep-icon-size inline-flex h-6 w-6 min-h-0 min-w-0 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          </button>
+          </InlineButton>
         ) : null}
       </div>
 
@@ -378,7 +339,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
         {tabs.map((tab) => {
           const active = effectiveTabId === tab.id;
           return (
-            <button
+            <InlineButton
               key={tab.id}
               type="button"
               role="tab"
@@ -392,7 +353,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
             >
               <span>{tab.label}</span>
               <span className="mono-num text-[10px] opacity-75">({tab.count})</span>
-            </button>
+            </InlineButton>
           );
         })}
       </div>
@@ -400,20 +361,20 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
       {/* Bulk actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div className="flex items-center gap-1.5">
-          <button
+          <InlineButton
             type="button"
             onClick={handleSelectFiltered}
             className="rounded-[4px] border border-border bg-background px-2 py-0.5 font-medium text-foreground hover:bg-muted max-md:min-h-9"
           >
             {tr("proxies.filterAllSelected")} ({filteredNodes.length})
-          </button>
-          <button
+          </InlineButton>
+          <InlineButton
             type="button"
             onClick={handleClear}
             className="rounded-[4px] border border-border bg-background px-2 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground max-md:min-h-9"
           >
             {tr("proxies.clearSelectedNodes")}
-          </button>
+          </InlineButton>
         </div>
         <span className="mono-num rounded-[4px] bg-muted px-1.5 py-0.5 font-semibold text-foreground">
           {tr("proxies.selectedNodesCount", { count: selectedNodeIds.length })}
@@ -421,24 +382,25 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
       </div>
 
       {/* Node checklist */}
-      <div className="max-h-60 overflow-y-auto rounded-[6px] border border-border bg-background divide-y divide-border/60">
+      <div id={listId} role="listbox" aria-multiselectable="true" aria-label={label || tr("proxies.nodeTags")} className="max-h-60 overflow-y-auto rounded-[6px] border border-border bg-background divide-y divide-border/60">
         {filteredNodes.length === 0 ? (
           <div className="px-3 py-4 text-center text-xs text-muted-foreground">
             {tr("proxies.noNodes")}
           </div>
         ) : (
           filteredNodes.map((n) => {
-            const checked = selectedSet.has(n.id);
+            const checked = selection.checked.has(n.id);
             const displayName = n.user_alias || n.name;
             const health = getNodeHealthStyles(getNodeHealthState(n.latency, highLatencyMs));
             return (
-              <button
+              <InlineButton
                 key={n.id}
                 type="button"
                 role="option"
                 aria-selected={checked}
-                onClick={() => toggleNode(n.id)}
-                className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors max-md:min-h-12 ${
+                id={listId + "-" + n.id}
+                onClick={() => selection.toggle(n.id)}
+                className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors max-md:min-h-12 ${navigating && selection.active?.value === n.id ? "ring-2 ring-inset ring-ring" : ""} ${
                   checked ? "bg-accent/70 text-foreground" : "text-foreground hover:bg-muted/70"
                 }`}
               >
@@ -464,7 +426,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
                     {formatLatency(n.latency)}
                   </span>
                 </span>
-              </button>
+              </InlineButton>
             );
           })
         )}
@@ -473,9 +435,9 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
   );
 
   return (
-    <div ref={containerRef} className={`relative ${className || ""}`}>
+    <div className={`relative ${className || ""}`}>
       {label ? <span className="mb-1 block text-xs font-medium text-muted-foreground">{label}</span> : null}
-      <button
+      <InlineButton
         ref={triggerRef}
         id={triggerId}
         type="button"
@@ -483,6 +445,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
         aria-expanded={open}
         onClick={() => {
           if (!open) {
+            setNavigating(false);
             if (!isMobile) updateViewportPlacement();
             setOpen(true);
           } else {
@@ -511,9 +474,9 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
             aria-hidden="true"
           />
         </span>
-      </button>
+      </InlineButton>
 
-      {open && !isMobile && typeof document !== "undefined"
+      {host
         ? createPortal(
             <div
               ref={popoverRef}
@@ -539,7 +502,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
                 {panelBody}
               </div>
             </div>,
-            triggerRef.current?.closest("dialog") ?? document.body,
+            host,
           )
         : null}
 
@@ -554,7 +517,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
         >
           {panelBody}
           <div className="pt-2 border-t border-border">
-            <button
+            <InlineButton
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
@@ -565,7 +528,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
               {locale === "zh-CN"
                 ? `完成选择${selectedNodeIds.length > 0 ? `（已选 ${selectedNodeIds.length} 个）` : ""}`
                 : `Done${selectedNodeIds.length > 0 ? ` (${selectedNodeIds.length} selected)` : ""}`}
-            </button>
+            </InlineButton>
           </div>
         </BottomSheetDialog>
       ) : null}

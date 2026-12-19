@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import { Smartphone } from "lucide-react";
 import { useAppStore } from "../store/appStore.ts";
 import { AndroidAppPicker } from "./AndroidAppPicker.tsx";
@@ -58,7 +59,7 @@ export function PerAppProxyCard({
           ).map((item) => {
             const active = normalizedMode === item.id;
             return (
-              <button
+              <InlineButton
                 key={item.id}
                 type="button"
                 aria-pressed={active}
@@ -71,7 +72,7 @@ export function PerAppProxyCard({
                 ].join(" ")}
               >
                 {item.label}
-              </button>
+              </InlineButton>
             );
           })}
         </div>

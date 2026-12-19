@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+
+/* Keep the existing app tokens and Tailwind utilities authoritative throughout the app. */
+@layer pd.override {
+  .prismray-ui {
+    --pd-accent: var(--primary);
+    --pd-on-accent: var(--primary-foreground);
+    --pd-text: var(--foreground);
+    --pd-surface: var(--background);
+    --pd-border: var(--input);
+    --pd-muted: var(--muted-foreground);
+    --pd-radius: 6px;
+    display: contents;
+    color-scheme: inherit;
+    font: inherit;
+    color: inherit;
+    accent-color: inherit;
+  }
+
+  .prismray-ui [data-slot="card"] {
+    padding: 0;
+    overflow-wrap: inherit;
+  }
+
+  .prismray-ui [data-slot="button"]:where(:not([data-ray-inline])) {
+    filter: none;
+  }
+
+  /* The app only enables hover backgrounds on devices with hover input. */
+  .prismray-ui [data-slot="button"]:where(:not([data-ray-inline]))[data-variant="text"] {
+    background: transparent;
+    color: inherit;
+  }
+
+  .prismray-ui [data-slot="input"]:where(:not([data-ray-inline])) {
+    line-height: inherit;
+    color: inherit;
+  }
+
+  .prismray-ui [data-slot="slider"]:where(:not([data-ray-inline])) {
+    vertical-align: baseline;
+  }
+
+  .prismray-ui [data-slot="switch"]:disabled {
+    opacity: 1;
+  }
+
+  .prismray-ui [data-slot="switch"]::before {
+    content: none;
+  }
+
+  .prismray-ui .prism-checkbox::before {
+    border: none;
+    border-radius: 0;
+    box-sizing: border-box;
+  }
+}
+
+/* Revert only the component layer for slots styled by the host. Keep the
+   browser defaults, Tailwind preflight, app utilities and inherited tokens. */
+@layer pd.component {
+  .prismray-ui button[data-slot="button"][data-variant][data-size] {
+    line-height: revert-layer;
+    padding: revert-layer;
+    gap: revert-layer;
+    border: revert-layer;
+    cursor: revert-layer;
+  }
+
+  .prismray-ui [data-pd-component][data-pd-kind][data-ray-inline][data-slot],
+  .prismray-ui [data-pd-component][data-pd-kind][data-ray-inline][data-slot]::before {
+    all: revert-layer;
+  }
+}

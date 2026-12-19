@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -731,7 +732,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                         ? tr("routing.modeGlobalShort")
                         : tr("routing.modeDirectShort");
                   return (
-                    <button
+                    <InlineButton
                       key={m}
                       type="button"
                       disabled={busy}
@@ -751,7 +752,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       ].join(" ")}
                     >
                       {shortLabel}
-                    </button>
+                    </InlineButton>
                   );
                 })}
               </div>
@@ -889,13 +890,13 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                           ? tr("overview.desktopTproxyTitle")
                           : tr("overview.tproxyTitle")}
                       </CardTitle>
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={() => navigateTo("settings", "settings-tproxy")}
                         className="text-[11px] font-medium text-primary hover:underline"
                       >
                         {tr("overview.tproxyConfigure")}
-                      </button>
+                      </InlineButton>
                     </div>
                     <CardDescription className="truncate text-xs tabular-nums">
                       {routerTProxyStatus?.backend_type === "linux-desktop"
@@ -986,7 +987,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       {engineOpts.map((opt) => {
                         const selected = activeMode === opt.id;
                         return (
-                          <button
+                          <InlineButton
                             key={opt.id}
                             type="button"
                             role="radio"
@@ -1002,7 +1003,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                             ].join(" ")}
                           >
                             {opt.label}
-                          </button>
+                          </InlineButton>
                         );
                       })}
                     </div>
@@ -1032,15 +1033,15 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     </span>
                   ) : null}
                   {status?.default_interface_fallback ? (
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => navigateTo("settings", "settings-tproxy")}
                       className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
                     >
                       NIC {status.effective_default_interface || "auto"} · {tr("overview.nicFallbackBadge")}
-                    </button>
+                    </InlineButton>
                   ) : status?.effective_default_interface || status?.default_interface ? (
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => navigateTo("settings", "settings-tproxy")}
                       className={`badge-radius border px-1.5 py-0.5 font-mono ${
@@ -1051,15 +1052,15 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     >
                       NIC {status.effective_default_interface || status.default_interface}
                       {status.default_interface_auto_pinned ? " · Auto" : ""}
-                    </button>
+                    </InlineButton>
                   ) : status?.multi_nic_detected ? (
-                    <button
+                    <InlineButton
                       type="button"
                       onClick={() => navigateTo("settings", "settings-tproxy")}
                       className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
                     >
                       {tr("overview.multiNicBadge")} ({status.primary_default_interface || "auto"})
-                    </button>
+                    </InlineButton>
                   ) : null}
                   {routerTProxyStatus.hwnat_present ? (
                     <span
@@ -1140,7 +1141,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                   {(["system", "gvisor", "mixed"] as const).map((stk) => {
                     const selected = (tunState?.stack || "mixed") === stk;
                     return (
-                      <button
+                      <InlineButton
                         key={stk}
                         type="button"
                         role="radio"
@@ -1155,7 +1156,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                         ].join(" ")}
                       >
                         {stk === "gvisor" ? "gVisor" : stk}
-                      </button>
+                      </InlineButton>
                     );
                   })}
                 </div>
@@ -1213,15 +1214,15 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                 status?.multi_nic_detected ? (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                     {status?.default_interface_fallback ? (
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={() => navigateTo("settings", "settings-security")}
                         className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
                       >
                         NIC {status.effective_default_interface || "auto"} · {tr("overview.nicFallbackBadge")}
-                      </button>
+                      </InlineButton>
                     ) : status?.effective_default_interface ? (
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={() => navigateTo("settings", "settings-security")}
                         className={`badge-radius border px-1.5 py-0.5 font-mono ${
@@ -1232,15 +1233,15 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       >
                         NIC {status.effective_default_interface}
                         {status.default_interface_auto_pinned ? " · Auto" : ""}
-                      </button>
+                      </InlineButton>
                     ) : (
-                      <button
+                      <InlineButton
                         type="button"
                         onClick={() => navigateTo("settings", "settings-security")}
                         className="badge-radius border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
                       >
                         {tr("overview.multiNicBadge")} ({status?.primary_default_interface || "auto"})
-                      </button>
+                      </InlineButton>
                     )}
                   </div>
                 ) : null}
@@ -1418,13 +1419,13 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                           {tr("overview.featureUnsupported")}
                         </span>
                       ) : (
-                        <button
+                        <InlineButton
                           type="button"
                           onClick={() => navigateTo("routing", "routing-tailscale")}
                           className="text-[11px] font-medium text-primary hover:underline"
                         >
                           {tr("overview.tailscaleConfigure")}
-                        </button>
+                        </InlineButton>
                       )}
                     </div>
                     <CardDescription
@@ -1500,7 +1501,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                           <CardTitle className="text-sm font-semibold sm:text-base">
-                            <button
+                            <InlineButton
                               type="button"
                               aria-expanded={tsPeersExpanded}
                               onClick={toggleTsPeersExpanded}
@@ -1508,7 +1509,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                             >
                               <Network className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
                               <span>{tr("overview.tailscalePeersTitle")}</span>
-                            </button>
+                            </InlineButton>
                           </CardTitle>
                           {(tsStatus?.peers_total ?? 0) > 0 ? (
                             <span className="badge-radius inline-flex items-center gap-1.5 border border-border bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
@@ -1529,7 +1530,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                             </span>
                           )}
                           {tsStatus?.ipv4 ? (
-                            <button
+                            <InlineButton
                               type="button"
                               onClick={() => void copyText(tsStatus.ipv4 || "")}
                               title={tr("toast.clickToCopy")}
@@ -1537,7 +1538,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                             >
                               <span className="truncate font-medium">{tsStatus.ipv4}</span>
                               <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                            </button>
+                            </InlineButton>
                           ) : null}
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
@@ -1601,7 +1602,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                                 <span className="min-w-0 truncate font-medium text-foreground">{tsStatus.hostname}</span>
                               ) : null}
                               {tsStatus.ipv4 ? (
-                                <button
+                                <InlineButton
                                   type="button"
                                   onClick={() => void copyText(tsStatus.ipv4 || "")}
                                   title={tr("toast.clickToCopy")}
@@ -1609,10 +1610,10 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                                 >
                                   <strong className="truncate">{tsStatus.ipv4}</strong>
                                   <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                                </button>
+                                </InlineButton>
                               ) : null}
                               {tsStatus.dns_name ? (
-                                <button
+                                <InlineButton
                                   type="button"
                                   onClick={() => void copyText(tsStatus.dns_name || "")}
                                   title={`${tsStatus.dns_name} (${tr("toast.clickToCopy")})`}
@@ -1620,7 +1621,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                                 >
                                   <span className="min-w-0 flex-1 truncate text-left">{tsStatus.dns_name}</span>
                                   <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                                </button>
+                                </InlineButton>
                               ) : null}
                             </div>
                           ) : null}
@@ -1672,7 +1673,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                               {peer.online ? tr("overview.tailscalePeerOnline") : tr("overview.tailscalePeerOffline")}
                             </span>
                             {ip ? (
-                              <button
+                              <InlineButton
                                 type="button"
                                 onClick={() => void copyText(ip)}
                                 title={tr("toast.clickToCopy")}
@@ -1680,22 +1681,22 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                               >
                                 <span className="truncate">{ip}</span>
                                 <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                              </button>
+                              </InlineButton>
                             ) : null}
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             {peer.online && ip && tsStatus?.control_available ? (
-                              <button
+                              <InlineButton
                                 type="button"
                                 disabled={peerPings[ip]?.busy}
                                 onClick={() => void handlePingTailscalePeer(ip)}
                                 className="shrink-0 rounded border border-border bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground hover:border-primary/50 hover:text-primary disabled:opacity-50"
                               >
                                 {peerPings[ip]?.busy ? "…" : tr("tailscale.pingBtn")}
-                              </button>
+                              </InlineButton>
                             ) : null}
                             {peer.stable_id && (peer.exit_node_option || peer.exit_node) && tsStatus?.control_available ? (
-                              <button
+                              <InlineButton
                                 type="button"
                                 disabled={exitNodeBusyId === peer.stable_id}
                                 onClick={() => void handleQuickTogglePeerExitNode(peer)}
@@ -1711,10 +1712,10 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                                   : peer.exit_node
                                     ? tr("tailscale.clearExitNodeShort")
                                     : tr("tailscale.useExitNodeShort")}
-                              </button>
+                              </InlineButton>
                             ) : null}
                             {peer.online && peer.stable_id && tsStatus?.can_share_files && tsStatus?.control_available ? (
-                              <button
+                              <InlineButton
                                 type="button"
                                 disabled={taildropBusyId === peer.stable_id}
                                 onClick={() => handleOpenPeerTaildrop(peer.stable_id!)}
@@ -1723,7 +1724,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                               >
                                 <Send className="h-2.5 w-2.5" aria-hidden="true" />
                                 {taildropBusyId === peer.stable_id ? "…" : tr("tailscale.sendShort")}
-                              </button>
+                              </InlineButton>
                             ) : null}
                           </div>
                         </div>
@@ -1792,7 +1793,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     { id: "30d", label: tr("overview.traffic30d") },
                   ] as const
                 ).map((opt) => (
-                  <button
+                  <InlineButton
                     key={opt.id}
                     type="button"
                     onClick={() => setTrafficRange(opt.id)}
@@ -1804,7 +1805,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     ].join(" ")}
                   >
                     {opt.label}
-                  </button>
+                  </InlineButton>
                 ))}
               </div>
               <div className="inline-flex items-center rounded-[8px] border border-border bg-muted/40 p-0.5 text-xs">
@@ -1815,7 +1816,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     { id: "direct", label: tr("overview.trafficFilterDirect") },
                   ] as const
                 ).map((opt) => (
-                  <button
+                  <InlineButton
                     key={opt.id}
                     type="button"
                     onClick={() => setTrafficFilter(opt.id)}
@@ -1827,7 +1828,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     ].join(" ")}
                   >
                     {opt.label}
-                  </button>
+                  </InlineButton>
                 ))}
               </div>
               {trafficRange !== "live" ? (

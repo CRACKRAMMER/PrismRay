@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { dialogClosedBy, useDialogLayer } from "./layers.ts";
 import React, { useEffect, useRef } from "react";
 import { cn } from "../../lib/utils.ts";
 import {
@@ -32,6 +33,7 @@ export function ModalDialog({
 }: ModalDialogProps) {
   const dlgRef = useRef<HTMLDialogElement | null>(null);
   const pointerDownOutsideRef = useRef<ClientPoint | null>(null);
+  useDialogLayer(open, dlgRef, pointerDownOutsideRef, onClose);
 
   useEffect(() => {
     const dlg = dlgRef.current;
@@ -54,7 +56,7 @@ export function ModalDialog({
       tabIndex={-1}
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
-      {...({ closedby: "any" } as Record<string, string>)}
+      closedby={dialogClosedBy()}
       onCancel={(e) => {
         e.preventDefault();
         e.stopPropagation();

@@ -30,17 +30,18 @@ export function SudoPasswordModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const passwordId = React.useId();
 
   useEffect(() => {
-    if (open) {
-      setPassword("");
-      setError("");
-      const timer = setTimeout(() => inputRef.current?.focus(), 40);
-      return () => clearTimeout(timer);
-    }
     setPassword("");
     setError("");
+    if (open) inputRef.current?.focus({ preventScroll: true });
   }, [open]);
+
+  // The disabled field loses focus during submission. Restore it only after a rejection.
+  React.useLayoutEffect(() => {
+    if (open && error && !submitting) inputRef.current?.focus({ preventScroll: true });
+  }, [open, error, submitting]);
 
   const handleClose = () => {
     if (submitting) return;
@@ -114,11 +115,11 @@ export function SudoPasswordModal({
         </div>
 
         <div className="space-y-1.5">
-          <label htmlFor="prismray-sudo-password" className="text-xs font-medium text-foreground">
+          <label htmlFor={passwordId} className="text-xs font-medium text-foreground">
             {tr("sudoModal.passwordLabel")}
           </label>
           <Input
-            id="prismray-sudo-password"
+            id={passwordId}
             ref={inputRef}
             type="password"
             autoComplete="current-password"

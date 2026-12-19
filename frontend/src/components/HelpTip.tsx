@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { CircleAlert } from "lucide-react";
+import { useLayer } from "@crackrammer/prism-design-react";
 import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 
 let hintFallbackInstalled = false;
@@ -175,12 +177,11 @@ export function HelpTip({
     return () => pop.removeEventListener("toggle", onToggle);
   }, [positionPopover]);
 
+  // Handle Esc/back as the top layer. Outside clicks still depend on pointer type.
+  useLayer({ open, panel: popRef, modal: true, onDismiss: closePopover });
   useEffect(() => {
     if (!open) return;
     const onScrollOrResize = () => positionPopover();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closePopover();
-    };
     const onDocPointerDown = (e: PointerEvent) => {
       const t = e.target as Node | null;
       if (t && (triggerRef.current?.contains(t) || popRef.current?.contains(t))) return;
@@ -193,12 +194,10 @@ export function HelpTip({
     };
     window.addEventListener("scroll", onScrollOrResize, true);
     window.addEventListener("resize", onScrollOrResize);
-    window.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointerdown", onDocPointerDown, true);
     return () => {
       window.removeEventListener("scroll", onScrollOrResize, true);
       window.removeEventListener("resize", onScrollOrResize);
-      window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("pointerdown", onDocPointerDown, true);
     };
   }, [open, positionPopover, closePopover]);
@@ -214,7 +213,7 @@ export function HelpTip({
 
   return (
     <span className={`inline-flex items-center align-middle ${className}`}>
-      <button
+      <InlineButton
         ref={triggerRef}
         type="button"
         aria-label={ariaLabel}
@@ -241,7 +240,7 @@ export function HelpTip({
         className={`helptip-trigger inline-flex h-[18px] w-[18px] min-h-0 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${toneClass}`}
       >
         <CircleAlert className="h-[14px] w-[14px]" aria-hidden="true" />
-      </button>
+      </InlineButton>
       <div
         ref={popRef}
         id={tipId}

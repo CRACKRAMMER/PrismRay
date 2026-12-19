@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { Button as PrismButton } from "@crackrammer/prism-design-react"
 import * as React from "react"
 import { Slot } from "@radix-ui/react-slot"
 import { cva, type VariantProps } from "class-variance-authority"
@@ -33,20 +36,33 @@ const buttonVariants = cva(
     }
 )
 
+const variants = {
+  default: { preset: "primary" },
+  destructive: { preset: "danger" },
+  outline: { preset: "secondary" },
+  secondary: { variant: "filled" },
+  ghost: { variant: "text" },
+  link: { variant: "link" },
+} as const;
+
 export interface ButtonProps
-    extends React.ButtonHTMLAttributes<HTMLButtonElement>,
+    extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "color">,
     VariantProps<typeof buttonVariants> {
     asChild?: boolean
 }
 
 const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
     ({ className, variant, size, asChild = false, ...props }, ref) => {
-        const Comp = asChild ? Slot : "button"
+        const classes = cn(buttonVariants({ variant, size, className }))
+        if (asChild) return <Slot ref={ref} className={classes} {...props} />
         return (
-            <Comp
-                className={cn(buttonVariants({ variant, size, className }))}
-                ref={ref}
+            <PrismButton
                 {...props}
+                ref={ref}
+                {...variants[variant ?? "default"]}
+                size={size === "sm" ? "small" : size === "lg" ? "large" : "medium"}
+                effect="none"
+                className={classes}
             />
         )
     }

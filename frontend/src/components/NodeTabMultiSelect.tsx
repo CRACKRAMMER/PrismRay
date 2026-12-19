@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { InlineButton } from "@/components/ui/inline.tsx";
+import { useCallback, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Lock, Minus, Pencil, Plus, Tag, Trash2, X } from "lucide-react";
 import { type NodeFilterTab } from "../lib/helpers.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, useIsMobile } from "./ContextInspector.tsx";
-import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
+import { useSelection } from "@crackrammer/prism-design-react";
+import { usePickerLayer } from "./ui/layers.ts";
 import { Button } from "./ui/button.tsx";
 import { Input } from "./ui/input.tsx";
 
@@ -60,8 +62,8 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
     maxHeight: 420,
   });
 
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const triggerGroupRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
 
   const updateViewportPlacement = useCallback(() => {
@@ -86,84 +88,38 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
     setMenuPos({ top, left, width, maxHeight });
   }, []);
 
-  useEffect(() => {
-    if (!open || isMobile) return;
-    const el = popoverRef.current;
-    updateViewportPlacement();
+  const host = usePickerLayer(
+    open,
+    isMobile,
+    triggerRef,
+    popoverRef,
+    (reason) => {
+      // Outside dismisses the menu without discarding an unfinished rename.
+      if (renamingTag !== null && reason !== "outside") setRenamingTag(null);
+      else setOpen(false);
+    },
+    updateViewportPlacement,
+    triggerGroupRef,
+  );
 
-    const canPopover =
-      el !== null &&
-      typeof HTMLElement !== "undefined" &&
-      "showPopover" in HTMLElement.prototype &&
-      typeof (el as HTMLElement & { showPopover?: () => void }).showPopover === "function";
-    if (canPopover && el) {
-      try {
-        (el as HTMLElement & { showPopover: () => void }).showPopover();
-      } catch {
-        // Ignore if already open or unsupported in current engine.
-      }
-    }
-
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (containerRef.current?.contains(target)) return;
-      if (popoverRef.current?.contains(target)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      swallowNextClickAfterDismiss(e.clientX, e.clientY);
-      setOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    const onResizeOrScroll = (e?: Event) => {
-      const target = e?.target as Node | null;
-      if (target && popoverRef.current?.contains(target)) return;
-      updateViewportPlacement();
-    };
-
-    window.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
-      if (canPopover && el) {
-        try {
-          (el as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
-        } catch {
-          // Ignore close races.
-        }
-      }
-    };
-  }, [open, isMobile, updateViewportPlacement]);
-
-  const filterSelectedSet = useMemo(() => {
-    if (props.mode !== "filter") return new Set<string>();
-    return new Set(props.selectedTabIds.filter((id) => id && id !== "all"));
-  }, [props]);
-
+  // Locked subscription sources never enter the editable tag set.
+  const selection = useSelection({
+    multiple: true,
+    options: props.mode === "filter"
+      ? props.tabs.map((tab) => ({ value: tab.id, label: tab.label, group: tab.kind }))
+      : props.customTags.map((tag) => ({ value: tag, label: tag, disabled: props.busy })),
+    value: props.mode === "filter"
+      ? props.selectedTabIds.filter((id) => id && id !== "all")
+      : props.customTags.filter((tag) => props.tagStates[tag] === "all"),
+    onChange: (next) => {
+      if (props.mode === "filter") props.onChangeTabIds(next);
+    },
+  });
+  const selected = selection.checked;
   const handleToggleFilterTab = (tabId: string) => {
     if (props.mode !== "filter") return;
-    if (tabId === "all") {
-      props.onChangeTabIds([]);
-      return;
-    }
-    const next = new Set(filterSelectedSet);
-    if (next.has(tabId)) {
-      next.delete(tabId);
-    } else {
-      next.add(tabId);
-    }
-    props.onChangeTabIds(Array.from(next));
+    if (tabId === "all") props.onChangeTabIds([]);
+    else selection.toggle(tabId);
   };
 
   const handleCreateSubmit = async () => {
@@ -190,10 +146,10 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
   const renderTriggerLabel = () => {
     if (props.mode === "filter") {
       const allTab = props.tabs.find((t) => t.id === "all");
-      if (filterSelectedSet.size === 0) {
+      if (selected.size === 0) {
         return `${allTab?.label || tr("proxies.tabAll")} (${allTab?.count ?? 0})`;
       }
-      const chosen = props.tabs.filter((t) => filterSelectedSet.has(t.id));
+      const chosen = props.tabs.filter((t) => selected.has(t.id));
       if (chosen.length === 1) {
         const only = chosen[0];
         return `${only.tagName ? `#${only.label}` : only.label} (${only.count})`;
@@ -228,7 +184,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
 
     const renderCheckRow = (tab: NodeFilterTab) => {
       const isAll = tab.id === "all";
-      const checked = isAll ? filterSelectedSet.size === 0 : filterSelectedSet.has(tab.id);
+      const checked = isAll ? selected.size === 0 : selected.has(tab.id);
       const isCustom = Boolean(tab.deletable && tab.tagName);
 
       if (isCustom && renamingTag === tab.tagName) {
@@ -239,7 +195,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
               value={renameDraft}
               onChange={(e) => setRenameDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
                   void handleCommitRename(tab.tagName!);
                 } else if (e.key === "Escape") {
@@ -259,13 +215,13 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
             >
               {tr("action.save")}
             </Button>
-            <button
+            <InlineButton
               type="button"
               onClick={() => setRenamingTag(null)}
               className="rounded p-1 text-muted-foreground hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
+            </InlineButton>
           </div>
         );
       }
@@ -277,7 +233,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
             checked ? "bg-accent/70 text-foreground" : "text-foreground hover:bg-muted/70"
           }`}
         >
-          <button
+          <InlineButton
             type="button"
             role="option"
             aria-selected={checked}
@@ -295,7 +251,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
             <span className="truncate font-medium">
               {tab.tagName ? `#${tab.label}` : tab.label}
             </span>
-          </button>
+          </InlineButton>
           <div className="flex shrink-0 items-center gap-1">
             <span className="mono-num rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
               {tab.count}
@@ -310,7 +266,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
             ) : isCustom ? (
               <>
                 {props.onRenameTab ? (
-                  <button
+                  <InlineButton
                     type="button"
                     disabled={props.busy}
                     onClick={() => {
@@ -322,10 +278,10 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
                     className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
                   >
                     <Pencil className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                  </InlineButton>
                 ) : null}
                 {props.onDeleteTab ? (
-                  <button
+                  <InlineButton
                     type="button"
                     disabled={props.busy}
                     onClick={() => void props.onDeleteTab?.(tab.tagName!)}
@@ -334,7 +290,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
                     className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                   >
                     <Trash2 className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                  </InlineButton>
                 ) : null}
               </>
             ) : null}
@@ -347,14 +303,14 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
       <div className="space-y-2.5 text-xs">
         <div className="flex items-center justify-between gap-2 text-[11px]">
           <span className="text-muted-foreground">{tr("proxies.tabFilterPlaceholder")}</span>
-          {filterSelectedSet.size > 0 ? (
-            <button
+          {selected.size > 0 ? (
+            <InlineButton
               type="button"
               onClick={() => props.onChangeTabIds([])}
               className="rounded border border-border px-1.5 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
             >
               {tr("proxies.clearSelectedNodes")}
-            </button>
+            </InlineButton>
           ) : null}
         </div>
 
@@ -406,7 +362,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
               value={newTagName}
               onChange={(e) => setNewTagName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
                   void handleCreateSubmit();
                 }
@@ -482,14 +438,14 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
               <div className="overflow-hidden rounded-[6px] border border-border bg-background divide-y divide-border/60">
                 {props.customTags.map((tag) => {
                   const state = props.tagStates[tag] || "none";
-                  const isAll = state === "all";
+                  const isAll = selection.checked.has(tag);
                   const isSome = state === "some";
                   return (
-                    <button
+                    <InlineButton
                       key={tag}
                       type="button"
-                      role="option"
-                      aria-selected={isAll}
+                      role="checkbox"
+                      aria-checked={isSome ? "mixed" : isAll}
                       disabled={props.busy}
                       onClick={() => void props.onToggleTag(tag, !isAll)}
                       className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors max-md:min-h-11 disabled:opacity-50 ${
@@ -513,7 +469,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
                         </span>
                         <span className="truncate font-medium">#{tag}</span>
                       </span>
-                    </button>
+                    </InlineButton>
                   );
                 })}
               </div>
@@ -529,7 +485,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
               value={newTagName}
               onChange={(e) => setNewTagName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
                   void handleCreateSubmit();
                 }
@@ -556,15 +512,15 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
   const isDisabled = props.mode === "assign" && Boolean(props.disabled);
   const badgeCount =
     props.mode === "filter"
-      ? filterSelectedSet.size
+      ? selected.size
       : props.customTags.filter((tag) => props.tagStates[tag] === "all").length + props.lockedSources.length;
 
-  const showInlineFilterClear = props.mode === "filter" && filterSelectedSet.size > 0;
+  const showInlineFilterClear = props.mode === "filter" && selected.size > 0;
 
   return (
-    <div ref={containerRef} className={`relative ${props.className || ""}`}>
-      <div className="relative flex w-full items-center">
-        <button
+    <div className={`relative ${props.className || ""}`}>
+      <div ref={triggerGroupRef} className="relative flex w-full items-center">
+        <InlineButton
           ref={triggerRef}
           type="button"
           disabled={isDisabled}
@@ -590,9 +546,9 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
               aria-hidden="true"
             />
           </span>
-        </button>
+        </InlineButton>
         {showInlineFilterClear ? (
-          <button
+          <InlineButton
             type="button"
             aria-label={tr("proxies.clearSelectedNodes")}
             onPointerDown={(e) => e.stopPropagation()}
@@ -603,11 +559,11 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
             className="keep-icon-size absolute inset-y-0 right-1 z-10 my-auto inline-flex h-6 w-6 min-h-0 min-w-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <X className="h-3 w-3 shrink-0" aria-hidden="true" />
-          </button>
+          </InlineButton>
         ) : null}
       </div>
 
-      {open && !isMobile && typeof document !== "undefined"
+      {host
         ? createPortal(
             <div
               ref={popoverRef}
@@ -628,7 +584,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
             >
               {panelBody}
             </div>,
-            triggerRef.current?.closest("dialog") ?? document.body,
+            host,
           )
         : null}
 
@@ -640,7 +596,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
         >
           {panelBody}
           <div className="border-t border-border pt-2">
-            <button
+            <InlineButton
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
@@ -649,7 +605,7 @@ export function NodeTabMultiSelect(props: NodeTabMultiSelectProps) {
               className="w-full min-h-11 rounded-[8px] bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90"
             >
               {locale === "zh-CN" ? "完成" : "Done"}
-            </button>
+            </InlineButton>
           </div>
         </BottomSheetDialog>
       ) : null}

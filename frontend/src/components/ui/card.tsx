@@ -1,17 +1,19 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { Card as PrismCard } from "@crackrammer/prism-design-react"
 import * as React from "react"
 
 import { cn } from "@/lib/utils"
+
+const cardClassName = "prism-card rounded-[10px] border border-border bg-card text-card-foreground"
 
 const Card = React.forwardRef<
     HTMLDivElement,
     React.HTMLAttributes<HTMLDivElement>
 >(({ className, ...props }, ref) => (
-    <div
+    <PrismCard
         ref={ref}
-        className={cn(
-            "prism-card rounded-[10px] border border-border bg-card text-card-foreground",
-            className
-        )}
+        className={cn(cardClassName, className)}
         {...props}
     />
 ))
