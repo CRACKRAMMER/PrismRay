@@ -1,6 +1,6 @@
 pkgbase = prismray-server-git
 	pkgdesc = Dual-core headless proxy manager (Rust control plane + sing-box + Xray) with a Web UI and subscriptions
-	pkgver = 2.0.0.r0.g0000000
+	pkgver = 2.0.1.r0.g0000000
 	pkgrel = 1
 	url = https://github.com/CRACKRAMMER/PrismRay
 	arch = x86_64
@@ -15,7 +15,7 @@ pkgbase = prismray-server-git
 	depends = ca-certificates
 	optdepends = xray: on-demand XHTTP / VLESS encryption coprocessor
 	optdepends = systemd: optional user service
-	provides = prismray-server=2.0.0.r0.g0000000
+	provides = prismray-server=2.0.1.r0.g0000000
 	conflicts = prismray-server
 	conflicts = prismray-server-bin
 	options = !lto

@@ -1,6 +1,6 @@
 pkgbase = prismray-git
 	pkgdesc = Dual-core desktop proxy client (Rust control plane + sing-box + Xray) with TUN, Clash API and subscriptions
-	pkgver = 2.0.0.r0.g0000000
+	pkgver = 2.0.1.r0.g0000000
 	pkgrel = 1
 	url = https://github.com/CRACKRAMMER/PrismRay
 	arch = x86_64
@@ -22,7 +22,7 @@ pkgbase = prismray-git
 	optdepends = xray: on-demand XHTTP / VLESS encryption coprocessor (auto-downloaded if omitted)
 	optdepends = fprintd: optional fingerprint unlock
 	optdepends = polkit: system authentication fallback for biometric unlock and privileged TUN
-	provides = prismray=2.0.0.r0.g0000000
+	provides = prismray=2.0.1.r0.g0000000
 	conflicts = prismray
 	conflicts = prismray-bin
 	options = !lto

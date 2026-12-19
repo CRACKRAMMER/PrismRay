@@ -4,6 +4,14 @@ PrismRay 的所有重要变更均记录于此文件。
 
 > For the English changelog, see [CHANGELOG.md](CHANGELOG.md).
 
+## [2.0.1] - 2026-12-19
+
+- 桌面端、Android 和 Web 控制台的共用控件迁移至 PrismDesign 1.0.0，沿用原有主题、布局密度和输入框清空操作。
+- 在节点编辑器中，关闭选择面板会保留表单草稿并将焦点移回触发按钮。Android 系统返回键优先关闭最上层面板。
+- 修复节点密码输入框与标签的关联，并在提权请求失败后将焦点移回密码框。
+- 无桌面安装包包含更新后的 Web 控制台。OpenWrt 用户可参考[部署脚本](scripts/deploy-openwrt.sh)。
+- 已知问题：Linux AppImage 首次启动时可能提示后台仍在启动。等待片刻后点击“重新连接”即可。
+
 ## [2.0.0] - 2026-12-17
 
 - **Rust 控制面迁移（`prismray-core` + `prismray-server`）**：将控制面由 Go 迁移为 Rust 实现（`crates/prismray-core` 核心库与 `crates/prismray-server` 无桌面服务程序）；数据面继续保留统一的 Go `sing-box 1.14.4` 封装（`backend/singbox-android`）、按需启停的 `Xray-core v26+` 协处理器与 Android C `libhev-socks5-tunnel.so`。

@@ -1,6 +1,6 @@
-# v2.0.0 功能与验证范围
+# v2.0.1 功能与验证范围
 
-本版本（`v2.0.0`）采用 **纯 Rust 控制面（`prismray-core` / `prismray-server`）+ sing-box 1.14+ 主数据面 + Xray-core v26+ 按需协处理器** 架构，统一覆盖无桌面 Web、OpenWrt 路由器、Tauri v2 桌面端（Linux / Windows / macOS）与 Android 客户端。
+本版本（`v2.0.1`）采用 **纯 Rust 控制面（`prismray-core` / `prismray-server`）+ sing-box 1.14+ 主数据面 + Xray-core v26+ 按需协处理器** 架构，统一覆盖无桌面 Web、OpenWrt 路由器、Tauri v2 桌面端（Linux / Windows / macOS）与 Android 客户端。
 
 ## 核心功能矩阵
 

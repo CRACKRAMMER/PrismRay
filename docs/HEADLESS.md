@@ -1,10 +1,10 @@
-# 无桌面 Linux / Web 模式 (v2.0.0)
+# 无桌面 Linux / Web 模式 (v2.0.1)
 
 Web 服务默认监听 **http://127.0.0.1:2178**。静态 musl Rust 控制面（`prismray-server`）同时提供 REST/WebSocket API 与生产前端静态资源；运行时不需要 Tauri、GTK、显示服务器、浏览器或 Node.js。
 
 ## 便携包构建与运行
 
-从 GitHub Releases 下载 `prismray-v2.0.0-headless-linux-x64.tar.gz`（或 `linux-arm64`），或在安装 Rust（`stable`）、Node.js 22+、Go 1.26+（用于构建自定义 `sing-box`）、`zig` 与 `cargo-zigbuild` 的环境自行打包：
+从 GitHub Releases 下载 `prismray-headless-linux-x64.tar.gz`（或 `linux-arm64`），或在安装 Rust（`stable`）、Node.js 22+、Go 1.26+（用于构建自定义 `sing-box`）、`zig` 与 `cargo-zigbuild` 的环境自行打包：
 
 ```sh
 python3 scripts/build_headless.py

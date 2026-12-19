@@ -1,4 +1,4 @@
-# 使用 GitHub Actions 构建 Release (v2.0.0)
+# 使用 GitHub Actions 构建 Release (v2.0.1)
 
 工作流：
 - `.github/workflows/build.yml`（`Build desktop packages and draft release`）：跨平台原生安装包与草稿 Release
@@ -23,7 +23,7 @@
   - 仅在 GitHub Release **正式发布（`published`）** 或手动 `workflow_dispatch` 时运行，确保 Cask 下载地址不会指向尚未公开的草稿 Release
   - 配置仓库 Secret `HOMEBREW_TAP_TOKEN`（对 `CRACKRAMMER/homebrew-tap` 具备 `Contents: Read and write` 的 Fine-grained PAT）时，自动下载 Release 的 `SHA256SUMS.txt`，调用 `scripts/update_homebrew_cask.py` 更新 `Casks/prismray.rb`（Full）与 `Casks/prismray-lite.rb`（Lite）并推送至 `CRACKRAMMER/homebrew-tap`（可通过变量 `HOMEBREW_TAP_REPO` 覆盖目标仓库）
   - 未配置 `HOMEBREW_TAP_TOKEN` 时跳过，不阻断社区 Fork 构建
-- **推送 `v*` 标签（例如 `v2.0.0`）**：校验 tag 与所有清单版本严格一致，全部任务通过后自动创建或更新 **draft + prerelease**，附带所有平台独立安装包与 `SHA256SUMS.txt`（绝不覆盖已公开发布的 Release）。
+- **推送 `v*` 标签（例如 `v2.0.1`）**：校验 tag 与所有清单版本严格一致，全部任务通过后自动创建或更新 **draft + prerelease**，附带所有平台独立安装包与 `SHA256SUMS.txt`（绝不覆盖已公开发布的 Release）。
 
 ## 版本一致性要求
 
@@ -36,7 +36,7 @@
 5. `frontend/src-tauri/Cargo.toml`（`[package].version`，需同时更新根 `Cargo.lock` 与 `frontend/src-tauri/Cargo.lock` 并通过 `cargo check --locked`）
 6. `packaging/arch/{prismray,prismray-server}/PKGBUILD`（`pkgver`）
 
-当前版本为 **`2.0.0`**（对应标签 `v2.0.0`）。发布草稿生成后请先下载安装包核对 `SHA256SUMS.txt` 并在目标真机测试通过，再于 GitHub Releases 页面点击发布。
+当前版本为 **`2.0.1`**（对应标签 `v2.0.1`）。发布草稿生成后请先下载安装包核对 `SHA256SUMS.txt` 并在目标真机测试通过，再于 GitHub Releases 页面点击发布。
 
 ## 本地打包与 Android 正式签名
 

@@ -4,6 +4,14 @@ All notable changes to PrismRay are documented in this file.
 
 > 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [2.0.1] - 2026-12-19
+
+- Migrated shared desktop, Android and web controls to PrismDesign 1.0.0 while retaining the existing themes, layout density and input clear buttons.
+- Closing a picker in the node editor keeps the form draft and returns focus to the trigger. On Android, Back closes the topmost panel first.
+- Associated the node password field with its label and restored focus to the password field after a failed privilege request.
+- The headless packages include the updated web console. For OpenWrt, see the [deployment script](scripts/deploy-openwrt.sh).
+- On first launch, the Linux AppImage may report that the backend is still starting. Wait a moment and select **Retry Connection**.
+
 ## [2.0.0] - 2026-12-17
 
 - **Rust Control Plane (`prismray-core` + `prismray-server`)**: Migrated the control plane from Go to Rust (`crates/prismray-core` library and `crates/prismray-server` headless binary) while retaining the unified Go `sing-box 1.14.4` wrapper (`backend/singbox-android`), on-demand `Xray-core v26+` coprocessor, and Android C `libhev-socks5-tunnel.so`.

@@ -7,7 +7,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CRACKRAMMER/PrismRay/releases"><img src="https://img.shields.io/badge/version-v2.0.0-6366f1?style=flat-square" alt="Version v2.0.0" /></a>
+    <a href="https://github.com/CRACKRAMMER/PrismRay/releases"><img src="https://img.shields.io/badge/version-v2.0.1-6366f1?style=flat-square" alt="Version v2.0.1" /></a>
     <a href="https://github.com/CRACKRAMMER/PrismRay/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/CRACKRAMMER/PrismRay/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-10b981?style=flat-square" alt="License MPL-2.0" /></a>
     <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20OpenWrt-0f172a?style=flat-square" alt="Supported Platforms" />
@@ -122,7 +122,7 @@ See [packaging/aur/README.md](packaging/aur/README.md) for GPG verification, dir
 ### Headless Linux Web Server
 
 ```sh
-tar -xzf prismray-v2.0.0-headless-linux-x64.tar.gz
+tar -xzf prismray-headless-linux-x64.tar.gz
 cd prismray-headless-linux-x64
 ./prismray-server
 # Open http://127.0.0.1:2178 and enter the one-time bootstrap token printed to stderr
