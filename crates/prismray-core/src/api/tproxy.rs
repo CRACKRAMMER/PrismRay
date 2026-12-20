@@ -2698,16 +2698,20 @@ mod fail_open_tests {
             axum::routing::get(move || {
                 let count = count.clone();
                 async move {
-                    if count.load(Ordering::SeqCst) == usize::MAX {
-                        std::future::pending::<()>().await;
+                    loop {
+                        let n = count.load(Ordering::SeqCst);
+                        match n {
+                            0 => return (StatusCode::OK, "{}"),
+                            usize::MAX => return std::future::pending().await,
+                            _ => {}
+                        }
+                        if count
+                            .compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            return (StatusCode::SERVICE_UNAVAILABLE, "{}");
+                        }
                     }
-                    if count
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_ok()
-                    {
-                        return (StatusCode::SERVICE_UNAVAILABLE, "{}");
-                    }
-                    (StatusCode::OK, "{}")
                 }
             }),
         );
