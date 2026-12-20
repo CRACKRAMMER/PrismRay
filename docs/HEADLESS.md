@@ -1,4 +1,4 @@
-# 无桌面 Linux / Web 模式 (v2.0.1)
+# 无桌面 Linux / Web 模式 (v2.0.2)
 
 Web 服务默认监听 **http://127.0.0.1:2178**。静态 musl Rust 控制面（`prismray-server`）同时提供 REST/WebSocket API 与生产前端静态资源；运行时不需要 Tauri、GTK、显示服务器、浏览器或 Node.js。
 

@@ -1,19 +1,22 @@
 {
   "name": "prismray-frontend",
   "private": true,
-  "version": "2.0.1",
+  "version": "2.0.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test src/lib/v1.test.ts tests/prism-ui.test.mjs",
+    "test": "node --test src/lib/v1.test.ts tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",
     "desktop:appimage": "python3 ../scripts/build_appimage.py"
   },
   "dependencies": {
-    "@crackrammer/prism-design-react": "1.0.0",
+    "@crackrammer/prism-design-grid": "file:vendor/crackrammer-prism-design-grid-1.1.0.tgz",
+    "@crackrammer/prism-design-headless": "file:vendor/crackrammer-prism-design-headless-1.1.0.tgz",
+    "@crackrammer/prism-design-react": "file:vendor/crackrammer-prism-design-react-1.1.0.tgz",
+    "@crackrammer/prism-design-tokens": "file:vendor/crackrammer-prism-design-tokens-1.1.0.tgz",
     "@radix-ui/react-slot": "^1.2.4",
     "@radix-ui/react-switch": "^1.2.6",
     "@tauri-apps/api": "^2.10.0",

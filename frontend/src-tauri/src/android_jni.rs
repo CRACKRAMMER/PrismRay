@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::Duration;
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
@@ -128,11 +127,12 @@ pub fn ensure_android_core(
 }
 
 pub fn stop_android_core() {
+    // Do not let a replacement core start against the same store and sockets
+    // until the previous handle has finished its per-resource shutdown.
+    let _guard = start_lock().lock().unwrap_or_else(|e| e.into_inner());
     let prev = handle_slot().lock().ok().and_then(|mut g| g.take());
     if let Some(h) = prev {
-        let _ = runtime().block_on(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(8), h.shutdown()).await;
-        });
+        runtime().block_on(h.shutdown());
     }
 }
 

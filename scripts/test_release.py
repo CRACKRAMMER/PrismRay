@@ -7,6 +7,7 @@ import unittest
 from release import (
     PLATFORMS,
     absolutize_repo_links,
+    android_variant,
     collect,
     extract_changelog_section,
     render_release_notes,
@@ -38,6 +39,29 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 collect(root, root / 'out', 'abc')
             self.assertFalse((root / 'out').exists())
+
+    def test_android_signing_note_matches_selected_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for attempt, build_type in [(9, 'debug'), (10, 'release')]:
+                folder = root / f'prismray-android-arm64-abc-{attempt}'
+                folder.mkdir()
+                marker = folder / 'prismray-android-arm64.variant'
+                with self.assertRaises(ValueError):
+                    android_variant(root, 'abc')
+                marker.write_text('unverified\n')
+                with self.assertRaises(ValueError):
+                    android_variant(root, 'abc')
+                marker.write_text(f'{build_type}\n')
+                variant = android_variant(root, 'abc')
+                self.assertEqual(variant, build_type)
+                notes = render_release_notes(root, 'v2.0.1', 'abc', android_build_type=variant)
+                self.assertEqual('使用正式签名' in notes, build_type == 'release')
+                self.assertEqual('uses release signing' in notes, build_type == 'release')
+                self.assertEqual('使用调试签名' in notes, build_type == 'debug')
+                self.assertEqual('debug-signed' in notes, build_type == 'debug')
+                self.assertEqual(notes.count('sha256sum -c --ignore-missing ARCH-SHA256SUMS.txt'), 2)
+                self.assertEqual(notes.count('sha256sum -c --ignore-missing SHA256SUMS.txt'), 2)
 
     def test_tag_must_match_all_versions(self):
         root = Path(__file__).resolve().parents[1]
@@ -91,10 +115,14 @@ class ReleaseTests(unittest.TestCase):
 
     def test_render_bilingual_release_notes_fallback_when_missing(self):
         with tempfile.TemporaryDirectory() as directory:
-            notes = render_release_notes(Path(directory), 'v9.9.9', 'abcdef1234567890', 'CRACKRAMMER/PrismRay')
+            notes = render_release_notes(Path(directory), 'v9.9.9', 'abcdef1234567890', 'example/PrismRay')
             self.assertIn('## 简体中文', notes)
             self.assertIn('## English', notes)
             self.assertIn('sing-box 1.14+', notes)
+            deploy = '[`scripts/deploy-openwrt.sh`](https://github.com/example/PrismRay/blob/v9.9.9/scripts/deploy-openwrt.sh)'
+            chinese, english = notes.split('## English\n')
+            self.assertIn(deploy, chinese)
+            self.assertIn(deploy, english)
 
 
 if __name__ == "__main__":

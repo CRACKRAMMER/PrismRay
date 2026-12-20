@@ -74,11 +74,8 @@ export function usePickerLayer(
     // A sibling clear button is part of the trigger, but focus belongs to the button.
     anchor: triggerGroup ?? anchor,
     panel,
-    restoreFocus: !triggerGroup,
-    onDismiss(reason) {
-      onDismiss(reason);
-      if (triggerGroup) anchor.current?.focus({ preventScroll: true });
-    },
+    returnFocusRef: triggerGroup ? anchor : undefined,
+    onDismiss,
   });
   useLayoutEffect(() => {
     const el = panel.current;

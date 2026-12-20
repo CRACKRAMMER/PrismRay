@@ -6,6 +6,7 @@ import { Check, Layers, Plus, Trash2 } from "lucide-react";
 import { androidBridge, api, formatApiError } from "../lib/api.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { ContextInspector } from "./ContextInspector.tsx";
+import { DeleteRecordsDialog } from "./DeleteRecordsDialog.tsx";
 import { Button } from "./ui/button.tsx";
 import { Input } from "./ui/input.tsx";
 import { Select } from "./ui/select.tsx";
@@ -13,12 +14,16 @@ import { Select } from "./ui/select.tsx";
 export interface ProfileSwitcherProps {
   compact?: boolean;
   fullWidth?: boolean;
+  draftLocked?: boolean;
+  onChanging?: (busy: boolean) => void;
 }
 
-export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileSwitcherProps) {
-  const { tr, nodes, groups, routing, profiles, activeProfileId, tailscaleEnabled, refreshAll, notify } = useAppStore();
+export function ProfileSwitcher({ compact = false, fullWidth = false, draftLocked = false, onChanging }: ProfileSwitcherProps) {
+  const { tr, nodes, groups, routing, profiles, activeProfileId, tailscaleEnabled, refreshAll,
+    withRoutingWrite, refreshAfterProfileChange, loadingRoutingProfile, routingWritePending, notify } = useAppStore();
   const [switching, setSwitching] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
+  const [deleteId, setDeleteId] = useState("");
 
   const [newName, setNewName] = useState("");
   const [newTemplate, setNewTemplate] = useState("clone");
@@ -27,15 +32,22 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
   const [creating, setCreating] = useState(false);
 
   const activeId = activeProfileId || "default";
+  const busy = switching || creating || loadingRoutingProfile || routingWritePending;
+  const pendingDelete = profiles.find((p) => p.id === deleteId);
 
   const handleSwitch = async (nextId: string) => {
-    if (!nextId || nextId === activeId) return;
+    if (busy || draftLocked || !nextId || nextId === activeId) return;
     setSwitching(true);
+    onChanging?.(true);
     try {
       const prevRouting = routing;
       const prevTs = tailscaleEnabled;
-      const res = await api.activateProfile(nextId);
-      await refreshAll();
+      const res = await withRoutingWrite(async () => {
+        const result = await api.activateProfile(nextId);
+        await refreshAfterProfileChange(nextId);
+        return result;
+      });
+      if (!res) return;
       if (androidBridge.available() && androidBridge.getVpnStatus()?.active) {
         const [nextRouting, nextTs] = await Promise.all([
           api.getRouting().catch(() => null),
@@ -66,13 +78,14 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
       notify(formatApiError(err), "error");
     } finally {
       setSwitching(false);
+      onChanging?.(false);
     }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
-    if (!trimmed) return;
+    if (busy || !trimmed || (draftLocked && newTemplate === "clone")) return;
     setCreating(true);
     try {
       let preferred_node_id = "";
@@ -106,12 +119,21 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
   };
 
   const handleDelete = async (id: string) => {
+    if (busy || profiles.length <= 1 || (draftLocked && id === activeId)) return;
+    setSwitching(true);
+    if (id === activeId) onChanging?.(true);
     try {
-      await api.deleteProfile(id);
-      await refreshAll();
-      notify(tr("profiles.deleted"));
+      await withRoutingWrite(async () => {
+        const result = await api.deleteProfile(id);
+        if (id === activeId) await refreshAfterProfileChange(result.active_id);
+        else await refreshAll();
+        notify(tr("profiles.deleted"));
+      });
     } catch (err) {
       notify(formatApiError(err), "error");
+    } finally {
+      setSwitching(false);
+      if (id === activeId) onChanging?.(false);
     }
   };
 
@@ -127,16 +149,16 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
         }
       >
         <Layers className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-        <div className={fullWidth ? "min-w-[9.5rem] flex-1" : "min-w-0"}>
+        <div className={fullWidth ? "min-w-0 flex-1" : "min-w-0"} title={draftLocked ? tr("profiles.pendingRouting") : undefined}>
           <Select
             size="sm"
             aria-label={tr("profiles.title")}
-            disabled={switching}
+            disabled={busy || draftLocked}
             value={activeId}
             onChange={(e) => void handleSwitch(e.target.value)}
             className={
               fullWidth
-                ? "h-9 w-full min-w-[9.5rem] text-xs"
+                ? "h-9 w-full min-w-0 text-xs"
                 : compact
                   ? "h-8 min-w-[7.5rem] max-w-[11rem] text-xs"
                   : "h-8 min-w-[8.5rem] max-w-[13rem] text-xs"
@@ -157,7 +179,7 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
           aria-label={tr("profiles.manage")}
           className={fullWidth ? "h-9 shrink-0 px-2.5 text-xs whitespace-nowrap" : "h-8 shrink-0 px-2 text-xs whitespace-nowrap"}
           onClick={() => {
-            void refreshAll();
+            if (!draftLocked && !busy) void refreshAll();
             setManageOpen(true);
           }}
         >
@@ -171,9 +193,13 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
       <ContextInspector
         open={manageOpen}
         title={tr("profiles.title")}
-        onClose={() => setManageOpen(false)}
+        onClose={() => {
+          setDeleteId("");
+          setManageOpen(false);
+        }}
       >
         <div className="space-y-4">
+          {draftLocked && <p className="text-xs text-muted-foreground">{tr("profiles.pendingRouting")}</p>}
           <div className="space-y-2">
             {profiles.map((p) => (
               <div
@@ -202,7 +228,7 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
                       type="button"
                       size="sm"
                       variant="outline"
-                      disabled={switching}
+                      disabled={busy || draftLocked}
                       onClick={() => void handleSwitch(p.id)}
                       className="h-7 px-2 text-[11px]"
                     >
@@ -213,9 +239,10 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
                   {profiles.length > 1 ? (
                     <InlineButton
                       type="button"
-                      onClick={() => void handleDelete(p.id)}
+                      disabled={busy || (draftLocked && p.id === activeId)}
+                      onClick={() => setDeleteId(p.id)}
                       aria-label={`${tr("action.delete")} ${p.name}`}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                      className="inline-flex h-7 w-7 max-md:min-w-10 max-md:min-h-10 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:opacity-40"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </InlineButton>
@@ -278,7 +305,7 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
               <Button type="button" variant="outline" size="sm" onClick={() => setManageOpen(false)}>
                 {tr("action.close")}
               </Button>
-              <Button type="submit" size="sm" disabled={creating || !newName.trim()}>
+              <Button type="submit" size="sm" disabled={busy || !newName.trim() || (draftLocked && newTemplate === "clone")}>
                 <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
                 {tr("action.add")}
               </Button>
@@ -286,6 +313,13 @@ export function ProfileSwitcher({ compact = false, fullWidth = false }: ProfileS
           </form>
         </div>
       </ContextInspector>
+      <DeleteRecordsDialog
+        request={pendingDelete ? {
+          message: tr("profiles.confirmDelete", { name: pendingDelete.name }),
+          perform: () => handleDelete(pendingDelete.id),
+        } : null}
+        onClose={() => setDeleteId("")}
+      />
     </>
   );
 }

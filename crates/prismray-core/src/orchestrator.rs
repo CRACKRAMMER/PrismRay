@@ -361,6 +361,11 @@ impl Orchestrator {
         }
     }
 
+    pub(crate) fn core_memory_tuning(&self) -> (String, i32) {
+        let st = self.state.read().unwrap();
+        (st.core_mem_limit.clone(), st.core_go_gc)
+    }
+
     pub fn set_core_memory_tuning(&self, mem_limit: &str, gc_percent: i32) {
         let trimmed = mem_limit.trim();
         let mut st = self.state.write().unwrap();
@@ -843,7 +848,7 @@ impl Orchestrator {
         }
 
         // Start Xray coprocessor if needed
-        let mut x_proc: Option<ManagedProc> = None;
+        let mut x_guard = ManagedProcGuard::none();
         if !xray_specs.is_empty() {
             let x_res = if xray_use_sudo {
                 let pw = input
@@ -884,14 +889,15 @@ impl Orchestrator {
                 }
             };
             xp.cfg_path = xray_cfg_path.clone();
+            x_guard = ManagedProcGuard::new(xp);
             if let Err(e) = wait_port_or_exit(
                 xray_specs[0].listen_port,
                 Duration::from_secs(3),
-                &mut xp.exited_rx,
+                &mut x_guard.as_mut().unwrap().exited_rx,
             )
             .await
             {
-                terminate_and_wait(&mut xp, Duration::from_secs(2)).await;
+                x_guard.shutdown().await;
                 let msg =
                     self.redact_string(&format!("xray coprocessor failed to become ready: {e}"));
                 self.append_log("xray", "error", &msg);
@@ -911,7 +917,6 @@ impl Orchestrator {
                     xray_specs.len()
                 ),
             );
-            x_proc = Some(xp);
         }
 
         // Prepare sing-box env & optional Android inherited TUN FD=3
@@ -969,9 +974,8 @@ impl Orchestrator {
 
         let mut core_ctrl_addr = String::new();
         let mut core_ctrl_token = String::new();
-        let mut core_ctrl_token_file = Option::<PathBuf>::None;
+        let mut startup_files = Vec::new();
         let mut ts_status_token = String::new();
-        let mut ts_status_token_file = Option::<PathBuf>::None;
         if input.tailscale.as_ref().is_some_and(|t| t.enabled) {
             ts_status_token = random_hex_secret(16);
             self.register_literal_secret(&ts_status_token);
@@ -984,7 +988,7 @@ impl Orchestrator {
                         "PRISMRAY_TAILSCALE_STATUS_TOKEN_FILE".into(),
                         tok_path.to_string_lossy().into_owned(),
                     ));
-                    ts_status_token_file = Some(tok_path);
+                    startup_files.push(StartupFile(tok_path));
                 }
             } else {
                 sb_extra_env.push((
@@ -1018,7 +1022,7 @@ impl Orchestrator {
                             "PRISMRAY_CORE_CTRL_TOKEN_FILE".into(),
                             tok_path.to_string_lossy().into_owned(),
                         ));
-                        core_ctrl_token_file = Some(tok_path);
+                        startup_files.push(StartupFile(tok_path));
                     }
                 } else {
                     sb_extra_env.push(("PRISMRAY_CORE_CTRL_TOKEN".into(), core_ctrl_token.clone()));
@@ -1088,15 +1092,8 @@ impl Orchestrator {
         let mut sb_proc = match sb_res {
             Ok(p) => p,
             Err(e) => {
-                if let Some(ref tf) = core_ctrl_token_file {
-                    let _ = std::fs::remove_file(tf);
-                }
-                if let Some(ref tf) = ts_status_token_file {
-                    let _ = std::fs::remove_file(tf);
-                }
-                if let Some(ref mut xp) = x_proc {
-                    terminate_and_wait(xp, Duration::from_secs(2)).await;
-                }
+                drop(startup_files);
+                x_guard.shutdown().await;
                 let msg = self.redact_string(&format!("failed to start sing-box: {e}"));
                 self.set_last_error(&msg);
                 if allow_rollback {
@@ -1108,24 +1105,22 @@ impl Orchestrator {
             }
         };
         sb_proc.cfg_path = sb_cfg_path;
+        let mut sb_guard = ManagedProcGuard::new(sb_proc);
 
         let clash_client = ClashClient::new(
             &format!("127.0.0.1:{}", input.clash_api_port),
             &input.clash_api_secret,
         );
-        if let Err(e) =
-            wait_clash_ready(&clash_client, self.ready_timeout, &mut sb_proc.exited_rx).await
+        if let Err(e) = wait_clash_ready(
+            &clash_client,
+            self.ready_timeout,
+            &mut sb_guard.as_mut().unwrap().exited_rx,
+        )
+        .await
         {
-            if let Some(ref tf) = core_ctrl_token_file {
-                let _ = std::fs::remove_file(tf);
-            }
-            if let Some(ref tf) = ts_status_token_file {
-                let _ = std::fs::remove_file(tf);
-            }
-            terminate_and_wait(&mut sb_proc, Duration::from_secs(2)).await;
-            if let Some(ref mut xp) = x_proc {
-                terminate_and_wait(xp, Duration::from_secs(2)).await;
-            }
+            drop(startup_files);
+            sb_guard.shutdown().await;
+            x_guard.shutdown().await;
             let detail = {
                 let q = boot_tail.lock().unwrap();
                 let joined: Vec<&str> = q.iter().map(String::as_str).collect();
@@ -1144,12 +1139,7 @@ impl Orchestrator {
             }
             return Err(msg);
         }
-        if let Some(ref tf) = core_ctrl_token_file {
-            let _ = std::fs::remove_file(tf);
-        }
-        if let Some(ref tf) = ts_status_token_file {
-            let _ = std::fs::remove_file(tf);
-        }
+        drop(startup_files);
 
         // Guard against stale cache.db resurrecting block-out or old selection
         if !compiled.active_tag.is_empty() {
@@ -1173,6 +1163,9 @@ impl Orchestrator {
             }
         }
 
+        // No suspension point between disarming the guards and publication.
+        let sb_proc = sb_guard.release().unwrap();
+        let x_proc = x_guard.release();
         let sb_watch = sb_proc.clone();
         let x_watch = x_proc.clone();
         {
@@ -1578,7 +1571,7 @@ impl Orchestrator {
 
     async fn stop_locked(&self) {
         self.reset_tailscale_telemetry("");
-        let (mut sb_proc, mut x_proc, was_running) = {
+        let (sb_proc, x_proc, was_running) = {
             let mut st = self.state.write().unwrap();
             let was = st.running;
             st.stopping = true;
@@ -1592,12 +1585,10 @@ impl Orchestrator {
             st.app_packages.clear();
             (st.singbox_proc.take(), st.xray_proc.take(), was)
         };
-        if let Some(ref mut sb) = sb_proc {
-            terminate_and_wait(sb, Duration::from_secs(5)).await;
-        }
-        if let Some(ref mut x) = x_proc {
-            terminate_and_wait(x, Duration::from_secs(2)).await;
-        }
+        let mut sb_guard = ManagedProcGuard(sb_proc);
+        let mut x_guard = ManagedProcGuard(x_proc);
+        sb_guard.terminate(Duration::from_secs(5)).await;
+        x_guard.shutdown().await;
         if was_running {
             self.append_log("system", "info", "proxy cores stopped");
         }
@@ -2076,7 +2067,7 @@ impl Orchestrator {
             }
         }
 
-        let mut x_guard = SandboxProcGuard::none();
+        let mut x_guard = ManagedProcGuard::none();
         if !xray_specs.is_empty() {
             let xray_bin = match self.resolve_xray_binary() {
                 Ok(b) => b,
@@ -2120,7 +2111,7 @@ impl Orchestrator {
                 Ok(p) => p,
                 Err(e) => return fail_all(e),
             };
-            x_guard = SandboxProcGuard::new(xp);
+            x_guard = ManagedProcGuard::new(xp);
             if let Err(e) = wait_port_or_exit(
                 xray_specs[0].listen_port,
                 Duration::from_secs(3),
@@ -2221,7 +2212,7 @@ impl Orchestrator {
                 return fail_all(e);
             }
         };
-        let mut sb_guard = SandboxProcGuard::new(sb_proc);
+        let mut sb_guard = ManagedProcGuard::new(sb_proc);
 
         let sandbox_clash = ClashClient::new(&format!("127.0.0.1:{clash_port}"), &clash_secret);
         let ready = wait_clash_ready(
@@ -2396,7 +2387,7 @@ impl Orchestrator {
             }
         }
 
-        let mut x_guard = SandboxProcGuard::none();
+        let mut x_guard = ManagedProcGuard::none();
         if !xray_specs.is_empty() {
             let xray_bin = match self.resolve_xray_binary() {
                 Ok(b) => b,
@@ -2440,7 +2431,7 @@ impl Orchestrator {
                 Ok(p) => p,
                 Err(e) => return fail_all(e),
             };
-            x_guard = SandboxProcGuard::new(xp);
+            x_guard = ManagedProcGuard::new(xp);
             if let Err(e) = wait_port_or_exit(
                 xray_specs[0].listen_port,
                 Duration::from_secs(3),
@@ -2582,7 +2573,7 @@ impl Orchestrator {
                 return fail_all(e);
             }
         };
-        let mut sb_guard = SandboxProcGuard::new(sb_proc);
+        let mut sb_guard = ManagedProcGuard::new(sb_proc);
 
         let sandbox_clash = ClashClient::new(&format!("127.0.0.1:{clash_port}"), &clash_secret);
         if let Err(e) = wait_clash_ready(
@@ -2888,7 +2879,8 @@ impl Orchestrator {
         tail: Option<Arc<Mutex<VecDeque<String>>>>,
     ) -> Result<ManagedProc, String> {
         let mut cmd = TokioCommand::new(bin);
-        cmd.args(args);
+        // Also cover cancellation while the child is waiting for stdin.
+        cmd.args(args).kill_on_drop(true);
         let work_dir = self.effective_work_dir();
         if work_dir.is_dir() {
             cmd.current_dir(&work_dir);
@@ -3235,9 +3227,19 @@ fn is_outbound_failure_line(level: &str, msg: &str) -> bool {
     level == "error" && (low.contains("dial ") || low.contains("timeout"))
 }
 
-struct SandboxProcGuard(Option<ManagedProc>);
+struct StartupFile(PathBuf);
 
-impl SandboxProcGuard {
+impl Drop for StartupFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+// Own a child until it is registered or fully stopped. An Android attach or
+// rollback deadline may cancel any await between spawn and registration.
+struct ManagedProcGuard(Option<ManagedProc>);
+
+impl ManagedProcGuard {
     fn none() -> Self {
         Self(None)
     }
@@ -3250,18 +3252,31 @@ impl SandboxProcGuard {
         self.0.as_mut()
     }
 
+    fn release(mut self) -> Option<ManagedProc> {
+        self.0.take()
+    }
+
     async fn shutdown(&mut self) {
-        if let Some(mut p) = self.0.take() {
-            terminate_and_wait(&mut p, Duration::from_secs(2)).await;
+        self.terminate(Duration::from_secs(2)).await;
+    }
+
+    async fn terminate(&mut self, grace: Duration) {
+        if let Some(p) = self.0.as_mut() {
+            terminate_and_wait(p, grace).await;
+            self.0 = None;
         }
     }
 }
 
-impl Drop for SandboxProcGuard {
+impl Drop for ManagedProcGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
             if p.is_alive() {
-                signal_managed_pid(p.pid, true);
+                if let Some(pw) = p.sudo_pass.as_ref().filter(|pw| !pw.is_empty()) {
+                    sudo_kill(pw, "KILL", p.pid, &p.cfg_path);
+                } else {
+                    signal_managed_pid(p.pid, true);
+                }
             }
         }
     }
@@ -3718,7 +3733,7 @@ pub fn resolve_binary(
 
 async fn run_preflight(bin: &str, args: &[&str], work_dir: Option<&Path>) -> Result<(), String> {
     let mut cmd = TokioCommand::new(bin);
-    cmd.args(args);
+    cmd.args(args).kill_on_drop(true);
     if let Some(wd) = work_dir {
         if wd.is_dir() {
             cmd.current_dir(wd);
@@ -4229,6 +4244,91 @@ fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Android mode avoids host route/DNS commands. An empty private snapshot
+    // exercises real proxy restoration without running any desktop tools.
+    fn isolated_runtime(dir: &Path) -> Arc<crate::api::ApiServer> {
+        let store = crate::storage::Store::open(&dir.join("runtime.db")).unwrap();
+        let mut config = crate::appconfig::AppConfig::default();
+        config.set_runtime_dir(dir.to_string_lossy());
+        let server = crate::api::ApiServer::new(Arc::new(store), config);
+        server.set_mode(crate::auth::MODE_ANDROID);
+        fileutil::write_private(&dir.join("system-proxy.json"), b"[]").unwrap();
+        server
+    }
+
+    #[tokio::test]
+    async fn fail_open_manual_stop_restores_before_waiting_for_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = isolated_runtime(dir.path());
+        let orch = server.ensure_orchestrator();
+        let core_busy = orch.op_mu.lock().await;
+        let manager = server.ensure_android_vpn();
+        manager
+            .start(crate::androidvpn::AndroidVpnConfig {
+                protect_path: "test.sock".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        #[cfg(unix)]
+        let socket = dir.path().join("tun.sock");
+        #[cfg(unix)]
+        server
+            .ensure_android_tun()
+            .listen(&socket.to_string_lossy(), 10808, 1500)
+            .unwrap();
+        let mut stop = std::pin::pin!(crate::api::runtime::handle_stop(axum::extract::State(
+            server.clone()
+        )));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(!server.proxy_manager().active());
+        assert!(!manager.status().active);
+        #[cfg(unix)]
+        assert!(!socket.exists());
+        let mut late = std::pin::pin!(server.attach_android_native_tun(-1, 1500));
+        assert!(futures_util::poll!(&mut late).is_pending());
+        drop(core_busy);
+        let _ = stop.await.unwrap();
+        assert!(late
+            .await
+            .unwrap_err()
+            .contains("stopped before native tun attach"));
+        assert!(!server.active_android_native_tun().0);
+        assert!(!*server.subscribe_ws_shutdown().borrow());
+    }
+
+    #[tokio::test]
+    async fn fail_open_shutdown_drains_ledger_and_detaches_before_core_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = isolated_runtime(dir.path());
+        let orch = server.ensure_orchestrator();
+        let core_busy = orch.op_mu.lock().await;
+        let operation = server.op_mu.lock().await;
+        server.ensure_traffic_ledger().record(12, 0, 0, 0);
+        #[cfg(unix)]
+        let socket = dir.path().join("tun.sock");
+        #[cfg(unix)]
+        server
+            .ensure_android_tun()
+            .listen(&socket.to_string_lossy(), 10808, 1500)
+            .unwrap();
+        let mut stop = std::pin::pin!(server.shutdown());
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        // Even a late subscriber must see shutdown when no WebSocket was open.
+        assert!(*server.subscribe_ws_shutdown().borrow());
+        let records = server.store.list_traffic_buckets("hour", 0).unwrap();
+        assert_eq!(records[0].proxy_up, 12);
+        assert!(server.proxy_manager().active());
+        drop(operation);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(!server.proxy_manager().active());
+        #[cfg(unix)]
+        assert!(!socket.exists());
+        drop(core_busy);
+        stop.await;
+        let err = server.reconcile_runtime("", "", false).await.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     #[test]
     fn topology_fingerprint_ignores_non_lb_latency_and_tracks_tun_generation() {

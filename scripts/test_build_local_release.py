@@ -4,9 +4,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_local_release as blr
+import android_studio_dev
+from release import validate_version
 
 
 class BuildLocalReleaseVersioningTests(unittest.TestCase):
@@ -32,6 +35,14 @@ class BuildLocalReleaseVersioningTests(unittest.TestCase):
             self.assertEqual(blr.next_local_build_seq(state, '1.0.1'), 2)
             self.assertEqual(blr.next_local_build_seq(state, '1.0.2'), 1)
 
+    def test_exhausted_local_seq_does_not_reuse_last_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / '.local_build_seq.json'
+            state.write_text(json.dumps({'version': '1.0.1', 'seq': 998}))
+            with self.assertRaises(ValueError):
+                blr.next_local_build_seq(state, '1.0.1')
+            self.assertEqual(blr.next_local_build_seq(state, '1.0.2'), 1)
+
     def test_bump_repo_version_syncs_all_manifests(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -51,23 +62,83 @@ class BuildLocalReleaseVersioningTests(unittest.TestCase):
                 '[package]\nname = "prismray"\nversion = "1.0.1"\n[dependencies]\nfoo = { version = "0.1.0" }\n',
                 encoding='utf-8',
             )
-            (root / 'frontend/src-tauri/Cargo.lock').write_text(
-                '[[package]]\nname = "prismray"\nversion = "1.0.1"\n',
-                encoding='utf-8',
-            )
+            registry = '[[package]]\nname = "prismray-core"\nversion = "0.9.0"\nsource = "registry+fixture"\n'
+            for rel, app in [('Cargo.lock', 'prismray-server'), ('frontend/src-tauri/Cargo.lock', 'prismray')]:
+                (root / rel).write_text(
+                    f'[[package]]\nname = "{app}"\nversion = "1.0.1"\n\n'
+                    '[[package]]\nname = "prismray-core"\nversion = "1.0.1"\n\n' + registry,
+                    encoding='utf-8',
+                )
+            for app in ('prismray', 'prismray-server'):
+                pkgbuild = root / 'packaging/arch' / app / 'PKGBUILD'
+                pkgbuild.parent.mkdir(parents=True)
+                pkgbuild.write_text('pkgver=1.0.1\n', encoding='utf-8')
             (root / 'frontend/src/lib/i18n.ts').write_text(
                 '"app.version": "v1.0.1",\n"app.version": "v1.0.1",\n',
                 encoding='utf-8',
             )
 
             updated = blr.bump_repo_version(root, 'v1.0.2')
-            self.assertEqual(len(updated), 7)
+            self.assertEqual(len(updated), 10)
+            validate_version(root, 'v1.0.2')
             self.assertIn('"1.0.2"', (root / 'frontend/package.json').read_text(encoding='utf-8'))
             self.assertIn('version = "1.0.2"', (root / 'Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('version = "1.0.2"', (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('version = "1.0.2"', (root / 'frontend/src-tauri/Cargo.lock').read_text(encoding='utf-8'))
             self.assertIn('foo = { version = "0.1.0" }', (root / 'frontend/src-tauri/Cargo.toml').read_text(encoding='utf-8'))
             self.assertIn('"v1.0.2"', (root / 'frontend/src/lib/i18n.ts').read_text(encoding='utf-8'))
+            for rel in ('Cargo.lock', 'frontend/src-tauri/Cargo.lock'):
+                lock = (root / rel).read_text(encoding='utf-8')
+                self.assertEqual(lock.count('version = "1.0.2"'), 2)
+                self.assertIn(registry, lock)
+                for name in ('prismray-core', 'prismray' if rel.startswith('frontend') else 'prismray-server'):
+                    stale = lock.replace(f'name = "{name}"\nversion = "1.0.2"', f'name = "{name}"\nversion = "1.0.1"')
+                    (root / rel).write_text(stale, encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, name):
+                        validate_version(root, 'v1.0.2')
+                    (root / rel).write_text(lock, encoding='utf-8')
+            blr.bump_repo_version(root, '1.0.3-local.1')
+            validate_version(root, 'v1.0.3-local.1')
+            (root / 'packaging/arch/prismray/PKGBUILD').write_text('pkgver=1.0.2\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'PKGBUILD'):
+                validate_version(root, 'v1.0.3-local.1')
+
+    def test_missing_path_package_stops_bump_before_any_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'frontend/src-tauri').mkdir(parents=True)
+            (root / 'frontend/package.json').write_text('{"version":"1.0.1"}')
+            (root / 'frontend/src-tauri/Cargo.lock').write_text('[[package]]\nname = "prismray"\nversion = "1.0.1"\n')
+            with self.assertRaisesRegex(ValueError, 'prismray-core'):
+                blr.bump_repo_version(root, '1.0.2')
+            self.assertEqual((root / 'frontend/package.json').read_text(), '{"version":"1.0.1"}')
+
+    def test_release_and_debug_apk_builds_pass_locked_to_cargo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staged = root / 'frontend/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a'
+            staged.mkdir(parents=True)
+            for lib in ('libsingbox.so', 'libxray.so', 'libhev-socks5-tunnel.so'):
+                (staged / lib).write_bytes(b'old')
+            with (mock.patch.object(blr, 'ROOT', root),
+                  mock.patch.object(blr, 'has_android_release_signing', return_value=True) as signing,
+                  mock.patch.object(blr, 'read_repo_version', return_value='2.0.1'),
+                  mock.patch.object(blr, 'run') as run):
+                with self.assertRaises(FileNotFoundError):
+                    blr.build_android_apk(root, local_build_seq=1)
+                self.assertIn('--download', run.call_args_list[0].args[0])
+                self.assertEqual(run.call_args.args[0][-2:], ['--', '--locked'])
+                signing.return_value = False
+                with self.assertRaises(FileNotFoundError):
+                    blr.build_android_apk(root, local_build_seq=1)
+                self.assertNotIn('--skip-cores', run.call_args.args[0])
+            with (mock.patch.object(sys, 'argv', ['dev', '--abis', 'arm64-v8a']),
+                  mock.patch.object(android_studio_dev, 'detect_android_sdk', return_value=root),
+                  mock.patch.object(android_studio_dev, 'detect_ndk', return_value=root),
+                  mock.patch.object(android_studio_dev, 'run') as run):
+                android_studio_dev.main()
+                self.assertIn('--download', run.call_args_list[0].args[0])
+                self.assertEqual(run.call_args.args[0][-2:], ['--', '--locked'])
 
     def test_next_patch_version_upgrades_over_installed_release(self):
         self.assertEqual(blr.next_patch_version('2.0.0'), '2.0.1')

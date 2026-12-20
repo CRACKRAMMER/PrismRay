@@ -31,11 +31,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Check version and existing Arch assets
+    runs-on: ubuntu-24.04
+    outputs:
+      attached: ${{ steps.assets.outputs.attached }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check tag against application versions
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_VALIDATE_ONLY: '1'
+        run: python3 scripts/release.py
+      - name: Keep packages already attached by the tag build
+        id: assets
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ secrets.ARCH_GPG_PRIVATE_KEY != '' }}
+          REPO_NAME: ${{ secrets.ARCH_REPO_TOKEN != '' && (vars.ARCH_REPO_NAME || 'crackrammer') || 'prismray' }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKGVER="${VERSION//-/.}"
+          FILES="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.size > 0) | .name')"
+          REQUIRED=("prismray-$PKGVER-1-x86_64.pkg.tar.zst" "prismray-server-$PKGVER-1-x86_64.pkg.tar.zst" ARCH-SHA256SUMS.txt)
+          if [ "$SIGNED" = true ]; then
+            REQUIRED+=("${REQUIRED[0]}.sig" "${REQUIRED[1]}.sig" "$REPO_NAME.gpg")
+          fi
+          for asset in "${REQUIRED[@]}"; do
+            grep -Fxq "$asset" <<< "$FILES" || exit 0
+          done
+          echo "attached=true" >> "$GITHUB_OUTPUT"
+
   build-arch:
     name: Build native Arch Linux x86_64 packages
+    needs: [prepare]
+    if: needs.prepare.outputs.attached != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
+      artifact_attempt: ${{ github.run_attempt }}
+      pages_base: ${{ steps.snapshot.outputs.pages_base }}
       pkgver: ${{ steps.stage.outputs.pkgver }}
       pkgrel: ${{ steps.stage.outputs.pkgrel }}
       target_repo: ${{ steps.target.outputs.target_repo }}
@@ -83,7 +121,7 @@ jobs:
         env:
           PKGREL: ${{ inputs.pkgrel || '1' }}
         run: |
-          mkdir -p arch-work/staged arch-work/existing-site arch-out
+          mkdir -p arch-work/staged arch-out
           python3 packaging/arch/build_repo.py stage-pkgbuilds \
             --repo-root "$PWD" \
             --out-dir "$PWD/arch-work/staged" \
@@ -94,19 +132,14 @@ jobs:
           echo "pkgver=$PKGVER" >> "$GITHUB_OUTPUT"
           echo "pkgrel=$PKGREL_OUT" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch existing multi-project gh-pages site for incremental merge
-        if: steps.target.outputs.use_external == 'true'
+      - name: Snapshot gh-pages for incremental merge
+        id: snapshot
         env:
-          ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+          GH_TOKEN: ${{ steps.target.outputs.use_external == 'true' && secrets.ARCH_REPO_TOKEN || github.token }}
           TARGET_REPO: ${{ steps.target.outputs.target_repo }}
         run: |
-          rm -rf arch-work/existing-site
-          if git clone --depth 1 --branch gh-pages "https://x-access-token:${ARCH_REPO_TOKEN}@github.com/${TARGET_REPO}.git" arch-work/existing-site 2>/dev/null; then
-            echo "==> Loaded existing gh-pages site from ${TARGET_REPO} for incremental merge"
-          else
-            echo "==> No existing gh-pages branch in ${TARGET_REPO} yet; initializing fresh Pacman site"
-            mkdir -p arch-work/existing-site
-          fi
+          BASE="$(bash scripts/arch_pages.sh snapshot "https://github.com/${TARGET_REPO}.git" arch-work/existing-site)"
+          echo "pages_base=$BASE" >> "$GITHUB_OUTPUT"
 
       - name: Build packages and Pacman database inside archlinux:base-devel
         env:
@@ -159,24 +192,41 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: arch-tools
+          sparse-checkout: scripts/arch_pages.sh
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: prismray-arch-site-${{ github.sha }}-${{ github.run_attempt }}
+          name: prismray-arch-site-${{ github.sha }}-${{ needs.build-arch.outputs.artifact_attempt }}
           path: arch-site
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: prismray-arch-x86_64-${{ github.sha }}-${{ github.run_attempt }}
+          name: prismray-arch-x86_64-${{ github.sha }}-${{ needs.build-arch.outputs.artifact_attempt }}
           path: arch-packages
+
+      - name: Verify Arch artifacts and prepare the release checksum list
+        working-directory: arch-packages
+        env:
+          PKGVER: ${{ needs.build-arch.outputs.pkgver }}
+          PKGREL: ${{ needs.build-arch.outputs.pkgrel }}
+        run: |
+          # The Pacman repository checksum list may also contain other projects.
+          sha256sum -c --ignore-missing SHA256SUMS.txt
+          sha256sum "prismray-$PKGVER-$PKGREL-x86_64.pkg.tar.zst" "prismray-server-$PKGVER-$PKGREL-x86_64.pkg.tar.zst" > ARCH-SHA256SUMS.txt
+          while IFS= read -r entry; do grep -Fxq "$entry" SHA256SUMS.txt; done < ARCH-SHA256SUMS.txt
 
       - name: Push compact orphan commit to gh-pages
         if: github.event_name != 'workflow_dispatch' || inputs.publish_pages != false
         env:
-          GH_TOKEN: ${{ github.token }}
-          ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+          GH_TOKEN: ${{ needs.build-arch.outputs.use_external == 'true' && secrets.ARCH_REPO_TOKEN || github.token }}
           TARGET_REPO: ${{ needs.build-arch.outputs.target_repo }}
           REPO_NAME: ${{ needs.build-arch.outputs.repo_name }}
-          USE_EXTERNAL: ${{ needs.build-arch.outputs.use_external }}
+          PAGES_BASE: ${{ needs.build-arch.outputs.pages_base }}
           PKGVER: ${{ needs.build-arch.outputs.pkgver }}
           PKGREL: ${{ needs.build-arch.outputs.pkgrel }}
         run: |
@@ -187,17 +237,9 @@ jobs:
           test ! -L "arch/x86_64/${REPO_NAME}.db"
           test -f "arch/x86_64/${REPO_NAME}.files"
           test ! -L "arch/x86_64/${REPO_NAME}.files"
-          PUSH_TOKEN="$GH_TOKEN"
-          if [ "$USE_EXTERNAL" = "true" ]; then
-            PUSH_TOKEN="$ARCH_REPO_TOKEN"
-          fi
-          git init -b gh-pages
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "chore(arch): publish prismray ${PKGVER}-${PKGREL} (${GITHUB_SHA::7})"
-          git remote add origin "https://x-access-token:${PUSH_TOKEN}@github.com/${TARGET_REPO}.git"
-          git push --force origin gh-pages:gh-pages
+          (cd arch/x86_64 && sha256sum -c SHA256SUMS.txt)
+          bash ../arch-tools/scripts/arch_pages.sh publish "https://github.com/${TARGET_REPO}.git" . \
+            "$PAGES_BASE" "chore(arch): publish prismray ${PKGVER}-${PKGREL} (${GITHUB_SHA::7})"
 
       - name: Attach .pkg.tar.zst packages to matching GitHub Release if present
         env:
@@ -215,7 +257,7 @@ jobs:
           fi
           if gh release view "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             shopt -s nullglob
-            FILES=(arch-packages/*.pkg.tar.zst arch-packages/*.pkg.tar.zst.sig)
+            FILES=(arch-packages/*.pkg.tar.zst arch-packages/*.pkg.tar.zst.sig arch-packages/ARCH-SHA256SUMS.txt)
             if [ -f "arch-packages/${REPO_NAME}.gpg" ]; then
               FILES+=("arch-packages/${REPO_NAME}.gpg")
             fi
@@ -223,6 +265,9 @@ jobs:
               echo "==> Uploading Arch packages to release $TARGET_TAG"
               gh release upload "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" --clobber "${FILES[@]}"
             fi
+          elif [ "$GITHUB_EVENT_NAME" = release ] || [ -n "$INPUT_TAG" ]; then
+            echo "Cannot read expected release $TARGET_TAG" >&2
+            exit 1
           else
             echo "==> No GitHub Release found for $TARGET_TAG yet; skipping release attachment (gh-pages repo is live)."
           fi

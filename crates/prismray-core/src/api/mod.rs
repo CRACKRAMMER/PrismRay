@@ -1092,7 +1092,23 @@ impl ApiServer {
     }
 
     pub fn signal_ws_shutdown(&self) {
-        let _ = self.ws_shutdown_tx.send(true);
+        // Keep the terminal state even if a WebSocket subscribes just after
+        // shutdown, or no receivers were connected when it was signalled.
+        self.ws_shutdown_tx.send_replace(true);
+    }
+
+    fn shutting_down(&self) -> bool {
+        *self.ws_shutdown_tx.borrow()
+    }
+
+    fn check_runtime_available(&self) -> Result<(), ApiError> {
+        if self.shutting_down() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "backend shutting down",
+            ));
+        }
+        Ok(())
     }
 
     /// Signals WebSocket/HTTP shutdown, flushes telemetry ledger, and runs Fail-Open teardown.
@@ -1108,9 +1124,9 @@ impl ApiServer {
     /// Tears down transparent firewall rules and system proxy FIRST (Fail-Open while sing-box
     /// is still alive), then stops managed proxy cores and cleans stale TUN routes/DNS.
     pub async fn shutdown_cleanup(&self) -> Result<(), String> {
-        self.stop_desktop_tproxy_if_active().await;
-        self.stop_router_tproxy_if_active().await;
-        self.release_android_native_tun();
+        // Finish any in-flight apply before detaching its listeners/routes.
+        let _op = self.op_mu.lock().await;
+        self.stop_android_tun_bridge();
         self.stop_core_and_cleanup_routes(true).await
     }
 }

@@ -1,44 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { copyTextSafe } from "../lib/clipboard.ts";
 import { InlineButton } from "@/components/ui/inline.tsx";
 import { useEffect, useState } from "react";
 import { AlertCircle, AlertTriangle, Check, CheckCircle2, Copy, X } from "lucide-react";
 import { useAppStore } from "../store/appStore.ts";
-
-async function copyTextSafe(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (window.PrismRayAndroid?.copyToClipboard?.(text)) {
-      return true;
-    }
-  } catch {
-    // Fall through to web clipboard APIs.
-  }
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall back to execCommand below (e.g. Android WebView / non-secure origin).
-  }
-  try {
-    const el = document.createElement("textarea");
-    el.value = text;
-    el.setAttribute("readonly", "");
-    el.style.position = "fixed";
-    el.style.opacity = "0";
-    el.style.pointerEvents = "none";
-    document.body.appendChild(el);
-    el.select();
-    el.setSelectionRange(0, text.length);
-    const ok = document.execCommand("copy");
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 export function StatusToast() {
   const { notice, clearNotice, tr } = useAppStore();

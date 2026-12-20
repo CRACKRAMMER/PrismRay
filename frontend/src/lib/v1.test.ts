@@ -100,7 +100,13 @@ describe("v1.0.0 frontend modules", () => {
     assert.equal(nodeNeedsXray({ protocol: "vless", network: "splithttp" }), true);
     assert.equal(nodeNeedsXray({ protocol: "vless", mldsa65_verify: "pqv-key" }), true);
     assert.equal(nodeNeedsXray({ protocol: "vless", vless_encryption: "mlkem768x25519plus" }), true);
-    assert.equal(nodeNeedsXray({ protocol: "hysteria2", engine_pref: "xray" }), true);
+    assert.equal(nodeNeedsXray({ protocol: "vless", network: "tcp", vless_encryption: "none" }), false);
+    assert.equal(nodeNeedsXray({ protocol: "trojan", network: " HTTPUpgrade " }), true);
+    for (const protocol of ALL_PROTOCOLS) {
+      const supported = ["vmess", "vless", "trojan", "shadowsocks", "socks", "http"].includes(protocol);
+      assert.equal(nodeNeedsXray({ protocol, engine_pref: "xray" }), supported);
+      assert.equal(nodeNeedsXray({ protocol, network: "splithttp" }), supported);
+    }
     assert.equal(nodeNeedsXray({ protocol: "vless", network: "xhttp", engine_pref: "sing-box" }), false);
     assert.equal(nodeNeedsXray({ protocol: "hysteria2", network: "udp" }), false);
     assert.equal(nodeHasInsecureTLS({ allow_insecure: true }), true);

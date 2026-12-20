@@ -349,13 +349,18 @@ jobs:
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$PRISMRAY_ANDROID_KEYSTORE_PATH"
             chmod 600 "$PRISMRAY_ANDROID_KEYSTORE_PATH"
             echo "Building signed Release APK (aarch64)"
-            npm run tauri -- android build --ci --ignore-version-mismatches --apk --target aarch64
+            npm run tauri -- android build --ci --ignore-version-mismatches --apk --target aarch64 -- --locked
+            echo "APK_BUILD_TYPE=release" >> "$GITHUB_ENV"
           else
             echo "ANDROID_KEYSTORE_BASE64 not configured; falling back to Debug APK (aarch64)"
-            npm run tauri -- android build --ci --ignore-version-mismatches --apk --debug --target aarch64
+            npm run tauri -- android build --ci --ignore-version-mismatches --apk --debug --target aarch64 -- --locked
+            echo "APK_BUILD_TYPE=debug" >> "$GITHUB_ENV"
           fi
-      - name: Package Android APK artifact
-        run: python3 scripts/package_artifacts.py --platform android-arm64 --target aarch64-linux-android
+      - name: Package Android APK and verify signature
+        run: |
+          python3 scripts/package_artifacts.py --platform android-arm64 --target aarch64-linux-android --android-build-type "$APK_BUILD_TYPE"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify artifacts/prismray-android-arm64.apk
+          echo "$APK_BUILD_TYPE" > artifacts/prismray-android-arm64.variant
       - name: Upload Android APK artifact
         id: upload_android
         continue-on-error: true

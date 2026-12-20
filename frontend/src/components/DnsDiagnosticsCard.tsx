@@ -15,6 +15,7 @@ export function DnsDiagnosticsCard() {
   const [domain, setDomain] = useState("www.google.com");
   const [simIp, setSimIp] = useState("");
   const [simPort, setSimPort] = useState("");
+  const [simSourcePort, setSimSourcePort] = useState("");
   const [running, setRunning] = useState(false);
   const [dnsResult, setDnsResult] = useState<DNSDiagnosticsResponse | null>(null);
   const [simResult, setSimResult] = useState<SimulationResult | null>(null);
@@ -31,6 +32,7 @@ export function DnsDiagnosticsCard() {
           domain: domain.trim() || undefined,
           ip: simIp.trim() || undefined,
           port: simPort.trim() ? Number(simPort) : undefined,
+          source_port: simSourcePort.trim() ? Number(simSourcePort) : undefined,
         });
         setSimResult(res);
       }
@@ -86,15 +88,31 @@ export function DnsDiagnosticsCard() {
                 className="w-36 font-mono text-xs"
                 value={simIp}
                 onChange={(e) => setSimIp(e.target.value)}
-                placeholder="IP (optional)"
+                aria-label={tr("dnsDiag.targetIp")}
+                placeholder={tr("dnsDiag.targetIp")}
               />
-              <Input
-                type="number"
-                className="w-24 font-mono text-xs"
-                value={simPort}
-                onChange={(e) => setSimPort(e.target.value)}
-                placeholder="Port"
-              />
+              <div className="grid min-w-0 basis-64 grow grid-cols-2 gap-2">
+                <Input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  className="min-w-0 font-mono text-xs"
+                  value={simPort}
+                  onChange={(e) => setSimPort(e.target.value)}
+                  aria-label={tr("dnsDiag.targetPort")}
+                  placeholder={tr("dnsDiag.targetPort")}
+                />
+                <Input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  className="min-w-0 font-mono text-xs"
+                  value={simSourcePort}
+                  onChange={(e) => setSimSourcePort(e.target.value)}
+                  aria-label={tr("dnsDiag.sourcePort")}
+                  placeholder={tr("dnsDiag.sourcePort")}
+                />
+              </div>
             </>
           ) : null}
           <Button type="submit" size="sm" disabled={running}>

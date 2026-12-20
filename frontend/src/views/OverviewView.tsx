@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { copyTextSafe } from "../lib/clipboard.ts";
 import { InlineButton } from "@/components/ui/inline.tsx";
 import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
@@ -30,7 +31,6 @@ import {
   type RouterTProxyConfig,
   type RouterTProxyStatus,
   type RouterTransparentMode,
-  type RoutingProfile,
   type SystemTailscaleInfo,
   type TailscaleConfig,
   type TailscalePeerStatus,
@@ -50,19 +50,6 @@ import { Switch } from "../components/ui/switch.tsx";
 
 const LiveTrafficChart = lazy(() => import("../components/LiveTrafficChart.tsx"));
 const TrafficHistoryChart = lazy(() => import("../components/TrafficHistoryChart.tsx"));
-
-const DEFAULT_ROUTING_BASE: RoutingProfile = {
-  mode: "rule",
-  block_ads: true,
-  bypass_lan: true,
-  allow_lan_broadcast: false,
-  bypass_cn: true,
-  webrtc_mode: "block",
-  local_dns: "223.5.5.5",
-  remote_dns: "https://1.1.1.1/dns-query",
-  custom_rules_enabled: true,
-  custom_rules: [],
-};
 
 const TAILSCALE_PEERS_EXPANDED_KEY = "prismray-overview-tailscale-peers-expanded";
 const TAILSCALE_ENABLED_HINT_KEY = "prismray-tailscale-enabled";
@@ -98,6 +85,11 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     groups,
     listeners,
     routing,
+    routingWritePending,
+    loadingRoutingProfile,
+    storeRevision,
+    switchRoutingMode,
+    updateRoutingPatch,
     tunState,
     systemProxyEnabled,
     tailscaleEnabled,
@@ -208,18 +200,8 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
   const copyText = async (value: string) => {
     const clean = value.trim();
     if (!clean) return;
-    try {
-      if (window.PrismRayAndroid?.copyToClipboard?.(clean)) {
-        notify(tr("toast.copied"));
-        return;
-      }
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(clean);
-        notify(tr("toast.copied"));
-      }
-    } catch {
-      // Ignore clipboard errors.
-    }
+    if (await copyTextSafe(clean)) notify(tr("toast.copied"));
+    else notify(tr("toast.copyFailed"), "error");
   };
 
   const applyTailscaleSnapshot = (res: {
@@ -596,16 +578,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     return ks ? "kill_switch" : "keep_retrying";
   })();
 
-  const updateRoutingPatch = async (patch: Partial<RoutingProfile>, successMessage: string) => {
-    try {
-      const base = routing || { ...DEFAULT_ROUTING_BASE, mode: status?.mode || "rule" };
-      await api.saveRouting({ ...base, ...patch });
-      await refreshAll();
-      notify(successMessage);
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    }
-  };
+  const routingDisabled = busy || routingWritePending || loadingRoutingProfile || !routing;
 
   const handleChangeOutagePolicy = async (policy: "kill_switch" | "keep_retrying" | "direct_fallback") => {
     await updateRoutingPatch(
@@ -638,6 +611,12 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
 
   return (
     <div className="space-y-6">
+      {!routing && storeRevision > 0 && !loadingRoutingProfile && !routingWritePending && (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+          {tr("routing.awaitingProfile")}
+          <Button size="sm" variant="outline" onClick={() => void refreshAll()}>{tr("action.refresh")}</Button>
+        </div>
+      )}
       {/* Hero Control Card */}
       <Card className={`prism-hero-surface border-border ${isProxyRunning ? "is-running" : ""}`}>
         <CardContent className="flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between lg:gap-5">
@@ -735,15 +714,10 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     <InlineButton
                       key={m}
                       type="button"
-                      disabled={busy}
+                      disabled={routingDisabled}
                       aria-pressed={selected}
                       title={fullLabel}
-                      onClick={() =>
-                        void updateRoutingPatch(
-                          { mode: m },
-                          locale === "zh-CN" ? `路由模式已切换为 ${fullLabel}` : `Routing mode switched to ${fullLabel}`,
-                        )
-                      }
+                      onClick={() => void switchRoutingMode(m)}
                       className={[
                         "rounded-[4px] px-1.5 py-1 text-center font-medium transition-colors whitespace-nowrap truncate",
                         selected
@@ -1345,7 +1319,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     aria-label={tr("overview.killSwitch")}
                     size="sm"
                     value={currentOutagePolicy}
-                    disabled={busy}
+                    disabled={routingDisabled}
                     onChange={(e) =>
                       void handleChangeOutagePolicy(
                         e.target.value as "kill_switch" | "keep_retrying" | "direct_fallback",
@@ -1383,7 +1357,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     aria-label={tr("overview.webrtcTitle")}
                     size="sm"
                     value={currentWebRTC}
-                    disabled={busy}
+                    disabled={routingDisabled}
                     onChange={(e) => void updateRoutingPatch({ webrtc_mode: e.target.value as "block" | "proxy" | "direct" }, tr("overview.webrtcUpdated"))}
                   >
                     <option value="block">{tr("overview.webrtcBlock")}</option>

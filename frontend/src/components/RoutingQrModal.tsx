@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { copyTextSafe } from "../lib/clipboard.ts";
 import { InlineButton, InlineTextarea } from "@/components/ui/inline.tsx";
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, Camera, CameraOff, Check, Copy, Download, ImageUp, QrCode, Upload } from "lucide-react";
@@ -279,16 +280,13 @@ export function RoutingQrModal({
 
   const handleCopyShare = async () => {
     if (!shareText) return;
-    try {
-      if (!androidBridge.copyToClipboard(shareText)) {
-        await navigator.clipboard.writeText(shareText);
-      }
-      setCopied(true);
-      notify(locale === "zh-CN" ? "路由分享串已复制" : "Routing share string copied");
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Ignore clipboard restriction.
+    if (!(await copyTextSafe(shareText))) {
+      notify(tr("toast.copyFailed"), "error");
+      return;
     }
+    setCopied(true);
+    notify(locale === "zh-CN" ? "路由分享串已复制" : "Routing share string copied");
+    window.setTimeout(() => setCopied(false), 1800);
   };
 
   const handlePasteEvent = (e: React.ClipboardEvent) => {

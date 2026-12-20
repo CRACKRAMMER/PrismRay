@@ -580,6 +580,138 @@ pub struct BatchNodesReq {
     favorite: Option<bool>,
 }
 
+// Recheck after acquiring op_mu. Another client may have edited a node or
+// referenced it between the confirmation dialog and the batch request.
+async fn remove_duplicates(s: &ApiServer, ids: &[String]) -> Result<usize, ApiError> {
+    let changed = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "node references or duplicates changed",
+        )
+    };
+    let targets: HashSet<_> = ids.iter().map(|id| id.trim()).collect();
+    if targets.contains("") {
+        return Err(changed());
+    }
+    let mut protected = HashSet::new();
+    let mut protect = |value: &str| {
+        if !value.trim().is_empty() {
+            protected.insert(value.trim().to_lowercase());
+        }
+    };
+    let orch = s.ensure_orchestrator();
+    let status = orch.status();
+    if status.running {
+        for id in orch.resolve_all_group_selections().await.values() {
+            protect(id);
+        }
+        protect(&status.active_node_id);
+        protect(&status.active_tag);
+    }
+    let revision = s.store.change_counter();
+    let active = s.runtime_state().active_node_id;
+    protect(&active);
+    protect(
+        &s.tailscale_config(false)
+            .map_err(ApiError::internal)?
+            .detour_id,
+    );
+    for g in s
+        .store
+        .list_groups()
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        protect(&g.detour_id);
+        protect(&g.selected_node_id);
+        for id in g.node_ids {
+            protect(&id);
+        }
+    }
+    for listener in s.store.try_list_listeners().map_err(|_| changed())? {
+        protect(&listener.target_outbound);
+        for id in listener.node_ids {
+            protect(&id);
+        }
+        if let Some(policy) = listener.routing_policy {
+            protect(&policy.custom_final_outbound);
+            for rule in policy.custom_rules {
+                protect(&rule.outbound);
+            }
+        }
+    }
+    for profile in s.profile_summaries().map_err(ApiError::internal)?.0 {
+        protect(&profile.meta.preferred_node_id);
+        for outbound in profile.referenced_outbounds.ok_or_else(changed)? {
+            protect(&outbound);
+        }
+    }
+    let nodes = s.store.try_list_nodes().map_err(|_| changed())?;
+    for node in &nodes {
+        protect(&node.detour_id);
+    }
+
+    // Keep the field exclusions in sync with frontend/src/lib/nodeDedup.ts.
+    // New connection options participate in equality by default.
+    let mut retained = HashMap::new();
+    let mut removing = Vec::new();
+    for mut node in nodes {
+        let removing_node = targets.contains(node.id.as_str());
+        if removing_node
+            && [
+                &node.id,
+                &format!("node-{}", node.id),
+                &node.name,
+                &node.display_name(),
+            ]
+            .iter()
+            .any(|key| protected.contains(&key.trim().to_lowercase()))
+        {
+            return Err(changed());
+        }
+        // Never remove a newly favoured copy in favour of an ordinary one.
+        let preferred = node.favorite
+            || node.id == active
+            || (status.running && node.id == status.active_node_id);
+        node.address = node.address.trim().to_lowercase();
+        let mut key = serde_json::to_value(node).map_err(|_| changed())?;
+        key.as_object_mut().ok_or_else(changed)?.retain(|k, _| {
+            !matches!(
+                k.as_str(),
+                "id" | "sub_id"
+                    | "group"
+                    | "tags"
+                    | "name"
+                    | "user_alias"
+                    | "favorite"
+                    | "latency"
+                    | "ping_ms"
+                    | "down_speed_mbps"
+                    | "up_speed_mbps"
+            )
+        });
+        if removing_node {
+            removing.push((key, preferred));
+        } else {
+            *retained.entry(key).or_insert(false) |= preferred;
+        }
+    }
+    if removing.len() != targets.len()
+        || removing
+            .iter()
+            .any(|(key, preferred)| retained.get(key).is_none_or(|kept| *preferred && !kept))
+    {
+        return Err(changed());
+    }
+    if !s
+        .store
+        .delete_verified_duplicates(&targets, revision)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(changed());
+    }
+    Ok(targets.len())
+}
+
 pub async fn handle_batch_nodes(
     State(s): State<Arc<ApiServer>>,
     Json(req): Json<BatchNodesReq>,
@@ -591,17 +723,21 @@ pub async fn handle_batch_nodes(
     if action.is_empty() {
         action = "update".into();
     }
-    if action != "update" && action != "delete" {
+    if !matches!(action.as_str(), "update" | "delete" | "deduplicate") {
         return Err(ApiError::bad_request("invalid batch action"));
     }
 
     let _op = s.op_mu.lock().await;
-    let mut seen = HashSet::with_capacity(req.ids.len());
     let mut updated = 0usize;
     let mut deleted = 0usize;
     let mut deleted_active = false;
-
-    for raw_id in &req.ids {
+    let mut individual_ids = req.ids.as_slice();
+    if action == "deduplicate" {
+        deleted = remove_duplicates(&s, &req.ids).await?;
+        individual_ids = &[];
+    }
+    let mut seen = HashSet::with_capacity(individual_ids.len());
+    for raw_id in individual_ids {
         let id = raw_id.trim();
         if id.is_empty() || !seen.insert(id.to_string()) {
             continue;
@@ -1017,4 +1153,80 @@ pub async fn handle_apply_listeners(
     s.set_listener_health_state("");
     drop(_op);
     Ok(Json(s.build_status_payload().await))
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+    use crate::config::Protocol;
+
+    #[tokio::test]
+    async fn dedup_revalidates_references_and_retained_copy_before_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::storage::Store::open(&dir.path().join("test.db")).unwrap());
+        let s = ApiServer::new(store, crate::appconfig::AppConfig::default());
+        let base = Node {
+            id: "a".into(),
+            name: "Primary".into(),
+            protocol: Protocol::Socks,
+            address: "example.invalid".into(),
+            port: 1080,
+            ..Default::default()
+        };
+        let copy = Node {
+            id: "b".into(),
+            name: "Spare".into(),
+            ..base.clone()
+        };
+        let mut other = Node {
+            id: "c".into(),
+            port: 1081,
+            ..base.clone()
+        };
+        s.store
+            .add_multiple(&[base, copy.clone(), other.clone()])
+            .unwrap();
+        let delete = |ids: &[&str]| {
+            handle_batch_nodes(
+                State(s.clone()),
+                Json(serde_json::from_value(json!({"action":"deduplicate", "ids":ids})).unwrap()),
+            )
+        };
+        // A competing edit adds a relay after the user saw the preview.
+        let revision = s.store.change_counter();
+        other.detour_id = "b".into();
+        s.store.update_node(&other).unwrap();
+        assert!(!s
+            .store
+            .delete_verified_duplicates(&HashSet::from(["b"]), revision)
+            .unwrap());
+        assert!(s.store.get_node("b").is_some());
+        assert_eq!(
+            delete(&["b"]).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(s.store.get_node("c").unwrap().detour_id, "b");
+        other.detour_id.clear();
+        s.store.update_node(&other).unwrap();
+        assert_eq!(
+            delete(&["a", "b"]).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            delete(&["b", "c"]).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(s.store.list_nodes().len(), 3);
+        let mut favorite = copy.clone();
+        favorite.favorite = true;
+        s.store.update_node(&favorite).unwrap();
+        assert_eq!(
+            delete(&["b"]).await.unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        s.store.update_node(&copy).unwrap();
+        let result = delete(&["b"]).await.unwrap();
+        assert_eq!(result.0["deleted"], 1);
+        assert!(s.store.get_node("a").is_some() && s.store.get_node("b").is_none());
+    }
 }

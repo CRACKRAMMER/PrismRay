@@ -61,7 +61,7 @@ fun resolveReleaseSigning(): Map<String, String>? {
 
 val releaseSigning = resolveReleaseSigning()
 
-val repoVersionName = tauriProperties.getProperty("tauri.android.versionName", "2.0.1").trim().ifEmpty { "2.0.1" }
+val repoVersionName = tauriProperties.getProperty("tauri.android.versionName", "2.0.2").trim().ifEmpty { "2.0.2" }
 val baseVersionName = System.getenv("PRISMRAY_ANDROID_LOCAL_BASE_VERSION")?.trim().orEmpty().ifEmpty { repoVersionName }
 val localBuildSeq = System.getenv("PRISMRAY_ANDROID_LOCAL_BUILD_SEQ")?.trim()?.toIntOrNull()?.takeIf { it in 1..998 }
 

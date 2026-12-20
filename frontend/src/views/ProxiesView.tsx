@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { InlineButton, InlineInput } from "@/components/ui/inline.tsx";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -50,8 +50,11 @@ import {
   nodeMatchesFilterTabs,
   sortNodesByMetric,
 } from "../lib/helpers.ts";
+import { duplicateNodeIds } from "../lib/nodeDedup.ts";
+import { copyTextSafe } from "../lib/clipboard.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, ContextInspector, useIsMobile } from "../components/ContextInspector.tsx";
+import { DeleteRecordsDialog, type DeleteRequest } from "../components/DeleteRecordsDialog.tsx";
 import { HelpTip } from "../components/HelpTip.tsx";
 import { HoverPopover, TruncateTip } from "../components/HoverPopover.tsx";
 import { NodeContextMenu, type NodeContextMenuState } from "../components/NodeContextMenu.tsx";
@@ -102,60 +105,8 @@ function canonicalStrategy(raw: string): GroupStrategy {
   return "selector";
 }
 
-function nodeDuplicateFingerprint(n: NodeConfig): string {
-  return [
-    (n.protocol || "").trim().toLowerCase(),
-    (n.address || "").trim().toLowerCase(),
-    String(n.port || 0),
-    (n.uuid || "").trim(),
-    (n.password || "").trim(),
-    (n.username || "").trim(),
-    (n.method || n.cipher || "").trim().toLowerCase(),
-    (n.flow || "").trim().toLowerCase(),
-    (n.security || "").trim().toLowerCase(),
-    String(Boolean(n.allow_insecure)),
-    (n.sni || "").trim().toLowerCase(),
-    (n.fingerprint || "").trim().toLowerCase(),
-    (n.alpn || []).map((a) => a.trim().toLowerCase()).sort().join(","),
-    (n.network || "").trim().toLowerCase(),
-    (n.host || "").trim().toLowerCase(),
-    (n.path || "").trim(),
-    (n.service_name || "").trim(),
-    (n.public_key || "").trim(),
-    (n.short_id || "").trim(),
-    (n.peer_public_key || "").trim(),
-  ].join("|");
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (window.PrismRayAndroid?.copyToClipboard?.(text)) {
-      return true;
-    }
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below.
-  }
-  try {
-    const el = document.createElement("textarea");
-    el.value = text;
-    el.setAttribute("readonly", "");
-    el.style.position = "fixed";
-    el.style.opacity = "0";
-    document.body.appendChild(el);
-    el.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function ProxiesView() {
+  const fieldId = useId();
   const {
     tr,
     locale,
@@ -163,6 +114,11 @@ export function ProxiesView() {
     isProxyRunning,
     nodes,
     groups,
+    listeners,
+    profiles,
+    activeProfileId,
+    tailscaleDetourId,
+    routing,
     subscriptions,
     customNodeTabs,
     saveCustomNodeTabs,
@@ -171,6 +127,7 @@ export function ProxiesView() {
     healthSettings,
     highLatencyMs,
     updateHighLatencyMs,
+    activeTab,
     pendingAction,
     consumePendingAction,
     refreshAll,
@@ -184,6 +141,9 @@ export function ProxiesView() {
   const [probeMode, setProbeMode] = useState<ProbeMode>("urltest");
   const [sortField, setSortField] = useState<NodeSortField>("default");
   const [sortDir, setSortDir] = useState<SortDirection>("asc");
+  const sortDirectionLabel = locale === "zh-CN"
+    ? (sortDir === "asc" ? "改为降序排列" : "改为升序排列")
+    : (sortDir === "asc" ? "Sort descending" : "Sort ascending");
   const [sortStatus, setSortStatus] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [probingBatch, setProbingBatch] = useState(false);
@@ -191,17 +151,19 @@ export function ProxiesView() {
   const [probingGroupIds, setProbingGroupIds] = useState<Set<string>>(() => new Set());
 
   const [savingTabs, setSavingTabs] = useState(false);
+  const [deletion, setDeletion] = useState<DeleteRequest | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
 
   const isMobile = useIsMobile();
-  const [inspectorMode, setInspectorMode] = useState<null | "node" | "qr" | "group">(null);
+  const [inspectorMode, setInspectorMode] = useState<null | "node" | "group">(null);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [editingNode, setEditingNode] = useState<NodeConfig | null>(null);
-  const [qrState, setQrState] = useState<{ open: boolean; name: string; uri: string }>({
-    open: false,
-    name: "",
-    uri: "",
-  });
+  const [qrState, setQrState] = useState<{ name: string; uri: string } | null>(null);
+  const qrRequest = useRef(0);
+  useLayoutEffect(() => {
+    if (activeTab !== "proxies") setQrState(null);
+    return () => { qrRequest.current++; };
+  }, [activeTab, inspectorMode, editingNode]);
   const [contextMenu, setContextMenu] = useState<NodeContextMenuState | null>(null);
   const lastContextMenuAtRef = useRef<number>(0);
   const listStageRef = useRef<HTMLDivElement | null>(null);
@@ -228,12 +190,12 @@ export function ProxiesView() {
   };
 
   useEffect(() => {
-    if (pendingAction === "quick-create:node") {
+    if (activeTab === "proxies" && pendingAction === "quick-create:node") {
       consumePendingAction("quick-create:node");
       setEditingNode(null);
       setInspectorMode("node");
     }
-  }, [pendingAction, consumePendingAction]);
+  }, [activeTab, pendingAction, consumePendingAction]);
 
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupName, setGroupName] = useState("");
@@ -666,40 +628,46 @@ export function ProxiesView() {
     [displayedNodes],
   );
 
-  const duplicateNodeIds = useMemo(() => {
-    const buckets = new Map<string, NodeConfig[]>();
-    for (const n of displayedNodes) {
-      const fp = nodeDuplicateFingerprint(n);
-      const list = buckets.get(fp);
-      if (list) list.push(n);
-      else buckets.set(fp, [n]);
-    }
-    const activeId = status?.active_node_id || "";
-    const dropIds: string[] = [];
-    for (const list of buckets.values()) {
-      if (list.length <= 1) continue;
-      const ranked = [...list].sort((a, b) => {
-        const aAct = a.id === activeId ? 1 : 0;
-        const bAct = b.id === activeId ? 1 : 0;
-        if (aAct !== bAct) return bAct - aAct;
-        const aFav = a.favorite ? 1 : 0;
-        const bFav = b.favorite ? 1 : 0;
-        if (aFav !== bFav) return bFav - aFav;
-        const aLat = a.latency && a.latency > 0 ? a.latency : Number.MAX_SAFE_INTEGER;
-        const bLat = b.latency && b.latency > 0 ? b.latency : Number.MAX_SAFE_INTEGER;
-        return aLat - bLat;
+  const duplicates = useMemo(() => duplicateNodeIds(displayedNodes, {
+    nodes, groups, listeners, routing, profiles, activeProfileId, status, tailscaleDetourId,
+  }), [displayedNodes, nodes, groups, listeners, routing, profiles, activeProfileId, status, tailscaleDetourId]);
+
+  // A subscription refresh or profile edit may race with the confirmation dialog.
+  // Recheck the same visible IDs against current records before deleting anything.
+  const confirmDuplicateIds = async (ids: string[]) => {
+    try {
+      const [nodes, groups, listeners, routing, status, profiles, tailscale] = await Promise.all([
+        api.listNodes(), api.listGroups(), api.listListeners(), api.getRouting(),
+        api.getStatus(), api.listProfiles(), api.getTailscale(),
+      ]);
+      const fresh = new Map(nodes.map((node) => [node.id, node]));
+      const visible = displayedNodes.flatMap((node) => fresh.get(node.id) || []);
+      const checked = duplicateNodeIds(visible, {
+        nodes, groups, listeners, routing, status,
+        profiles: profiles.profiles, activeProfileId: profiles.active_id,
+        tailscaleDetourId: tailscale.config.detour_id ?? "",
       });
-      for (let i = 1; i < ranked.length; i += 1) {
-        dropIds.push(ranked[i].id);
+      if (!checked) {
+        notify(tr("proxies.dedupIncomplete"), "warning");
+        return false;
       }
+      const current = new Set(checked);
+      if (current.size !== ids.length || ids.some((id) => !current.has(id))) {
+        notify(tr("proxies.dedupChanged"), "warning");
+        await refreshAll();
+        return false;
+      }
+      return true;
+    } catch {
+      notify(tr("proxies.dedupIncomplete"), "warning");
+      return false;
     }
-    return dropIds;
-  }, [displayedNodes, status?.active_node_id]);
+  };
 
   const handleCopyNodeUri = async (node: NodeConfig) => {
     try {
       const res = await api.getNodeUri(node.id);
-      const ok = await copyTextToClipboard(res.uri);
+      const ok = await copyTextSafe(res.uri);
       if (ok) {
         notify(tr("toast.copied"));
       } else {
@@ -733,43 +701,35 @@ export function ProxiesView() {
     }
   };
 
-  const handleCleanTimedOut = async () => {
-    if (timedOutNodes.length === 0) {
-      notify(tr("proxies.noTimedOutNodes"), "warning");
-      return;
-    }
-    setBatchBusy(true);
-    try {
-      const ids = timedOutNodes.map((n) => n.id);
-      const res = await api.batchNodes({ action: "delete", ids });
-      const dropSet = new Set(ids);
-      setSelectedIds((prev) => prev.filter((id) => !dropSet.has(id)));
-      await refreshAll();
-      notify(tr("proxies.cleanedTimedOut", { count: res.deleted }));
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    } finally {
-      setBatchBusy(false);
-    }
-  };
-
-  const handleDeduplicateNodes = async () => {
-    if (duplicateNodeIds.length === 0) {
-      notify(tr("proxies.noDuplicateNodes"), "warning");
-      return;
-    }
-    setBatchBusy(true);
-    try {
-      const res = await api.batchNodes({ action: "delete", ids: duplicateNodeIds });
-      const dropSet = new Set(duplicateNodeIds);
-      setSelectedIds((prev) => prev.filter((id) => !dropSet.has(id)));
-      await refreshAll();
-      notify(tr("proxies.deduplicatedNodes", { count: res.deleted }));
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    } finally {
-      setBatchBusy(false);
-    }
+  const confirmBatchDelete = (ids: string[], kind: "selection" | "timeout" | "duplicate") => {
+    if (!ids.length || batchBusy) return;
+    const label = kind === "selection" ? tr("proxies.deleteSelected", { count: ids.length })
+      : `${tr(kind === "timeout" ? "proxies.cleanTimedOut" : "proxies.deduplicate")} (${ids.length})`;
+    setDeletion({
+      message: locale === "zh-CN" ? `${label}？此操作无法撤销。` : `${label}? This cannot be undone.`,
+      perform: async () => {
+        setBatchBusy(true);
+        try {
+          if (kind === "duplicate" && !(await confirmDuplicateIds(ids))) return;
+          const res = await api.batchNodes({ action: kind === "duplicate" ? "deduplicate" : "delete", ids });
+          const dropped = new Set(ids);
+          setSelectedIds((prev) => prev.filter((id) => !dropped.has(id)));
+          await refreshAll();
+          const key = kind === "selection" ? "proxies.deletedSelected"
+            : kind === "timeout" ? "proxies.cleanedTimedOut" : "proxies.deduplicatedNodes";
+          notify(tr(key, { count: res.deleted }));
+        } catch (err) {
+          if (kind === "duplicate" && (err as { response?: { status?: number } })?.response?.status === 409) {
+            notify(tr("proxies.dedupChanged"), "warning");
+            await refreshAll();
+          } else {
+            notify(formatApiError(err), "error");
+          }
+        } finally {
+          setBatchBusy(false);
+        }
+      },
+    });
   };
 
   const handleBatchExportSelected = async () => {
@@ -791,28 +751,12 @@ export function ProxiesView() {
         notify(tr("proxies.copyUriFailed"), "error");
         return;
       }
-      const ok = await copyTextToClipboard(uris.join("\n"));
+      const ok = await copyTextSafe(uris.join("\n"));
       if (ok) {
         notify(tr("proxies.exportedSelectedUris", { count: uris.length }));
       } else {
         notify(tr("proxies.copyUriFailed"), "error");
       }
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    } finally {
-      setBatchBusy(false);
-    }
-  };
-
-  const handleBatchDeleteSelected = async () => {
-    if (selectedValidIds.length === 0) return;
-    setBatchBusy(true);
-    try {
-      const ids = [...selectedValidIds];
-      const res = await api.batchNodes({ action: "delete", ids });
-      setSelectedIds([]);
-      await refreshAll();
-      notify(tr("proxies.deletedSelected", { count: res.deleted }));
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
@@ -829,6 +773,16 @@ export function ProxiesView() {
     }
   };
 
+  const confirmDeleteNode = (id: string) => {
+    const node = nodes.find((n) => n.id === id);
+    if (!node) return;
+    const name = node.user_alias || node.name;
+    setDeletion({
+      message: locale === "zh-CN" ? `删除节点“${name}”？` : `Delete node “${name}”?`,
+      perform: () => handleDeleteNode(id),
+    });
+  };
+
   const handleDeleteNode = async (id: string) => {
     try {
       await api.deleteNode(id);
@@ -840,11 +794,14 @@ export function ProxiesView() {
   };
 
   const handleOpenQR = async (node: NodeConfig) => {
+    if (activeTab !== "proxies") return;
+    const request = ++qrRequest.current;
     try {
       const res = await api.getNodeUri(node.id);
-      setQrState({ open: true, name: node.user_alias || node.name, uri: res.uri });
-      setInspectorMode("qr");
+      if (request !== qrRequest.current) return;
+      setQrState({ name: node.user_alias || node.name, uri: res.uri });
     } catch (err) {
+      if (request !== qrRequest.current) return;
       notify(formatApiError(err), "error");
     }
   };
@@ -950,7 +907,8 @@ export function ProxiesView() {
 
   const handleSubmitGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!groupName.trim()) return;
+    if (savingGroup || !groupName.trim()) return;
+    const editor = e.currentTarget;
     setSavingGroup(true);
     try {
       let nextSelected = "";
@@ -1025,7 +983,7 @@ export function ProxiesView() {
         await api.createGroup(payload);
         notify(locale === "zh-CN" ? "策略分组已创建" : "Policy group created");
       }
-      closeGroupForm();
+      if (editor.isConnected) closeGroupForm();
       await refreshAll();
     } catch (err) {
       notify(formatApiError(err), "error");
@@ -1371,7 +1329,7 @@ export function ProxiesView() {
 
         <InlineButton
           type="button"
-          onClick={() => void handleDeleteNode(n.id)}
+          onClick={() => confirmDeleteNode(n.id)}
           title={tr("action.delete")}
           aria-label={`${tr("action.delete")} ${displayName}`}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-destructive/15 hover:text-destructive"
@@ -1609,7 +1567,10 @@ export function ProxiesView() {
                         </InlineButton>
                         <InlineButton
                           type="button"
-                          onClick={() => void handleDeleteGroup(g.id)}
+                          onClick={() => setDeletion({
+                            message: locale === "zh-CN" ? `删除分组“${g.name}”？` : `Delete group “${g.name}”?`,
+                            perform: () => handleDeleteGroup(g.id),
+                          })}
                           title={tr("action.delete")}
                           aria-label={`${tr("action.delete")} ${g.name}`}
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-[color,background-color,transform] duration-150 active:scale-[0.95] hover:bg-destructive/15 hover:text-destructive"
@@ -1916,8 +1877,8 @@ export function ProxiesView() {
             {sortField !== "default" ? (
               <InlineButton
                 type="button"
-                onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
-                aria-label="Toggle sort order"
+                onClick={() => handleSortFieldChange(sortField)}
+                aria-label={sortDirectionLabel}
                 className="inline-flex h-8 w-8 items-center justify-center rounded-[6px] border border-border bg-background text-muted-foreground hover:text-foreground"
               >
                 {sortDir === "asc" ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />}
@@ -2030,7 +1991,7 @@ export function ProxiesView() {
                 size="sm"
                 variant="destructive"
                 disabled={batchBusy}
-                onClick={() => void handleBatchDeleteSelected()}
+                onClick={() => confirmBatchDelete(selectedValidIds, "selection")}
               >
                 <Trash2 className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
                 {tr("proxies.deleteSelected", { count: selectedValidIds.length })}
@@ -2044,7 +2005,7 @@ export function ProxiesView() {
               size="sm"
               variant="outline"
               disabled={batchBusy}
-              onClick={() => void handleCleanTimedOut()}
+              onClick={() => confirmBatchDelete(timedOutNodes.map((node) => node.id), "timeout")}
               title={tr("proxies.cleanTimedOutHint")}
             >
               <Eraser className="mr-1.5 h-3.5 w-3.5 text-destructive" aria-hidden="true" />
@@ -2052,17 +2013,17 @@ export function ProxiesView() {
             </Button>
           ) : null}
 
-          {duplicateNodeIds.length > 0 ? (
+          {duplicates && duplicates.length > 0 ? (
             <Button
               type="button"
               size="sm"
               variant="outline"
               disabled={batchBusy}
-              onClick={() => void handleDeduplicateNodes()}
+              onClick={() => confirmBatchDelete(duplicates, "duplicate")}
               title={tr("proxies.deduplicateHint")}
             >
               <Sparkles className="mr-1.5 h-3.5 w-3.5 text-primary" aria-hidden="true" />
-              {tr("proxies.deduplicate")} ({duplicateNodeIds.length})
+              {tr("proxies.deduplicate")} ({duplicates.length})
             </Button>
           ) : null}
 
@@ -2156,7 +2117,7 @@ export function ProxiesView() {
                       label: tr("action.delete"),
                       icon: <Trash2 className="h-4 w-4" />,
                       tone: "danger",
-                      onClick: () => void handleDeleteNode(n.id),
+                      onClick: () => confirmDeleteNode(n.id),
                     },
                   ]}
                 >
@@ -2479,7 +2440,7 @@ export function ProxiesView() {
                     label: tr("action.delete"),
                     icon: <Trash2 className="h-4 w-4" />,
                     tone: "danger",
-                    onClick: () => void handleDeleteNode(n.id),
+                    onClick: () => confirmDeleteNode(n.id),
                   },
                 ]}
               >
@@ -2614,22 +2575,22 @@ export function ProxiesView() {
         onShareQr={(node) => void handleOpenQR(node)}
         onCopyUri={(node) => void handleCopyNodeUri(node)}
         onCloneNode={(node) => void handleCloneNode(node)}
-        onDeleteNode={(id) => void handleDeleteNode(id)}
+        onDeleteNode={confirmDeleteNode}
       />
+
+      <DeleteRecordsDialog request={deletion} onClose={() => setDeletion(null)} />
 
       {/* Right Context Inspector for Node Details / Editor / Group Editor / QR Share */}
       <ContextInspector
         open={inspectorMode !== null}
         title={
-          inspectorMode === "qr"
-            ? `${tr("proxies.qrTitle")} — ${qrState.name}`
-            : inspectorMode === "group"
-              ? editingGroupId
-                ? `${tr("proxies.editGroup")} — ${groupName}`
-                : tr("proxies.addGroup")
-              : inspectedNode
-                ? `${tr("action.edit")} — ${inspectedNode.user_alias || inspectedNode.name}`
-                : tr("proxies.addNode")
+          inspectorMode === "group"
+            ? editingGroupId
+              ? `${tr("proxies.editGroup")} — ${groupName}`
+              : tr("proxies.addGroup")
+            : inspectedNode
+              ? `${tr("action.edit")} — ${inspectedNode.user_alias || inspectedNode.name}`
+              : tr("proxies.addNode")
         }
         subtitle={
           inspectorMode === "node"
@@ -2643,16 +2604,15 @@ export function ProxiesView() {
           else setInspectorMode(null);
         }}
       >
-        {inspectorMode === "qr" ? (
-          <QRSharePanel nodeName={qrState.name} uri={qrState.uri} onClose={() => setInspectorMode(null)} />
-        ) : inspectorMode === "group" ? (
+        {inspectorMode === "group" ? (
           <form onSubmit={(e) => void handleSubmitGroup(e)} className="space-y-4 text-xs">
-            <div className="space-y-3">
+            <fieldset className="min-w-0 space-y-3" disabled={savingGroup}>
               <div className="space-y-1">
-                <label className="text-xs font-medium text-muted-foreground">
+                <label htmlFor={`${fieldId}-group-name`} className="text-xs font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "分组名称" : "Group Name"}
                 </label>
                 <Input
+                  id={`${fieldId}-group-name`}
                   placeholder={locale === "zh-CN" ? "分组名称 (例如 Auto / HK / LB)" : "Group name"}
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
@@ -2860,6 +2820,7 @@ export function ProxiesView() {
                         <label className="truncate text-xs font-medium text-muted-foreground">{tr("proxies.groupHighLatency")}</label>
                       </div>
                       <Input
+                        aria-label={tr("proxies.groupHighLatency")}
                         type="number"
                         min={100}
                         max={10000}
@@ -2876,6 +2837,7 @@ export function ProxiesView() {
                 <div className="space-y-1">
                   <label className="block text-xs font-medium text-muted-foreground">{tr("proxies.groupHighLatency")}</label>
                   <Input
+                    aria-label={tr("proxies.groupHighLatency")}
                     type="number"
                     min={100}
                     max={10000}
@@ -2933,7 +2895,7 @@ export function ProxiesView() {
                 onChangeNodeIds={setGroupNodeIds}
                 label={locale === "zh-CN" ? "组内节点（支持搜索与按标签页筛选）" : "Group Member Nodes (Search & Tab Filter)"}
               />
-            </div>
+            </fieldset>
 
             <div className="flex justify-end gap-2 border-t border-border pt-3">
               <Button type="button" variant="ghost" size="sm" onClick={closeGroupForm}>
@@ -2991,6 +2953,7 @@ export function ProxiesView() {
                   size="sm"
                   variant="ghost"
                   onClick={() => void handleToggleFavorite(inspectedNode)}
+                  aria-pressed={Boolean(inspectedNode.favorite)}
                   aria-label={tr("proxies.tabFavorites")}
                 >
                   <Star
@@ -3013,13 +2976,22 @@ export function ProxiesView() {
         ) : null}
       </ContextInspector>
 
+      {/* Sharing a saved node must leave its unsaved editor mounted underneath. */}
+      <ContextInspector
+        open={activeTab === "proxies" && Boolean(qrState)}
+        title={`${tr("proxies.qrTitle")} — ${qrState?.name || ""}`}
+        onClose={() => setQrState(null)}
+      >
+        {qrState && <QRSharePanel nodeName={qrState.name} uri={qrState.uri} onClose={() => setQrState(null)} />}
+      </ContextInspector>
+
       {/* Mobile Bottom Sheet for Protocol Filter, Sort Order, View Mode & Probe Type */}
       {isMobile ? (
         <BottomSheetDialog open={filterSheetOpen} title={tr("mobile.filterSheet")} onClose={() => setFilterSheetOpen(false)}>
           <div className="space-y-3 text-xs">
             <div className="space-y-1">
               <label className="font-medium text-muted-foreground">{tr("proxies.allProtocols")}</label>
-              <Select value={protoFilter} onChange={(e) => setProtoFilter(e.target.value)}>
+              <Select aria-label={tr("proxies.allProtocols")} value={protoFilter} onChange={(e) => setProtoFilter(e.target.value)}>
                 <option value="all">{tr("proxies.allProtocols")}</option>
                 {ALL_PROTOCOLS.map((p) => (
                   <option key={p} value={p}>
@@ -3033,6 +3005,7 @@ export function ProxiesView() {
               <div className="flex gap-2">
                 <Select
                   className="flex-1"
+                  aria-label={tr("proxies.sortBy")}
                   value={sortField}
                   onChange={(e) => handleSortFieldChange(e.target.value as NodeSortField)}
                 >
@@ -3045,7 +3018,7 @@ export function ProxiesView() {
                   <option value="protocol">{tr("proxies.sortProtocol")}</option>
                 </Select>
                 {sortField !== "default" ? (
-                  <Button type="button" variant="outline" onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}>
+                  <Button type="button" variant="outline" aria-label={sortDirectionLabel} onClick={() => handleSortFieldChange(sortField)}>
                     {sortDir === "asc" ? <ArrowUp className="h-4 w-4" /> : <ArrowDown className="h-4 w-4" />}
                   </Button>
                 ) : null}
@@ -3053,7 +3026,7 @@ export function ProxiesView() {
             </div>
             <div className="space-y-1">
               <label className="font-medium text-muted-foreground">{tr("proxies.probeMode")}</label>
-              <Select value={probeMode} onChange={(e) => setProbeMode(e.target.value as ProbeMode)}>
+              <Select aria-label={tr("proxies.probeMode")} value={probeMode} onChange={(e) => setProbeMode(e.target.value as ProbeMode)}>
                 <option value="urltest">{tr("proxies.probeModeUrl")}</option>
                 <option value="ping">{tr("proxies.probeModePing")}</option>
                 <option value="speed">{tr("proxies.probeModeSpeed")}</option>
@@ -3064,6 +3037,7 @@ export function ProxiesView() {
               <label className="font-medium text-muted-foreground">{tr("settings.highLatencyThreshold")}</label>
               <div className="flex items-center gap-2">
                 <Input
+                  aria-label={tr("settings.highLatencyThreshold")}
                   type="number"
                   min={100}
                   max={10000}
@@ -3090,9 +3064,10 @@ export function ProxiesView() {
             </div>
             <div className="space-y-1">
               <label className="font-medium text-muted-foreground">{tr("settings.nodeViewMode")}</label>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label={tr("settings.nodeViewMode")}>
                 <Button
                   type="button"
+                  aria-pressed={nodeViewMode === "grid"}
                   variant={nodeViewMode === "grid" ? "default" : "outline"}
                   onClick={() => setNodeViewMode("grid")}
                 >
@@ -3101,6 +3076,7 @@ export function ProxiesView() {
                 </Button>
                 <Button
                   type="button"
+                  aria-pressed={nodeViewMode === "list"}
                   variant={nodeViewMode === "list" ? "default" : "outline"}
                   onClick={() => setNodeViewMode("list")}
                 >

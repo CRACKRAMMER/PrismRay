@@ -6,7 +6,8 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Loader2, QrCode, X } from "lucide-react";
 import QRCode from "qrcode";
 import { type NodeConfig, api, formatApiError } from "../lib/api.ts";
-import { ALL_PROTOCOLS } from "../lib/helpers.ts";
+import { copyTextSafe } from "../lib/clipboard.ts";
+import { ALL_PROTOCOLS, nodeNeedsXray, nodeSupportsXray } from "../lib/helpers.ts";
 import {
   type ClientPoint,
   isPointOutsideRect,
@@ -107,43 +108,37 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
   const fieldId = useId();
   const { locale, tr, notify, nodes, groups, subscriptions, customNodeTabs, saveCustomNodeTabs } = useAppStore();
 
-  const [form, setForm] = useState<Omit<NodeConfig, "id">>({ ...EMPTY_NODE });
-  const [alpnText, setAlpnText] = useState("");
-  const [localAddrText, setLocalAddrText] = useState("10.0.0.2/32");
-  const [reservedText, setReservedText] = useState("");
+  // Each editor is keyed by node ID. Keep only edited fields locally so that
+  // refreshes from the inspector's favourite and probe actions cannot erase them.
+  const [edits, setEdits] = useState<Partial<Omit<NodeConfig, "id">>>({});
+  const form = { ...EMPTY_NODE, ...initialNode, ...edits };
+  const [alpnDraft, setAlpnText] = useState<string | null>(null);
+  const [localAddrDraft, setLocalAddrText] = useState<string | null>(null);
+  const [reservedDraft, setReservedText] = useState<string | null>(null);
+  const alpnText = alpnDraft ?? (form.alpn || []).join(", ");
+  const localAddrText = localAddrDraft ?? (form.local_addresses || []).join(", ");
+  const reservedText = reservedDraft ?? (form.reserved || []).join(", ");
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
 
-  useEffect(() => {
-    if (initialNode) {
-      setForm({ ...EMPTY_NODE, ...initialNode });
-      setAlpnText((initialNode.alpn || []).join(", "));
-      setLocalAddrText((initialNode.local_addresses || ["10.0.0.2/32"]).join(", "));
-      setReservedText((initialNode.reserved || []).join(", "));
-    } else {
-      setForm({ ...EMPTY_NODE });
-      setAlpnText("");
-      setLocalAddrText("10.0.0.2/32");
-      setReservedText("");
-    }
-    setFormError("");
-  }, [initialNode]);
-
   const setField = <K extends keyof Omit<NodeConfig, "id">>(key: K, value: Omit<NodeConfig, "id">[K]) => {
-    setForm((prev) => ({ ...prev, [key]: value }));
+    setEdits((prev) => ({ ...prev, [key]: value }));
   };
 
   const handleProtocolChange = (proto: string) => {
-    setForm((prev) => ({
+    setEdits((prev) => ({
       ...prev,
       protocol: proto,
+      ...(form.engine_pref === "xray" && !nodeSupportsXray(proto) ? { engine_pref: "" } : {}),
       security: defaultSecurityForProtocol(proto),
-      network: proto === "vless" || proto === "vmess" || proto === "trojan" ? prev.network || "tcp" : "tcp",
+      network: proto === "vless" || proto === "vmess" || proto === "trojan" ? form.network || "tcp" : "tcp",
     }));
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (saving) return;
+    const editor = e.currentTarget;
     setFormError("");
     if (!form.name.trim() || !form.address.trim() || !form.port || form.port < 1 || form.port > 65535) {
       setFormError(
@@ -162,13 +157,19 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const reserved = reservedText
-      .split(",")
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+    const reserved = reservedText.trim() ? reservedText.split(",").map((s) => s.trim()) : [];
+    if (form.protocol === "wireguard" && reserved.length &&
+        (reserved.length !== 3 || !reserved.every((s) => /^\d+$/.test(s) && Number(s) <= 255))) {
+      const input = editor.elements.namedItem("reserved") as HTMLInputElement;
+      input.setCustomValidity(locale === "zh-CN"
+        ? "请留空，或输入三个 0 到 255 的整数，用逗号分隔。"
+        : "Leave blank or enter three integers from 0 to 255, separated by commas.");
+      input.reportValidity();
+      return;
+    }
 
     const payload: NodeConfig = {
-      ...(form as NodeConfig),
+      ...form,
       id: initialNode?.id || "",
       name: form.name.trim(),
       user_alias: form.user_alias?.trim() || "",
@@ -178,7 +179,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
       port: Number(form.port),
       alpn,
       local_addresses: form.protocol === "wireguard" ? localAddresses : undefined,
-      reserved: form.protocol === "wireguard" ? reserved : undefined,
+      reserved: form.protocol === "wireguard" ? reserved.map(Number) : undefined,
     };
 
     setSaving(true);
@@ -190,7 +191,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
       }
       await onSaved();
       notify(locale === "zh-CN" ? "节点已保存" : "Node saved");
-      onClose();
+      if (editor.isConnected) onClose();
     } catch (err) {
       setFormError(formatApiError(err));
     } finally {
@@ -202,12 +203,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
   const proto = form.protocol;
   const showsTransport = ["vless", "vmess", "trojan", "shadowsocks", "anytls"].includes(proto);
   const showsTLS = proto !== "wireguard";
-  const isXrayExclusive =
-    form.engine_pref === "xray" ||
-    (proto === "vless" &&
-      (form.network === "xhttp" ||
-        Boolean(form.vless_encryption?.trim()) ||
-        Boolean(form.mldsa65_verify?.trim())));
+  const isXrayExclusive = nodeNeedsXray(form);
   const eligibleDetourGroups = groups.filter((g) => {
     const st = (g.strategy || "").trim().toLowerCase();
     return st !== "loadbalance" && st !== "load-balance" && st !== "hash" && (g.node_ids || []).length > 0;
@@ -238,14 +234,15 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
   const handleToggleNodeTag = (tag: string, nextChecked: boolean) => {
     const clean = tag.trim();
     if (!clean) return;
-    setForm((prev) => {
+    setEdits((prev) => {
+      const tags = prev.tags ?? initialNode?.tags ?? [];
       if (nextChecked) {
-        const nextTags = Array.from(new Set([...(prev.tags || []), clean]));
+        const nextTags = Array.from(new Set([...tags, clean]));
         return { ...prev, tags: nextTags };
       }
-      const nextTags = (prev.tags || []).filter((t) => t.trim() !== clean);
-      const nextGroup = (prev.group || "").trim() === clean ? "" : prev.group;
-      return { ...prev, group: nextGroup, tags: nextTags };
+      const nextTags = tags.filter((t) => t.trim() !== clean);
+      const group = prev.group ?? initialNode?.group;
+      return { ...prev, ...(group?.trim() === clean ? { group: "" } : {}), tags: nextTags };
     });
   };
 
@@ -255,23 +252,24 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
     if (!customNodeTabs.includes(clean)) {
       await saveCustomNodeTabs([...customNodeTabs, clean]).catch(() => {});
     }
-    setForm((prev) => ({
+    setEdits((prev) => ({
       ...prev,
-      tags: Array.from(new Set([...(prev.tags || []), clean])),
+      tags: Array.from(new Set([...(prev.tags ?? initialNode?.tags ?? []), clean])),
     }));
   };
 
   return (
       <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-1 flex-col overflow-hidden">
-        <div className={embedded ? "space-y-4 text-xs" : "flex-1 space-y-5 overflow-y-auto px-5 py-4"}>
+        <fieldset disabled={saving} className={embedded ? "min-w-0 space-y-4 text-xs" : "min-w-0 flex-1 space-y-5 overflow-y-auto px-5 py-4"}>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
-              <label className={labelClass}>{locale === "zh-CN" ? "节点名称" : "Name"}</label>
-              <Input value={form.name} onChange={(e) => setField("name", e.target.value)} required />
+              <label htmlFor={`${fieldId}-name`} className={labelClass}>{locale === "zh-CN" ? "节点名称" : "Name"}</label>
+              <Input id={`${fieldId}-name`} value={form.name} onChange={(e) => setField("name", e.target.value)} required />
             </div>
             <div className="space-y-1">
-              <label className={labelClass}>{locale === "zh-CN" ? "自定义备注（别名）" : "Custom Alias"}</label>
+              <label htmlFor={`${fieldId}-user-alias`} className={labelClass}>{locale === "zh-CN" ? "自定义备注（别名）" : "Custom Alias"}</label>
               <Input
+                id={`${fieldId}-user-alias`}
                 value={form.user_alias || ""}
                 onChange={(e) => setField("user_alias", e.target.value)}
                 placeholder={locale === "zh-CN" ? "同步订阅时保留" : "Preserved across sync"}
@@ -279,8 +277,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
             </div>
 
             <div className="space-y-1 sm:col-span-2">
-              <label className={labelClass}>{tr("proxies.customTag")}</label>
+              <label htmlFor={`${fieldId}-group`} className={labelClass}>{tr("proxies.customTag")}</label>
               <Input
+                id={`${fieldId}-group`}
                 value={form.group || ""}
                 onChange={(e) => setField("group", e.target.value)}
                 placeholder={locale === "zh-CN" ? "可选分类标签，如 GCP / 自建 / 游戏（用于节点页 Tab 筛选）" : "Optional tag e.g. Self-hosted / Work"}
@@ -301,8 +300,8 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
             </div>
 
             <div className="space-y-1">
-              <label className={labelClass}>{locale === "zh-CN" ? "协议类型" : "Protocol"}</label>
-              <Select value={proto} onChange={(e) => handleProtocolChange(e.target.value)}>
+              <label htmlFor={`${fieldId}-protocol`} className={labelClass}>{locale === "zh-CN" ? "协议类型" : "Protocol"}</label>
+              <Select id={`${fieldId}-protocol`} value={proto} onChange={(e) => handleProtocolChange(e.target.value)}>
                 {ALL_PROTOCOLS.map((p) => (
                   <option key={p} value={p}>
                     {p.toUpperCase()}
@@ -312,20 +311,21 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
             </div>
 
             <div className="space-y-1">
-              <label className={labelClass}>{locale === "zh-CN" ? "内核引擎偏好" : "Engine Preference"}</label>
+              <label htmlFor={`${fieldId}-engine-pref`} className={labelClass}>{locale === "zh-CN" ? "内核引擎偏好" : "Engine Preference"}</label>
               <Select
+                id={`${fieldId}-engine-pref`}
                 value={form.engine_pref || ""}
                 onChange={(e) => setField("engine_pref", e.target.value)}
               >
                 <option value="">{locale === "zh-CN" ? "自动分派 (推荐)" : "Auto (Recommended)"}</option>
                 <option value="sing-box">sing-box</option>
-                <option value="xray">Xray-core</option>
+                <option value="xray" disabled={!nodeSupportsXray(proto)}>Xray-core</option>
               </Select>
             </div>
 
             <div className="space-y-1 sm:col-span-2">
               <div className="flex items-center gap-1.5">
-                <label className={labelClass} htmlFor="node-detour-select">
+                <label className={labelClass} htmlFor={`${fieldId}-detour`}>
                   {tr("node.detourLabel")}
                 </label>
                 <HelpTip
@@ -335,7 +335,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 />
               </div>
               <Select
-                id="node-detour-select"
+                id={`${fieldId}-detour`}
                 value={isXrayExclusive ? "" : form.detour_id || ""}
                 disabled={isXrayExclusive}
                 onChange={(e) => setField("detour_id", e.target.value)}
@@ -363,12 +363,13 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
             </div>
 
             <div className="space-y-1">
-              <label className={labelClass}>{locale === "zh-CN" ? "服务器地址" : "Server Address"}</label>
-              <Input value={form.address} onChange={(e) => setField("address", e.target.value)} required />
+              <label htmlFor={`${fieldId}-address`} className={labelClass}>{locale === "zh-CN" ? "服务器地址" : "Server Address"}</label>
+              <Input id={`${fieldId}-address`} value={form.address} onChange={(e) => setField("address", e.target.value)} required />
             </div>
             <div className="space-y-1">
-              <label className={labelClass}>{locale === "zh-CN" ? "端口" : "Port"}</label>
+              <label htmlFor={`${fieldId}-port`} className={labelClass}>{locale === "zh-CN" ? "端口" : "Port"}</label>
               <Input
+                id={`${fieldId}-port`}
                 type="number"
                 min={1}
                 max={65535}
@@ -388,8 +389,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {(proto === "vless" || proto === "vmess" || proto === "tuic") && (
                   <div className="space-y-1 sm:col-span-2">
-                    <label className={labelClass}>UUID</label>
+                    <label htmlFor={`${fieldId}-uuid`} className={labelClass}>UUID</label>
                     <Input
+                      id={`${fieldId}-uuid`}
                       value={form.uuid || ""}
                       onChange={(e) => setField("uuid", e.target.value)}
                       placeholder="00000000-0000-0000-0000-000000000000"
@@ -399,8 +401,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 {proto === "vless" && (
                   <>
                     <div className="space-y-1">
-                      <label className={labelClass}>Flow</label>
+                      <label htmlFor={`${fieldId}-flow`} className={labelClass}>Flow</label>
                       <Select
+                        id={`${fieldId}-flow`}
                         value={form.flow || ""}
                         onChange={(e) => setField("flow", e.target.value)}
                       >
@@ -410,8 +413,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                       </Select>
                     </div>
                     <div className="space-y-1">
-                      <label className={labelClass}>VLESS Encryption (v26+)</label>
+                      <label htmlFor={`${fieldId}-vless-encryption`} className={labelClass}>VLESS Encryption (v26+)</label>
                       <Input
+                        id={`${fieldId}-vless-encryption`}
                         value={form.vless_encryption || ""}
                         onChange={(e) => setField("vless_encryption", e.target.value)}
                         placeholder="none or mlkem768..."
@@ -422,8 +426,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 {proto === "vmess" && (
                   <>
                     <div className="space-y-1">
-                      <label className={labelClass}>Cipher / Security</label>
+                      <label htmlFor={`${fieldId}-cipher`} className={labelClass}>Cipher / Security</label>
                       <Select
+                        id={`${fieldId}-cipher`}
                         value={form.cipher || "auto"}
                         onChange={(e) => setField("cipher", e.target.value)}
                       >
@@ -434,8 +439,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                       </Select>
                     </div>
                     <div className="space-y-1">
-                      <label className={labelClass}>Alter ID</label>
+                      <label htmlFor={`${fieldId}-alter-id`} className={labelClass}>Alter ID</label>
                       <Input
+                        id={`${fieldId}-alter-id`}
                         type="number"
                         min={0}
                         value={form.alter_id || 0}
@@ -446,8 +452,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 )}
                 {proto === "shadowsocks" && (
                   <div className="space-y-1">
-                    <label className={labelClass}>{locale === "zh-CN" ? "加密套件" : "Method"}</label>
+                    <label htmlFor={`${fieldId}-method`} className={labelClass}>{locale === "zh-CN" ? "加密套件" : "Method"}</label>
                     <Select
+                      id={`${fieldId}-method`}
                       value={form.method || "2022-blake3-aes-128-gcm"}
                       onChange={(e) => setField("method", e.target.value)}
                     >
@@ -462,8 +469,8 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 )}
                 {(proto === "socks" || proto === "http" || proto === "naive") && (
                   <div className="space-y-1">
-                    <label className={labelClass}>{locale === "zh-CN" ? "用户名" : "Username"}</label>
-                    <Input value={form.username || ""} onChange={(e) => setField("username", e.target.value)} />
+                    <label htmlFor={`${fieldId}-username`} className={labelClass}>{locale === "zh-CN" ? "用户名" : "Username"}</label>
+                    <Input id={`${fieldId}-username`} value={form.username || ""} onChange={(e) => setField("username", e.target.value)} />
                   </div>
                 )}
                 {proto !== "vless" && proto !== "vmess" && (
@@ -499,24 +506,27 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 Hysteria2
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Up Mbps</label>
+                <label htmlFor={`${fieldId}-up-mbps`} className={labelClass}>Up Mbps</label>
                 <Input
+                  id={`${fieldId}-up-mbps`}
                   type="number"
                   value={form.up_mbps ?? 100}
                   onChange={(e) => setField("up_mbps", Number(e.target.value))}
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Down Mbps</label>
+                <label htmlFor={`${fieldId}-down-mbps`} className={labelClass}>Down Mbps</label>
                 <Input
+                  id={`${fieldId}-down-mbps`}
                   type="number"
                   value={form.down_mbps ?? 100}
                   onChange={(e) => setField("down_mbps", Number(e.target.value))}
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Obfs Type</label>
+                <label htmlFor={`${fieldId}-obfs-type`} className={labelClass}>Obfs Type</label>
                 <Select
+                  id={`${fieldId}-obfs-type`}
                   value={form.obfs_type || ""}
                   onChange={(e) => setField("obfs_type", e.target.value)}
                 >
@@ -525,23 +535,28 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 </Select>
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Obfs Password</label>
+                <label htmlFor={`${fieldId}-obfs-password`} className={labelClass}>Obfs Password</label>
                 <Input
+                  id={`${fieldId}-obfs-password`}
+                  type="password"
+                  autoComplete="off"
                   value={form.obfs_password || ""}
                   onChange={(e) => setField("obfs_password", e.target.value)}
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Hop Ports</label>
+                <label htmlFor={`${fieldId}-hop-ports`} className={labelClass}>Hop Ports</label>
                 <Input
+                  id={`${fieldId}-hop-ports`}
                   value={form.hop_ports || ""}
                   onChange={(e) => setField("hop_ports", e.target.value)}
                   placeholder="20000-50000"
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Hop Interval</label>
+                <label htmlFor={`${fieldId}-hop-interval`} className={labelClass}>Hop Interval</label>
                 <Input
+                  id={`${fieldId}-hop-interval`}
                   placeholder="30s"
                   value={form.hop_interval ?? "30s"}
                   onChange={(e) => setField("hop_interval", e.target.value)}
@@ -556,8 +571,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 TUIC v5
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Congestion Control</label>
+                <label htmlFor={`${fieldId}-congestion-control`} className={labelClass}>Congestion Control</label>
                 <Select
+                  id={`${fieldId}-congestion-control`}
                   value={form.congestion_control || "bbr"}
                   onChange={(e) => setField("congestion_control", e.target.value)}
                 >
@@ -567,8 +583,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 </Select>
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>UDP Relay Mode</label>
+                <label htmlFor={`${fieldId}-udp-relay-mode`} className={labelClass}>UDP Relay Mode</label>
                 <Select
+                  id={`${fieldId}-udp-relay-mode`}
                   value={form.udp_relay_mode || "native"}
                   onChange={(e) => setField("udp_relay_mode", e.target.value)}
                 >
@@ -592,24 +609,27 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 AnyTLS
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Check Interval</label>
+                <label htmlFor={`${fieldId}-idle-session-check-interval`} className={labelClass}>Check Interval</label>
                 <Input
+                  id={`${fieldId}-idle-session-check-interval`}
                   placeholder="30s"
                   value={form.idle_session_check_interval ?? "30s"}
                   onChange={(e) => setField("idle_session_check_interval", e.target.value)}
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Idle Timeout</label>
+                <label htmlFor={`${fieldId}-idle-session-timeout`} className={labelClass}>Idle Timeout</label>
                 <Input
+                  id={`${fieldId}-idle-session-timeout`}
                   placeholder="30s"
                   value={form.idle_session_timeout ?? "30s"}
                   onChange={(e) => setField("idle_session_timeout", e.target.value)}
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Min Idle Sessions</label>
+                <label htmlFor={`${fieldId}-min-idle-session`} className={labelClass}>Min Idle Sessions</label>
                 <Input
+                  id={`${fieldId}-min-idle-session`}
                   type="number"
                   min={0}
                   value={form.min_idle_session ?? 5}
@@ -634,8 +654,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 />
               </div>
               <div className="space-y-1 sm:col-span-2">
-                <label className={labelClass}>Peer Public Key</label>
+                <label htmlFor={`${fieldId}-peer-public-key`} className={labelClass}>Peer Public Key</label>
                 <Input
+                  id={`${fieldId}-peer-public-key`}
                   value={form.peer_public_key || ""}
                   onChange={(e) => setField("peer_public_key", e.target.value)}
                 />
@@ -650,20 +671,24 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Local Addresses (CIDR, comma separated)</label>
-                <Input value={localAddrText} onChange={(e) => setLocalAddrText(e.target.value)} />
+                <label htmlFor={`${fieldId}-local-addresses`} className={labelClass}>Local Addresses (CIDR, comma separated)</label>
+                <Input id={`${fieldId}-local-addresses`} value={localAddrText} onChange={(e) => setLocalAddrText(e.target.value)} />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>MTU</label>
+                <label htmlFor={`${fieldId}-mtu`} className={labelClass}>MTU</label>
                 <Input
+                  id={`${fieldId}-mtu`}
                   type="number"
                   value={form.mtu ?? 1408}
                   onChange={(e) => setField("mtu", Number(e.target.value))}
                 />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Reserved (e.g. 1, 2, 3)</label>
+                <label htmlFor={`${fieldId}-reserved`} className={labelClass}>Reserved (e.g. 1, 2, 3)</label>
                 <Input
+                  id={`${fieldId}-reserved`}
+                  name="reserved"
+                  onInput={(e) => e.currentTarget.setCustomValidity("")}
                   value={reservedText}
                   onChange={(e) => setReservedText(e.target.value)}
                   placeholder="0, 0, 0"
@@ -679,8 +704,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 {locale === "zh-CN" ? "传输层与 XHTTP" : "Transport & XHTTP"}
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Network</label>
+                <label htmlFor={`${fieldId}-network`} className={labelClass}>Network</label>
                 <Select
+                  id={`${fieldId}-network`}
                   value={form.network || "tcp"}
                   onChange={(e) => setField("network", e.target.value)}
                 >
@@ -694,8 +720,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
               </div>
               {form.network === "xhttp" ? (
                 <div className="space-y-1">
-                  <label className={labelClass}>XHTTP Mode</label>
+                  <label htmlFor={`${fieldId}-xhttp-mode`} className={labelClass}>XHTTP Mode</label>
                   <Select
+                    id={`${fieldId}-xhttp-mode`}
                     value={form.xhttp_mode || "auto"}
                     onChange={(e) => setField("xhttp_mode", e.target.value)}
                   >
@@ -707,17 +734,18 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 </div>
               ) : (
                 <div className="space-y-1">
-                  <label className={labelClass}>Host Header</label>
-                  <Input value={form.host || ""} onChange={(e) => setField("host", e.target.value)} />
+                  <label htmlFor={`${fieldId}-host`} className={labelClass}>Host Header</label>
+                  <Input id={`${fieldId}-host`} value={form.host || ""} onChange={(e) => setField("host", e.target.value)} />
                 </div>
               )}
               <div className="space-y-1">
-                <label className={labelClass}>Path</label>
-                <Input value={form.path || ""} onChange={(e) => setField("path", e.target.value)} placeholder="/" />
+                <label htmlFor={`${fieldId}-path`} className={labelClass}>Path</label>
+                <Input id={`${fieldId}-path`} value={form.path || ""} onChange={(e) => setField("path", e.target.value)} placeholder="/" />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>gRPC Service Name</label>
+                <label htmlFor={`${fieldId}-service-name`} className={labelClass}>gRPC Service Name</label>
                 <Input
+                  id={`${fieldId}-service-name`}
                   value={form.service_name || ""}
                   onChange={(e) => setField("service_name", e.target.value)}
                 />
@@ -732,8 +760,9 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 TLS & REALITY
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>Security</label>
+                <label htmlFor={`${fieldId}-security`} className={labelClass}>Security</label>
                 <Select
+                  id={`${fieldId}-security`}
                   value={form.security || "none"}
                   onChange={(e) => setField("security", e.target.value)}
                 >
@@ -743,12 +772,13 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 </Select>
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>SNI / ServerName</label>
-                <Input value={form.sni || ""} onChange={(e) => setField("sni", e.target.value)} />
+                <label htmlFor={`${fieldId}-sni`} className={labelClass}>SNI / ServerName</label>
+                <Input id={`${fieldId}-sni`} value={form.sni || ""} onChange={(e) => setField("sni", e.target.value)} />
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>uTLS Fingerprint</label>
+                <label htmlFor={`${fieldId}-fingerprint`} className={labelClass}>uTLS Fingerprint</label>
                 <Select
+                  id={`${fieldId}-fingerprint`}
                   value={form.fingerprint || ""}
                   onChange={(e) => setField("fingerprint", e.target.value)}
                 >
@@ -764,29 +794,32 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
                 </Select>
               </div>
               <div className="space-y-1">
-                <label className={labelClass}>ALPN (comma separated)</label>
-                <Input value={alpnText} onChange={(e) => setAlpnText(e.target.value)} placeholder="h2, http/1.1" />
+                <label htmlFor={`${fieldId}-alpn`} className={labelClass}>ALPN (comma separated)</label>
+                <Input id={`${fieldId}-alpn`} value={alpnText} onChange={(e) => setAlpnText(e.target.value)} placeholder="h2, http/1.1" />
               </div>
 
               {form.security === "reality" && (
                 <>
                   <div className="space-y-1 sm:col-span-2">
-                    <label className={labelClass}>REALITY Public Key (pbk)</label>
+                    <label htmlFor={`${fieldId}-public-key`} className={labelClass}>REALITY Public Key (pbk)</label>
                     <Input
+                      id={`${fieldId}-public-key`}
                       value={form.public_key || ""}
                       onChange={(e) => setField("public_key", e.target.value)}
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className={labelClass}>Short ID (sid)</label>
+                    <label htmlFor={`${fieldId}-short-id`} className={labelClass}>Short ID (sid)</label>
                     <Input
+                      id={`${fieldId}-short-id`}
                       value={form.short_id || ""}
                       onChange={(e) => setField("short_id", e.target.value)}
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className={labelClass}>ML-DSA-65 Verify (pqv)</label>
+                    <label htmlFor={`${fieldId}-mldsa65-verify`} className={labelClass}>ML-DSA-65 Verify (pqv)</label>
                     <Input
+                      id={`${fieldId}-mldsa65-verify`}
                       value={form.mldsa65_verify || ""}
                       onChange={(e) => setField("mldsa65_verify", e.target.value)}
                     />
@@ -815,7 +848,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
               </div>
             </div>
           )}
-        </div>
+        </fieldset>
 
         <div className={embedded ? "border-t border-border pt-3 mt-3" : "border-t px-5 py-3"}>
           <div className="mb-2 min-h-4 text-xs text-destructive" role="alert" aria-live="polite">
@@ -931,7 +964,7 @@ export function NodeFormModal({ open, initialNode, onClose, onSaved }: NodeFormM
           <X className="h-4 w-4" aria-hidden="true" />
         </InlineButton>
       </div>
-      <NodeEditorForm initialNode={initialNode} onClose={onClose} onSaved={onSaved} />
+      <NodeEditorForm key={initialNode?.id || "new-node"} initialNode={initialNode} onClose={onClose} onSaved={onSaved} />
     </dialog>
   );
 }
@@ -944,34 +977,37 @@ interface QRShareModalProps {
 }
 
 export function QRSharePanel({ nodeName, uri, onClose }: { nodeName: string; uri: string; onClose?: () => void }) {
-  const { tr } = useAppStore();
-  const [dataUrl, setDataUrl] = useState("");
-  const [copied, setCopied] = useState(false);
+  const { tr, notify } = useAppStore();
+  const [image, setImage] = useState<{ uri: string; src: string } | null>(null);
+  const [copiedUri, setCopiedUri] = useState("");
+  const copied = Boolean(uri) && copiedUri === uri;
 
   useEffect(() => {
-    setCopied(false);
+    let current = true;
+    setCopiedUri("");
+    setImage(null);
     if (uri) {
-      void QRCode.toDataURL(uri, { width: 224, margin: 2 }).then(setDataUrl).catch(() => setDataUrl(""));
-    } else {
-      setDataUrl("");
+      void QRCode.toDataURL(uri, { width: 224, margin: 2 }).then((src) => {
+        if (current) setImage({ uri, src });
+      }).catch(() => {
+        if (current) setImage(null);
+      });
     }
+    return () => { current = false; };
   }, [uri]);
 
   const handleCopy = async () => {
     if (!uri) return;
-    try {
-      await navigator.clipboard.writeText(uri);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
+    const ok = await copyTextSafe(uri);
+    setCopiedUri(ok ? uri : "");
+    if (!ok) notify(tr("toast.copyFailed"), "error");
   };
 
   return (
     <div className="flex flex-col items-center gap-3">
-      {dataUrl ? (
+      {image?.uri === uri ? (
         <div className="rounded-[10px] border border-border bg-white p-2.5">
-          <img src={dataUrl} alt={nodeName} className="h-48 w-48" />
+          <img src={image.src} alt={nodeName} className="h-48 w-48" />
         </div>
       ) : null}
       <div className="w-full rounded-[6px] border border-border bg-muted p-2.5 font-mono text-[11px] break-all text-foreground">

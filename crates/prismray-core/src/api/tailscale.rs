@@ -596,8 +596,9 @@ pub async fn handle_tailscale_reset_state(
     let orch = s.ensure_orchestrator();
     let running = orch.status().running;
     if running {
-        s.stop_router_tproxy_if_active().await;
-        orch.stop().await;
+        s.stop_core_and_cleanup_routes(true)
+            .await
+            .map_err(ApiError::internal)?;
     }
     if std::fs::remove_dir_all(&dir).is_err() && cfg!(any(target_os = "linux", target_os = "macos"))
     {
@@ -640,8 +641,10 @@ pub async fn handle_tailscale_reset_state(
             }
         }
         let rs = s.runtime_state();
-        s.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+        let st = s
+            .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
             .await?;
+        s.enable_wanted_system_proxy(&st);
     }
     drop(_op);
     let cfg = s

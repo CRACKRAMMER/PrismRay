@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 use crate::auth::{MODE_ANDROID, MODE_WEB};
 use crate::deserialize_null_default;
 use crate::fileutil::write_private;
+use crate::orchestrator::OrchestratorStatus;
 use crate::singbox::system_mesh::{
     detect_system_tailscale, detect_system_zerotier, probe_host_interfaces,
 };
@@ -1558,6 +1559,9 @@ impl ApiServer {
     }
 
     pub async fn resync_transparent_firewall_on_routing_change(&self) {
+        if self.shutting_down() {
+            return;
+        }
         if self.is_linux_desktop_tproxy_mode() {
             self.sync_desktop_tproxy_after_start().await;
             return;
@@ -2099,6 +2103,44 @@ impl ApiServer {
         Ok(())
     }
 
+    // Called under op_mu, after restoring the previous transparent settings.
+    // A failed preparation already left the old core intact, rolled it back,
+    // or detached its routes. A failed mount still has a provisional core.
+    async fn rollback_transparent_runtime(
+        &self,
+        previous: &OrchestratorStatus,
+        candidate_applied: bool,
+    ) {
+        let orch = self.ensure_orchestrator();
+        if !candidate_applied {
+            if previous.running && orch.status().running {
+                self.sync_router_tproxy_after_start().await;
+            }
+            return;
+        }
+        if previous.running && !self.shutting_down() {
+            match self
+                .prepare_runtime(
+                    &previous.active_node_id,
+                    &previous.active_group_id,
+                    previous.tun_enabled,
+                )
+                .await
+            {
+                Ok(_) => {
+                    // The original preferences (including a deferred TUN
+                    // preference) were never overwritten by the candidate.
+                    self.sync_router_tproxy_after_start().await;
+                    return;
+                }
+                Err(_) => tracing::warn!("failed to restore previous transparent runtime"),
+            }
+        }
+        if orch.status().running {
+            let _ = self.stop_core_and_cleanup_routes(true).await;
+        }
+    }
+
     async fn apply_router_tproxy_config(
         &self,
         mut next: RouterTProxyConfig,
@@ -2107,13 +2149,17 @@ impl ApiServer {
             .map_err(ApiError::bad_request)?;
         let (script_path, conf_path) = self.router_tproxy_paths();
         let _op = self.op_mu.lock().await;
+        self.check_runtime_available()?;
 
         let prev_conf_raw = std::fs::read(&conf_path).ok();
         let settings_path = self.settings_path();
         let prev_settings_raw = settings_path.as_ref().and_then(|p| std::fs::read(p).ok());
         let prev_cfg = self.config_snapshot();
+        let orch = self.ensure_orchestrator();
+        let prev_tuning = orch.core_memory_tuning();
 
         let rollback_all = || {
+            orch.set_core_memory_tuning(&prev_tuning.0, prev_tuning.1);
             match &prev_conf_raw {
                 Some(raw) => {
                     let _ = write_private(&conf_path, raw);
@@ -2139,7 +2185,6 @@ impl ApiServer {
                         let _ = pc.save(sp);
                     }
                 }
-                let _ = self.store.put_setting("app.settings", pc);
             }
         };
 
@@ -2191,7 +2236,6 @@ impl ApiServer {
                 return Err(ApiError::internal(format!("保存 settings.json 失败: {e}")));
             }
         }
-        let _ = self.store.put_setting("app.settings", &updated_cfg);
 
         let prev_mode = prev_cfg
             .as_ref()
@@ -2208,61 +2252,34 @@ impl ApiServer {
             self.router_tproxy_mounted.store(false, Ordering::SeqCst);
         }
 
-        let orch = self.ensure_orchestrator();
         let st = orch.status();
         let rs = self.runtime_state();
         let should_start = st.running || (next.enabled && !self.store.list_nodes().is_empty());
-        if should_start {
-            if let Err(rec_err) = self
-                .reconcile_runtime_with_options(
-                    &rs.active_node_id,
-                    &rs.active_group_id,
-                    false,
-                    false,
-                )
+        let pending = if should_start {
+            match self
+                .prepare_runtime(&rs.active_node_id, &rs.active_group_id, false)
                 .await
             {
-                rollback_all();
-                if st.running {
-                    let _ = self
-                        .reconcile_runtime_with_options(
-                            &rs.active_node_id,
-                            &rs.active_group_id,
-                            false,
-                            true,
-                        )
-                        .await;
-                } else if orch.status().running {
-                    orch.stop().await;
+                Ok(runtime) => Some(runtime),
+                Err(rec_err) => {
+                    rollback_all();
+                    self.rollback_transparent_runtime(&st, false).await;
+                    return Err(ApiError::bad_gateway(format!(
+                        "重载 sing-box 透明代理配置失败，已自动回滚：{}",
+                        rec_err.message
+                    )));
                 }
-                return Err(ApiError::bad_gateway(format!(
-                    "重载 sing-box 透明代理配置失败，已自动回滚：{}",
-                    rec_err.message
-                )));
             }
-        }
+        } else {
+            None
+        };
 
-        if next.enabled {
-            if !orch.status().running {
-                let status = self.query_router_tproxy_status().await;
-                return Ok((next, status));
-            }
+        if next.enabled && pending.is_some() {
             if let Err(detail) = exec_router_tproxy(&script_path, "start").await {
                 let _ = exec_router_tproxy(&script_path, "stop").await;
                 self.router_tproxy_mounted.store(false, Ordering::SeqCst);
                 rollback_all();
-                if st.running {
-                    let _ = self
-                        .reconcile_runtime_with_options(
-                            &rs.active_node_id,
-                            &rs.active_group_id,
-                            false,
-                            true,
-                        )
-                        .await;
-                } else if orch.status().running {
-                    orch.stop().await;
-                }
+                self.rollback_transparent_runtime(&st, true).await;
                 return Err(ApiError::bad_gateway(format!(
                     "挂载 TPROXY 规则失败，已回滚为直连（Fail-Open）：{detail}"
                 )));
@@ -2270,6 +2287,10 @@ impl ApiServer {
             self.router_tproxy_mounted.store(true, Ordering::SeqCst);
         }
 
+        if let Some(pending) = pending {
+            self.commit_runtime(pending);
+        }
+        let _ = self.store.put_setting("app.settings", &updated_cfg);
         let status = self.query_router_tproxy_status().await;
         Ok((next, status))
     }
@@ -2281,15 +2302,22 @@ impl ApiServer {
         self.validate_desktop_tproxy_config(&mut next)
             .map_err(ApiError::bad_request)?;
         let _op = self.op_mu.lock().await;
+        self.check_runtime_available()?;
 
         let prev_cfg = self.load_desktop_tproxy_config();
+        let prev_setting = self
+            .store
+            .get_setting::<Value>(DESKTOP_TPROXY_SETTING_KEY)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
         let prev_app_cfg = self.config_snapshot();
         let prev_rs = self.runtime_state();
 
         let restore_settings = || {
-            let _ = self
-                .store
-                .put_setting(DESKTOP_TPROXY_SETTING_KEY, &prev_cfg);
+            if let Some(raw) = &prev_setting {
+                let _ = self.store.put_setting(DESKTOP_TPROXY_SETTING_KEY, raw);
+            } else {
+                let _ = self.store.delete_setting(DESKTOP_TPROXY_SETTING_KEY);
+            }
             if let Some(ref pc) = prev_app_cfg {
                 let mut g = self.cfg_mu.write().unwrap();
                 g.config.sing_box.tproxy_listen = pc.sing_box.tproxy_listen.clone();
@@ -2378,50 +2406,41 @@ impl ApiServer {
             }
         }
 
-        if next.enabled && next.mode != "tproxy" {
+        let next_stack = if next.enabled && next.mode != "tproxy" {
             let stk = normalize_desktop_tun_stack(router_tun_stack_for_mode(&next.mode));
             self.set_tun_stack_state(stk);
-            let _ = self.store.put_setting("runtime.tun_stack", &stk);
-        }
+            Some(stk)
+        } else {
+            None
+        };
 
         let orch = self.ensure_orchestrator();
         let st = orch.status();
         let should_reconcile = st.running || (next.enabled && !self.store.list_nodes().is_empty());
-        if should_reconcile {
-            if let Err(rec_err) = self
-                .reconcile_runtime_with_options(
+        let pending = if should_reconcile {
+            match self
+                .prepare_runtime(
                     &prev_rs.active_node_id,
                     &prev_rs.active_group_id,
                     want_standard_tun,
-                    false,
                 )
                 .await
             {
-                restore_settings();
-                if st.running {
-                    let _ = self
-                        .reconcile_runtime_with_options(
-                            &prev_rs.active_node_id,
-                            &prev_rs.active_group_id,
-                            prev_rs.tun_enabled,
-                            true,
-                        )
-                        .await;
+                Ok(runtime) => Some(runtime),
+                Err(rec_err) => {
+                    restore_settings();
+                    self.rollback_transparent_runtime(&st, false).await;
+                    return Err(ApiError::bad_gateway(format!(
+                        "切换桌面透明代理模式失败，已自动回滚：{}",
+                        rec_err.message
+                    )));
                 }
-                return Err(ApiError::bad_gateway(format!(
-                    "切换桌面透明代理模式失败，已自动回滚：{}",
-                    rec_err.message
-                )));
             }
         } else {
-            self.persist_runtime_selection(
-                &prev_rs.active_node_id,
-                &prev_rs.active_group_id,
-                want_standard_tun,
-            );
-        }
+            None
+        };
 
-        if needs_nftables && orch.status().running {
+        if needs_nftables && pending.is_some() {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
             let mut ready = false;
             while tokio::time::Instant::now() < deadline {
@@ -2438,16 +2457,7 @@ impl ApiServer {
             }
             if !ready {
                 restore_settings();
-                if st.running {
-                    let _ = self
-                        .reconcile_runtime_with_options(
-                            &prev_rs.active_node_id,
-                            &prev_rs.active_group_id,
-                            prev_rs.tun_enabled,
-                            true,
-                        )
-                        .await;
-                }
+                self.rollback_transparent_runtime(&st, true).await;
                 let target_desc = if want_policy_lan_tun {
                     "sing-box TUN 虚拟网卡 prismray0".to_string()
                 } else {
@@ -2468,16 +2478,7 @@ impl ApiServer {
                 let _ = run_desktop_tproxy_privileged(&rt_dir, &down, sudo.as_ref()).await;
                 self.desktop_tproxy_mounted.store(false, Ordering::SeqCst);
                 restore_settings();
-                if st.running {
-                    let _ = self
-                        .reconcile_runtime_with_options(
-                            &prev_rs.active_node_id,
-                            &prev_rs.active_group_id,
-                            prev_rs.tun_enabled,
-                            true,
-                        )
-                        .await;
-                }
+                self.rollback_transparent_runtime(&st, true).await;
                 return Err(ApiError::bad_gateway(format!(
                     "挂载桌面 nftables 透明代理规则失败，已自动回滚：{detail}"
                 )));
@@ -2485,6 +2486,18 @@ impl ApiServer {
             self.desktop_tproxy_mounted.store(true, Ordering::SeqCst);
         }
 
+        if let Some(pending) = pending {
+            self.commit_runtime(pending);
+        } else {
+            self.persist_runtime_selection(
+                &prev_rs.active_node_id,
+                &prev_rs.active_group_id,
+                want_standard_tun,
+            );
+        }
+        if let Some(stk) = next_stack {
+            let _ = self.store.put_setting("runtime.tun_stack", &stk);
+        }
         let status = self.query_desktop_tproxy_status();
         Ok((next, status))
     }
@@ -2589,6 +2602,7 @@ pub async fn handle_router_tproxy_reload(
     let (script_path, _) = s.router_tproxy_paths();
     {
         let _op = s.op_mu.lock().await;
+        s.check_runtime_available()?;
         exec_router_tproxy(&script_path, "reload")
             .await
             .map_err(|d| ApiError::bad_gateway(format!("重载 TPROXY 规则失败：{d}")))?;
@@ -2657,5 +2671,199 @@ mod tests {
         assert!(parsed.hwnat_present);
         assert!(parsed.singbox_listening);
         assert!(parsed.dns_listening);
+    }
+}
+
+// Exercise the real apply/rollback pipeline without a system proxy, TUN,
+// firewall privileges or an external network. Only the control API is mocked.
+#[cfg(all(test, target_os = "linux"))]
+mod fail_open_tests {
+    use super::*;
+    use crate::appconfig::AppConfig;
+    use crate::config::{Node, Protocol};
+    use crate::orchestrator::{Orchestrator, OrchestratorOptions};
+    use crate::storage::Store;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    async fn fixture(dir: &Path) -> (Arc<ApiServer>, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.set_runtime_dir(dir.to_string_lossy());
+        cfg.sing_box.clash_api_port = listener.local_addr().unwrap().port();
+        let failures = Arc::new(AtomicUsize::new(0));
+        let count = failures.clone();
+        let app = axum::Router::new().route(
+            "/proxies",
+            axum::routing::get(move || {
+                let count = count.clone();
+                async move {
+                    if count.load(Ordering::SeqCst) == usize::MAX {
+                        std::future::pending::<()>().await;
+                    }
+                    if count
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "{}");
+                    }
+                    (StatusCode::OK, "{}")
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bin = dir.join("test-core");
+        std::fs::write(
+            &bin,
+            br#"#!/bin/sh
+case "$1" in
+  check) test ! -e reject-check ;;
+  run) echo "$$" > child.pid; exec sleep 60 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Arc::new(Store::open(&dir.join("test.db")).unwrap());
+        store
+            .add_node(&Node {
+                id: "test".into(),
+                protocol: Protocol::Socks,
+                address: "192.0.2.1".into(),
+                port: 1080,
+                ..Default::default()
+            })
+            .unwrap();
+        let server = ApiServer::new(store, cfg);
+        server.set_mode(MODE_ANDROID);
+        let orch = Orchestrator::new(OrchestratorOptions {
+            work_dir: dir.to_owned(),
+            singbox_binary: bin.to_string_lossy().into_owned(),
+            // One unsuccessful readiness request fails a launch.
+            ready_timeout: Duration::from_nanos(1),
+            ..Default::default()
+        });
+        assert_eq!(Path::new(&orch.resolve_singbox_binary().unwrap()), bin);
+        *server.orch_mu.lock().unwrap() = Some(orch);
+        (server, failures)
+    }
+
+    #[tokio::test]
+    async fn fail_open_reload_only_detaches_after_failed_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, failures) = fixture(dir.path()).await;
+        let first = s.reconcile_runtime("test", "", false).await.unwrap();
+        write_private(&dir.path().join("system-proxy.json"), b"[]").unwrap();
+        s.cfg_mu.write().unwrap().config.sing_box.mixed_port += 1;
+        let reject = dir.path().join("reject-check");
+        std::fs::write(&reject, []).unwrap();
+        assert!(s.reconcile_runtime("test", "", false).await.is_err());
+        assert_eq!(
+            s.ensure_orchestrator().status().singbox_pid,
+            first.singbox_pid
+        );
+        assert!(s.proxy_manager().active());
+        std::fs::remove_file(reject).unwrap();
+        failures.store(1, Ordering::SeqCst);
+        assert!(s.reconcile_runtime("test", "", false).await.is_err());
+        assert!(s.ensure_orchestrator().status().running);
+        assert!(s.proxy_manager().active());
+        failures.store(2, Ordering::SeqCst);
+        assert!(s.reconcile_runtime("test", "", false).await.is_err());
+        assert_eq!(failures.load(Ordering::SeqCst), 0);
+        assert!(!s.ensure_orchestrator().status().running);
+        assert!(!s.proxy_manager().active());
+        assert_eq!(s.reconciling.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_mount_discards_provisional_selection_and_launch_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = fixture(dir.path()).await;
+        for running in [false, true] {
+            if running {
+                s.reconcile_runtime("test", "", false).await.unwrap();
+            }
+            let previous = s.ensure_orchestrator().status();
+            s.persist_runtime_selection("", "", true);
+            s.persist_want_running(false);
+            s.set_kill_switch_tripped("node-old", "test");
+            s.cfg_mu.write().unwrap().config.sing_box.mixed_port += 1;
+            let candidate = s.prepare_runtime("", "", false).await.unwrap();
+            assert!(s.ensure_orchestrator().status().running);
+            s.cfg_mu.write().unwrap().config.sing_box.mixed_port -= 1;
+            s.rollback_transparent_runtime(&previous, true).await;
+            drop(candidate);
+            let after = s.ensure_orchestrator().status();
+            assert_eq!(after.running, running);
+            if running {
+                assert_eq!(after.mixed_port, previous.mixed_port);
+            } else {
+                let status = s.build_status_payload().await;
+                assert_eq!(status["active_node_id"], "");
+                assert_eq!(status["active_group_id"], "");
+            }
+            let rs = s.runtime_state();
+            assert!(!rs.want_running && rs.tun_enabled && rs.active_node_id.is_empty());
+            assert_eq!(
+                s.store.get_setting::<bool>("runtime.want_running").unwrap(),
+                Some(false)
+            );
+            assert_eq!(
+                s.store.get_setting::<bool>("runtime.tun_enabled").unwrap(),
+                Some(true)
+            );
+            assert_eq!(
+                s.store
+                    .get_setting::<String>("runtime.active_node_id")
+                    .unwrap()
+                    .as_deref(),
+                Some("")
+            );
+            assert!(s.kill_switch_snapshot().0);
+            assert_eq!(s.reconciling.load(Ordering::SeqCst), 0);
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_tun_attach_reaps_unpublished_child_and_releases_counter() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let (s, failures) = fixture(dir.path()).await;
+        failures.store(usize::MAX, Ordering::SeqCst);
+        let fd = std::fs::File::open("/dev/null").unwrap();
+        s.ensure_android_vpn()
+            .start(crate::androidvpn::AndroidVpnConfig {
+                protect_path: "test.sock".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let pid = {
+            let attach = s.attach_android_native_tun(fd.as_raw_fd(), 1500);
+            tokio::select! {
+                result = attach => panic!("attach ended before cancellation: {result:?}"),
+                pid = async {
+                    loop {
+                        if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|p| p.trim().parse::<u32>().ok()) {
+                            break pid;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => pid,
+            }
+        };
+        assert_eq!(s.reconciling.load(Ordering::SeqCst), 0);
+        assert!(!s.active_android_native_tun().0);
+        assert!(fd.metadata().is_ok());
+        let child = PathBuf::from(format!("/proc/{pid}"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while child.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

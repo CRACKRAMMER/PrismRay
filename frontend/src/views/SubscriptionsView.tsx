@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { InlineButton, InlineTextarea } from "@/components/ui/inline.tsx";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   AlertCircle,
   DownloadCloud,
@@ -14,11 +14,12 @@ import {
   Rss,
   Trash2,
 } from "lucide-react";
-import { api, formatApiError, type SubscriptionRecord } from "../lib/api.ts";
+import { api, formatApiError, type SkippedEntry, type SubscriptionRecord } from "../lib/api.ts";
 import { type DurationUnit, joinToHours, splitHours } from "../lib/duration.ts";
 import { formatBytes, formatExpiryDays } from "../lib/helpers.ts";
 import { useAppStore } from "../store/appStore.ts";
 import { ContextInspector } from "../components/ContextInspector.tsx";
+import { DeleteRecordsDialog, type DeleteRequest } from "../components/DeleteRecordsDialog.tsx";
 import { DurationInput } from "../components/DurationInput.tsx";
 import { HelpTip } from "../components/HelpTip.tsx";
 import { QRSharePanel } from "../components/NodeFormModal.tsx";
@@ -29,12 +30,14 @@ import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card.
 import { Input } from "../components/ui/input.tsx";
 
 export function SubscriptionsView() {
+  const fieldId = useId();
   const {
     tr,
     locale,
     subscriptions,
     lastImportDiagnostic,
     setLastImportDiagnostic,
+    activeTab,
     pendingAction,
     consumePendingAction,
     refreshAll,
@@ -56,33 +59,38 @@ export function SubscriptionsView() {
   const [editExcludeRegex, setEditExcludeRegex] = useState("");
   const [editIntervalVal, setEditIntervalVal] = useState(0);
   const [editIntervalUnit, setEditIntervalUnit] = useState<DurationUnit>("h");
-  const [savingEdit, setSavingEdit] = useState(false);
+  const [savingSub, setSavingSub] = useState<SubscriptionRecord | null>(null);
+  const savingEdit = Boolean(savingSub);
 
   const [importUrl, setImportUrl] = useState("");
   const [rawContent, setRawContent] = useState("");
   const [importing, setImporting] = useState(false);
-  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const conflictingSources = Boolean(importUrl.trim() && rawContent.trim());
+  const [refreshingIds, setRefreshingIds] = useState<Set<string>>(new Set());
   const [refreshingAll, setRefreshingAll] = useState(false);
+  const [deletion, setDeletion] = useState<DeleteRequest | null>(null);
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTitle, setDrawerTitle] = useState("");
-  const [drawerWarnings, setDrawerWarnings] = useState<string[]>([]);
+  const [diagnostic, setDiagnostic] = useState<{
+    source?: string;
+    warnings: string[];
+    skipped: SkippedEntry[];
+  } | null>(null);
   const [qrSub, setQrSub] = useState<SubscriptionRecord | null>(null);
   const [qrImportOpen, setQrImportOpen] = useState(false);
   const addUrlInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (pendingAction === "quick-create:subscription") {
+    if (activeTab === "subscriptions" && pendingAction === "quick-create:subscription") {
       consumePendingAction("quick-create:subscription");
       addUrlInputRef.current?.focus();
       addUrlInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [pendingAction, consumePendingAction]);
+  }, [activeTab, pendingAction, consumePendingAction]);
 
   const openEditDialog = (sub: SubscriptionRecord) => {
-    setDrawerOpen(false);
+    setDiagnostic(null);
     setQrSub(null);
-    setEditingSub(sub);
+    setEditingSub({ ...sub });
     setEditName(sub.name);
     setEditUrl(sub.url);
     setEditIncludeRegex(sub.include_regex || "");
@@ -92,22 +100,15 @@ export function SubscriptionsView() {
     setEditIntervalUnit(parts.unit);
   };
 
-  const openQrShare = (sub: SubscriptionRecord) => {
-    setEditingSub(null);
-    setDrawerOpen(false);
-    setQrSub(sub);
-  };
-
   const closeInspector = () => {
     setEditingSub(null);
-    setQrSub(null);
-    setDrawerOpen(false);
+    setDiagnostic(null);
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingSub) return;
-    setSavingEdit(true);
+    if (!editingSub || savingEdit) return;
+    setSavingSub(editingSub);
     try {
       await api.updateSubscription(editingSub.id, {
         name: editName.trim() || editingSub.name,
@@ -116,19 +117,19 @@ export function SubscriptionsView() {
         exclude_regex: editExcludeRegex.trim(),
         auto_update_hours: Math.max(0, joinToHours(editIntervalVal, editIntervalUnit)),
       });
-      setEditingSub(null);
+      setEditingSub((current) => current === editingSub ? null : current);
       await refreshAll();
       notify(tr("subs.saved"));
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
-      setSavingEdit(false);
+      setSavingSub(null);
     }
   };
 
   const handleCreateSubscription = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!subUrl.trim()) return;
+    if (adding || !subUrl.trim()) return;
     setAdding(true);
     try {
       await api.createSubscription({
@@ -142,6 +143,8 @@ export function SubscriptionsView() {
       setSubUrl("");
       setSubIncludeRegex("");
       setSubExcludeRegex("");
+      setAutoIntervalVal(0);
+      setAutoIntervalUnit("h");
       await refreshAll();
       notify(locale === "zh-CN" ? "订阅已添加" : "Subscription added");
     } catch (err) {
@@ -153,7 +156,7 @@ export function SubscriptionsView() {
 
   const handleBatchImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!importUrl.trim() && !rawContent.trim()) return;
+    if (importing || conflictingSources || (!importUrl.trim() && !rawContent.trim())) return;
     setImporting(true);
     try {
       const res = await api.importSubscription({
@@ -166,9 +169,7 @@ export function SubscriptionsView() {
       await refreshAll();
 
       if ((res.skipped?.length || 0) > 0 || (res.warnings?.length || 0) > 0) {
-        setDrawerTitle(tr("subs.diagnosticDrawer"));
-        setDrawerWarnings(res.warnings || []);
-        setDrawerOpen(true);
+        setDiagnostic({ warnings: res.warnings || [], skipped: res.skipped || [] });
       } else {
         notify(tr("subs.importedCount", { count: res.imported }));
       }
@@ -180,7 +181,8 @@ export function SubscriptionsView() {
   };
 
   const handleRefresh = async (id: string) => {
-    setRefreshingId(id);
+    if (refreshingAll || refreshingIds.has(id)) return;
+    setRefreshingIds((prev) => new Set(prev).add(id));
     try {
       const updated = await api.refreshSubscription(id);
       await refreshAll();
@@ -192,12 +194,16 @@ export function SubscriptionsView() {
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
-      setRefreshingId(null);
+      setRefreshingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
   const handleRefreshAll = async () => {
-    if (subscriptions.length === 0) return;
+    if (subscriptions.length === 0 || refreshingAll || refreshingIds.size > 0 || savingEdit) return;
     setRefreshingAll(true);
     try {
       const res = await api.refreshAllSubscriptions();
@@ -218,13 +224,20 @@ export function SubscriptionsView() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    try {
-      await api.deleteSubscription(id);
-      await refreshAll();
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    }
+  const confirmDelete = (sub: SubscriptionRecord) => {
+    setDeletion({
+      message: locale === "zh-CN"
+        ? `删除订阅“${sub.name}”及其导入的所有节点？此操作无法撤销。`
+        : `Delete “${sub.name}” and all nodes imported from this subscription? This cannot be undone.`,
+      perform: async () => {
+        try {
+          await api.deleteSubscription(sub.id);
+          await refreshAll();
+        } catch (err) {
+          notify(formatApiError(err), "error");
+        }
+      },
+    });
   };
 
   const formatExpiryText = (expireUnix: number) => {
@@ -247,70 +260,74 @@ export function SubscriptionsView() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <form onSubmit={(e) => void handleCreateSubscription(e)} className="space-y-3">
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                <div className="space-y-1 sm:col-span-2">
-                  <label className="text-xs font-medium text-muted-foreground">{tr("subs.name")}</label>
-                  <Input
-                    value={subName}
-                    onChange={(e) => setSubName(e.target.value)}
-                    placeholder="My Airport / Feed"
-                  />
+            <form onSubmit={(e) => void handleCreateSubscription(e)} aria-busy={adding}>
+              <fieldset className="min-w-0 space-y-3" disabled={adding}>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="space-y-1 sm:col-span-2">
+                    <label htmlFor={`${fieldId}-subName`} className="text-xs font-medium text-muted-foreground">{tr("subs.name")}</label>
+                    <Input id={`${fieldId}-subName`}
+                      value={subName}
+                      onChange={(e) => setSubName(e.target.value)}
+                      placeholder="My Airport / Feed"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5">
+                      <label className="text-xs font-medium text-muted-foreground">{tr("subs.autoHoursClean")}</label>
+                      <HelpTip ariaLabel={tr("subs.autoHoursClean")} text={tr("subs.autoHoursZeroHint")} />
+                    </div>
+                    <DurationInput
+                      locale={locale}
+                      value={autoIntervalVal}
+                      unit={autoIntervalUnit}
+                      units={["h", "d"]}
+                      min={0}
+                      ariaLabel={tr("subs.autoHoursClean")}
+                      onChange={(v, u) => {
+                        setAutoIntervalVal(v);
+                        setAutoIntervalUnit(u);
+                      }}
+                    />
+                  </div>
                 </div>
                 <div className="space-y-1">
-                  <div className="flex items-center gap-1.5">
-                    <label className="text-xs font-medium text-muted-foreground">{tr("subs.autoHoursClean")}</label>
-                    <HelpTip ariaLabel={tr("subs.autoHoursClean")} text={tr("subs.autoHoursZeroHint")} />
-                  </div>
-                  <DurationInput
-                    locale={locale}
-                    value={autoIntervalVal}
-                    unit={autoIntervalUnit}
-                    units={["h", "d"]}
-                    min={0}
-                    ariaLabel={tr("subs.autoHoursClean")}
-                    onChange={(v, u) => {
-                      setAutoIntervalVal(v);
-                      setAutoIntervalUnit(u);
-                    }}
+                  <label htmlFor={`${fieldId}-subUrl`} className="text-xs font-medium text-muted-foreground">{tr("subs.url")}</label>
+                  <Input id={`${fieldId}-subUrl`}
+                    ref={addUrlInputRef}
+                    type="url"
+                    value={subUrl}
+                    onChange={(e) => setSubUrl(e.target.value)}
+                    placeholder="https://..."
+                    required
                   />
                 </div>
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-muted-foreground">{tr("subs.url")}</label>
-                <Input
-                  ref={addUrlInputRef}
-                  type="url"
-                  value={subUrl}
-                  onChange={(e) => setSubUrl(e.target.value)}
-                  placeholder="https://..."
-                  required
-                />
-              </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <Input
-                  value={subIncludeRegex}
-                  onChange={(e) => setSubIncludeRegex(e.target.value)}
-                  placeholder={tr("subs.includeRegex")}
-                  className="font-mono text-xs"
-                />
-                <Input
-                  value={subExcludeRegex}
-                  onChange={(e) => setSubExcludeRegex(e.target.value)}
-                  placeholder={tr("subs.excludeRegex")}
-                  className="font-mono text-xs"
-                />
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button type="submit" disabled={adding}>
-                  {adding ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />}
-                  {tr("action.add")}
-                </Button>
-                <Button type="button" variant="outline" onClick={() => setQrImportOpen(true)}>
-                  <QrCode className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                  {tr("qr.scanBtn")}
-                </Button>
-              </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <Input
+                    value={subIncludeRegex}
+                    onChange={(e) => setSubIncludeRegex(e.target.value)}
+                    aria-label={tr("subs.includeRegex")}
+                    placeholder={tr("subs.includeRegex")}
+                    className="font-mono text-xs"
+                  />
+                  <Input
+                    value={subExcludeRegex}
+                    onChange={(e) => setSubExcludeRegex(e.target.value)}
+                    aria-label={tr("subs.excludeRegex")}
+                    placeholder={tr("subs.excludeRegex")}
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="submit" disabled={adding}>
+                    {adding ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Plus className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />}
+                    {tr("action.add")}
+                  </Button>
+                  <Button type="button" variant="outline" onClick={() => setQrImportOpen(true)}>
+                    <QrCode className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                    {tr("qr.scanBtn")}
+                  </Button>
+                </div>
+              </fieldset>
             </form>
           </CardContent>
         </Card>
@@ -324,43 +341,53 @@ export function SubscriptionsView() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <form onSubmit={(e) => void handleBatchImport(e)} className="space-y-3">
-              <Input
-                type="url"
-                value={importUrl}
-                onChange={(e) => setImportUrl(e.target.value)}
-                placeholder={`${tr("subs.url")} (optional)`}
-              />
-              <InlineTextarea
-                rows={4}
-                className="w-full min-h-[5.5rem] rounded-[6px] border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                placeholder={tr("subs.rawContent")}
-                value={rawContent}
-                onChange={(e) => setRawContent(e.target.value)}
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <Button type="submit" disabled={importing || (!importUrl.trim() && !rawContent.trim())}>
-                  {importing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
-                  {tr("action.import")}
-                </Button>
-                {lastImportDiagnostic ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setEditingSub(null);
-                      setQrSub(null);
-                      setDrawerTitle(tr("subs.diagnosticDrawer"));
-                      setDrawerWarnings(lastImportDiagnostic.warnings || []);
-                      setDrawerOpen(true);
-                    }}
-                  >
-                    <FileWarning className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                    {tr("subs.diagnosticDrawer")} ({lastImportDiagnostic.skipped?.length || 0})
+            <form onSubmit={(e) => void handleBatchImport(e)} aria-busy={importing}>
+              <fieldset className="min-w-0 space-y-3" disabled={importing}>
+                <Input
+                  type="url"
+                  value={importUrl}
+                  onChange={(e) => setImportUrl(e.target.value)}
+                  aria-label={tr("subs.url")}
+                  placeholder={`${tr("subs.url")}${locale === "zh-CN" ? "（可选）" : " (optional)"}`}
+                />
+                <InlineTextarea
+                  rows={4}
+                  className="w-full min-h-[5.5rem] rounded-[6px] border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-label={tr("subs.rawContent")}
+                  placeholder={tr("subs.rawContent")}
+                  value={rawContent}
+                  onChange={(e) => setRawContent(e.target.value)}
+                />
+                {conflictingSources && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {locale === "zh-CN" ? "订阅地址和粘贴内容请只填写一项。" : "Enter a subscription URL or paste content. Choose one source."}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Button type="submit" disabled={importing || conflictingSources || (!importUrl.trim() && !rawContent.trim())}>
+                    {importing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
+                    {tr("action.import")}
                   </Button>
-                ) : null}
-              </div>
+                  {lastImportDiagnostic ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setEditingSub(null);
+                        setQrSub(null);
+                        setDiagnostic({
+                          warnings: lastImportDiagnostic.warnings || [],
+                          skipped: lastImportDiagnostic.skipped || [],
+                        });
+                      }}
+                    >
+                      <FileWarning className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                      {tr("subs.diagnosticDrawer")} ({lastImportDiagnostic.skipped?.length || 0})
+                    </Button>
+                  ) : null}
+                </div>
+              </fieldset>
             </form>
           </CardContent>
         </Card>
@@ -375,7 +402,7 @@ export function SubscriptionsView() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={refreshingAll}
+              disabled={refreshingAll || refreshingIds.size > 0 || savingEdit}
               onClick={() => void handleRefreshAll()}
             >
               <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${refreshingAll ? "animate-spin" : ""}`} aria-hidden="true" />
@@ -395,6 +422,8 @@ export function SubscriptionsView() {
               const used = (sub.upload_bytes || 0) + (sub.download_bytes || 0);
               const total = sub.total_bytes || 0;
               const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+              const refreshing = refreshingAll || refreshingIds.has(sub.id);
+              const busy = refreshing || savingSub?.id === sub.id;
               const isSelected = editingSub?.id === sub.id || qrSub?.id === sub.id;
 
               return (
@@ -406,6 +435,7 @@ export function SubscriptionsView() {
                   actions={[
                     {
                       key: "refresh",
+                      disabled: busy,
                       label: tr("action.refresh"),
                       icon: <RefreshCw className="h-4 w-4" />,
                       tone: "primary",
@@ -415,20 +445,22 @@ export function SubscriptionsView() {
                       key: "qr",
                       label: tr("subs.shareQr"),
                       icon: <QrCode className="h-4 w-4" />,
-                      onClick: () => openQrShare(sub),
+                      onClick: () => setQrSub(sub),
                     },
                     {
                       key: "edit",
+                      disabled: refreshing,
                       label: tr("subs.edit"),
                       icon: <Pencil className="h-4 w-4" />,
                       onClick: () => openEditDialog(sub),
                     },
                     {
                       key: "delete",
+                      disabled: busy,
                       label: tr("action.delete"),
                       icon: <Trash2 className="h-4 w-4" />,
                       tone: "danger",
-                      onClick: () => void handleDelete(sub.id),
+                      onClick: () => confirmDelete(sub),
                     },
                   ]}
                 >
@@ -443,7 +475,7 @@ export function SubscriptionsView() {
                       <div className="hidden md:flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
                         <InlineButton
                           type="button"
-                          onClick={() => openQrShare(sub)}
+                          onClick={() => setQrSub(sub)}
                           title={tr("subs.shareQr")}
                           aria-label={`${tr("subs.shareQr")} ${sub.name}`}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -452,6 +484,7 @@ export function SubscriptionsView() {
                         </InlineButton>
                         <InlineButton
                           type="button"
+                          disabled={refreshing}
                           onClick={() => openEditDialog(sub)}
                           aria-label={`${tr("subs.edit")} ${sub.name}`}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -461,18 +494,19 @@ export function SubscriptionsView() {
                         <InlineButton
                           type="button"
                           onClick={() => void handleRefresh(sub.id)}
-                          disabled={refreshingId === sub.id}
+                          disabled={busy}
                           aria-label={`${tr("action.refresh")} ${sub.name}`}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
                           <RefreshCw
-                            className={`h-3.5 w-3.5 ${refreshingId === sub.id ? "animate-spin" : ""}`}
+                            className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
                             aria-hidden="true"
                           />
                         </InlineButton>
                         <InlineButton
                           type="button"
-                          onClick={() => void handleDelete(sub.id)}
+                          disabled={busy}
+                          onClick={() => confirmDelete(sub)}
                           aria-label={`${tr("action.delete")} ${sub.name}`}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                         >
@@ -504,12 +538,12 @@ export function SubscriptionsView() {
                         </span>
                       ) : null}
                       {sub.include_regex ? (
-                        <span className="badge-radius border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-600 dark:text-emerald-400 font-mono">
+                        <span className="min-w-0 break-all badge-radius border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-600 dark:text-emerald-400 font-mono">
                           +{sub.include_regex}
                         </span>
                       ) : null}
                       {sub.exclude_regex ? (
-                        <span className="badge-radius border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-destructive font-mono">
+                        <span className="min-w-0 break-all badge-radius border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-destructive font-mono">
                           -{sub.exclude_regex}
                         </span>
                       ) : null}
@@ -523,7 +557,7 @@ export function SubscriptionsView() {
                             {formatBytes(used)} / {formatBytes(total)} ({pct}%)
                           </span>
                         </div>
-                        <div className="h-1.5 overflow-hidden badge-radius bg-muted">
+                        <div role="progressbar" aria-label={tr("subs.usage")} aria-valuenow={pct} className="h-1.5 overflow-hidden badge-radius bg-muted">
                           <div className="h-full bg-primary transition-all" style={{ width: `${pct}%` }} />
                         </div>
                       </div>
@@ -536,14 +570,12 @@ export function SubscriptionsView() {
                           e.stopPropagation();
                           setEditingSub(null);
                           setQrSub(null);
-                          setDrawerTitle(`${sub.name} — ${tr("subs.diagnosticDrawer")}`);
-                          setDrawerWarnings(sub.warnings);
-                          setDrawerOpen(true);
+                          setDiagnostic({ source: sub.name, warnings: sub.warnings, skipped: [] });
                         }}
                         className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-400 hover:underline"
                       >
                         <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                        {sub.warnings.length} warnings
+                        {locale === "zh-CN" ? `${sub.warnings.length} 条警告` : `${sub.warnings.length} warning${sub.warnings.length === 1 ? "" : "s"}`}
                       </InlineButton>
                     ) : null}
                   </div>
@@ -555,111 +587,104 @@ export function SubscriptionsView() {
       </div>
       </div>
 
-      {/* Right Context Inspector for Subscription Editing, QR Sharing & Diagnostics */}
+      <DeleteRecordsDialog request={deletion} onClose={() => setDeletion(null)} />
       <ContextInspector
-        open={Boolean(editingSub || qrSub || drawerOpen)}
-        title={
-          qrSub
-            ? `${tr("subs.shareQrTitle")} — ${qrSub.name}`
-            : editingSub
-              ? `${tr("subs.editTitle")} — ${editingSub.name}`
-              : drawerTitle || tr("subs.diagnosticDrawer")
-        }
+        open={Boolean(editingSub || diagnostic)}
+        title={editingSub
+          ? `${tr("subs.editTitle")} — ${editingSub.name}`
+          : `${diagnostic?.source ? diagnostic.source + " — " : ""}${tr("subs.diagnosticDrawer")}`}
         onClose={closeInspector}
       >
-        {qrSub ? (
-          <div className="space-y-3 text-xs">
-            <p className="leading-relaxed text-muted-foreground">{tr("subs.shareQrDesc")}</p>
-            <QRSharePanel nodeName={qrSub.name} uri={qrSub.url} onClose={closeInspector} />
-          </div>
-        ) : editingSub ? (
-          <form onSubmit={(e) => void handleSaveEdit(e)} className="space-y-3 text-xs">
-            <div className="space-y-1">
-              <label className="block font-medium text-muted-foreground">{tr("subs.name")}</label>
-              <Input value={editName} onChange={(e) => setEditName(e.target.value)} required />
-            </div>
-            <div className="space-y-1">
-              <label className="block font-medium text-muted-foreground">{tr("subs.url")}</label>
-              <Input type="url" value={editUrl} onChange={(e) => setEditUrl(e.target.value)} required />
-            </div>
-            <div className="space-y-1">
-              <div className="flex items-center gap-1.5">
-                <label className="block font-medium text-muted-foreground">{tr("subs.autoHoursClean")}</label>
-                <HelpTip ariaLabel={tr("subs.autoHoursClean")} text={tr("subs.autoHoursZeroHint")} />
+        {editingSub ? (
+          <form onSubmit={(e) => void handleSaveEdit(e)} aria-busy={savingEdit}>
+            <fieldset className="min-w-0 space-y-3 text-xs" disabled={editingSub === savingSub}>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldId}-editName`} className="block font-medium text-muted-foreground">{tr("subs.name")}</label>
+                <Input id={`${fieldId}-editName`} value={editName} onChange={(e) => setEditName(e.target.value)} required />
               </div>
-              <DurationInput
-                locale={locale}
-                value={editIntervalVal}
-                unit={editIntervalUnit}
-                units={["h", "d"]}
-                min={0}
-                ariaLabel={tr("subs.autoHoursClean")}
-                onChange={(v, u) => {
-                  setEditIntervalVal(v);
-                  setEditIntervalUnit(u);
-                }}
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="block font-medium text-muted-foreground">{tr("subs.includeRegex")}</label>
-              <Input
-                value={editIncludeRegex}
-                onChange={(e) => setEditIncludeRegex(e.target.value)}
-                placeholder="HK|JP|SG"
-                className="font-mono text-xs"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="block font-medium text-muted-foreground">{tr("subs.excludeRegex")}</label>
-              <Input
-                value={editExcludeRegex}
-                onChange={(e) => setEditExcludeRegex(e.target.value)}
-                placeholder="Expire|Traffic"
-                className="font-mono text-xs"
-              />
-              <p className="text-[11px] text-muted-foreground">{tr("subs.regexHint")}</p>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-              <Button type="button" variant="outline" size="sm" onClick={() => openQrShare(editingSub)}>
-                <QrCode className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                {tr("subs.shareQr")}
-              </Button>
-              <div className="flex items-center gap-2">
-                <Button type="button" variant="outline" onClick={closeInspector}>
-                  {tr("action.cancel")}
-                </Button>
-                <Button type="submit" disabled={savingEdit}>
-                  {savingEdit ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
-                  {tr("action.save")}
-                </Button>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldId}-editUrl`} className="block font-medium text-muted-foreground">{tr("subs.url")}</label>
+                <Input id={`${fieldId}-editUrl`} type="url" value={editUrl} onChange={(e) => setEditUrl(e.target.value)} required />
               </div>
-            </div>
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <label className="block font-medium text-muted-foreground">{tr("subs.autoHoursClean")}</label>
+                  <HelpTip ariaLabel={tr("subs.autoHoursClean")} text={tr("subs.autoHoursZeroHint")} />
+                </div>
+                <DurationInput
+                  locale={locale}
+                  value={editIntervalVal}
+                  unit={editIntervalUnit}
+                  units={["h", "d"]}
+                  min={0}
+                  ariaLabel={tr("subs.autoHoursClean")}
+                  onChange={(v, u) => {
+                    setEditIntervalVal(v);
+                    setEditIntervalUnit(u);
+                  }}
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldId}-editIncludeRegex`} className="block font-medium text-muted-foreground">{tr("subs.includeRegex")}</label>
+                <Input id={`${fieldId}-editIncludeRegex`}
+                  value={editIncludeRegex}
+                  onChange={(e) => setEditIncludeRegex(e.target.value)}
+                  placeholder="HK|JP|SG"
+                  className="font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${fieldId}-editExcludeRegex`} className="block font-medium text-muted-foreground">{tr("subs.excludeRegex")}</label>
+                <Input id={`${fieldId}-editExcludeRegex`}
+                  value={editExcludeRegex}
+                  onChange={(e) => setEditExcludeRegex(e.target.value)}
+                  placeholder="Expire|Traffic"
+                  className="font-mono text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">{tr("subs.regexHint")}</p>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+                <Button type="button" variant="outline" size="sm" onClick={() => setQrSub(editingSub)}>
+                  <QrCode className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                  {tr("subs.shareQr")}
+                </Button>
+                <div className="flex items-center gap-2">
+                  <Button type="button" variant="outline" onClick={closeInspector}>
+                    {tr("action.cancel")}
+                  </Button>
+                  <Button type="submit" disabled={savingEdit}>
+                    {savingEdit ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
+                    {tr("action.save")}
+                  </Button>
+                </div>
+              </div>
+            </fieldset>
           </form>
-        ) : (
+        ) : diagnostic ? (
           <div className="space-y-3 text-xs">
-            {drawerWarnings.length > 0 ? (
+            {diagnostic.warnings.length > 0 ? (
               <div className="space-y-1.5">
-                <div className="font-semibold text-amber-400">Warnings</div>
-                {drawerWarnings.map((w, idx) => (
-                  <div key={idx} className="rounded-[6px] border border-amber-500/30 bg-amber-500/10 p-2 text-foreground">
+                <div className="font-semibold text-amber-400">{locale === "zh-CN" ? "警告" : "Warnings"}</div>
+                {diagnostic.warnings.map((w, idx) => (
+                  <div key={idx} className="break-words rounded-[6px] border border-amber-500/30 bg-amber-500/10 p-2 text-foreground">
                     {w}
                   </div>
                 ))}
               </div>
             ) : null}
 
-            {lastImportDiagnostic?.skipped && lastImportDiagnostic.skipped.length > 0 ? (
+            {diagnostic.skipped.length > 0 ? (
               <div className="space-y-1.5">
                 <div className="font-semibold text-foreground">
-                  {tr("subs.skippedCount", { count: lastImportDiagnostic.skipped.length })}
+                  {tr("subs.skippedCount", { count: diagnostic.skipped.length })}
                 </div>
-                {lastImportDiagnostic.skipped.map((entry, idx) => (
+                {diagnostic.skipped.map((entry, idx) => (
                   <div key={idx} className="space-y-1 rounded-[6px] border border-border bg-muted/40 p-2.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-foreground mono-num">
-                        #{entry.index} {entry.name || "Unnamed"}
+                      <span className="min-w-0 break-words font-medium text-foreground mono-num">
+                        #{entry.index} {entry.name || (locale === "zh-CN" ? "未命名" : "Unnamed")}
                       </span>
-                      <span className="text-destructive">{entry.reason}</span>
+                      <span className="min-w-0 break-words text-destructive">{entry.reason}</span>
                     </div>
                     {entry.raw ? (
                       <div className="mono-num text-[11px] break-all text-muted-foreground">{entry.raw}</div>
@@ -667,9 +692,22 @@ export function SubscriptionsView() {
                   </div>
                 ))}
               </div>
-            ) : drawerWarnings.length === 0 ? (
+            ) : diagnostic.warnings.length === 0 ? (
               <p className="text-muted-foreground">{tr("subs.diagnosticEmpty")}</p>
             ) : null}
+          </div>
+        ) : null}
+      </ContextInspector>
+
+      <ContextInspector
+        open={Boolean(qrSub)}
+        title={`${tr("subs.shareQrTitle")} — ${qrSub?.name || ""}`}
+        onClose={() => setQrSub(null)}
+      >
+        {qrSub && (
+          <div className="space-y-3 text-xs">
+            <p className="leading-relaxed text-muted-foreground">{tr("subs.shareQrDesc")}</p>
+            <QRSharePanel nodeName={qrSub.name} uri={qrSub.url} onClose={() => setQrSub(null)} />
           </div>
         )}
       </ContextInspector>

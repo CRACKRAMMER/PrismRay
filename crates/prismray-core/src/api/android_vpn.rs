@@ -22,6 +22,27 @@ struct SingBoxAndroidTunEngine {
     rt: tokio::runtime::Handle,
 }
 
+// Ownership transfers from the bridge only after a successful ACK. If the
+// handoff fails or is cancelled, clear the borrowed FD without closing it.
+struct PendingTun<'a> {
+    server: &'a ApiServer,
+    fd: i32,
+    attached: bool,
+}
+
+impl Drop for PendingTun<'_> {
+    fn drop(&mut self) {
+        if !self.attached {
+            let mut g = self.server.android_vpn_mu.lock().unwrap();
+            if g.tun_fd == self.fd {
+                g.tun_active = false;
+                g.tun_fd = -1;
+                g.tun_mtu = 0;
+            }
+        }
+    }
+}
+
 impl TunEngine for SingBoxAndroidTunEngine {
     fn start(&self, tun_fd: i32, _mixed_port: i32, mtu: i32) -> Result<(), String> {
         let Some(server) = self.server.upgrade() else {
@@ -102,8 +123,31 @@ impl ApiServer {
         }
     }
 
+    pub(super) fn stop_android_tun_bridge(&self) {
+        // Callers hold op_mu. Reject queued handoffs before closing the
+        // listener. bridge.stop() may re-enter release_android_native_tun().
+        let (manager, bridge) = {
+            let mut g = self.android_vpn_mu.lock().unwrap();
+            (g.manager.clone(), g.tun_bridge.take())
+        };
+        if let Some(manager) = manager {
+            manager.stop();
+        }
+        if let Some(bridge) = bridge {
+            bridge.stop();
+        }
+        if self.active_android_native_tun().0 {
+            self.release_android_native_tun();
+        }
+    }
+
     pub async fn attach_android_native_tun(&self, tun_fd: i32, mtu: i32) -> Result<(), String> {
-        let _op = self.op_mu.lock().await;
+        // ProxyVpnService waits 16 seconds for the acknowledgement. Include
+        // lock contention in the 15-second handoff budget.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let _op = tokio::time::timeout_at(deadline, self.op_mu.lock())
+            .await
+            .map_err(|_| "timeout waiting to attach android native tun".to_string())?;
         if !self.ensure_android_vpn().status().active {
             return Err("android vpn stopped before native tun attach".into());
         }
@@ -123,33 +167,21 @@ impl ApiServer {
         if prev_fd >= 3 {
             close_fd(prev_fd);
         }
+        let mut handoff = PendingTun {
+            server: self,
+            fd: tun_fd,
+            attached: false,
+        };
         let rs = self.runtime_state();
-        let res = tokio::time::timeout(
-            Duration::from_secs(15),
+        let res = tokio::time::timeout_at(
+            deadline,
             self.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, false),
         )
-        .await;
-        match res {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => {
-                let mut g = self.android_vpn_mu.lock().unwrap();
-                if g.tun_fd == tun_fd {
-                    g.tun_active = false;
-                    g.tun_fd = -1;
-                    g.tun_mtu = 0;
-                }
-                Err(e.message)
-            }
-            Err(_) => {
-                let mut g = self.android_vpn_mu.lock().unwrap();
-                if g.tun_fd == tun_fd {
-                    g.tun_active = false;
-                    g.tun_fd = -1;
-                    g.tun_mtu = 0;
-                }
-                Err("reconcile timeout attaching android native tun".into())
-            }
-        }
+        .await
+        .map_err(|_| "reconcile timeout attaching android native tun".to_string())
+        .and_then(|result| result.map(|_| ()).map_err(|err| err.message));
+        handoff.attached = res.is_ok();
+        res
     }
 
     pub fn android_socket_dir(&self) -> PathBuf {
@@ -602,9 +634,11 @@ pub async fn handle_android_vpn_stop(
         let mut g = s.android_vpn_mu.lock().unwrap();
         g.netif_fingerprint.clear();
     }
-    s.ensure_android_tun().stop();
-    s.ensure_orchestrator().stop().await;
-    let vpn_status = s.ensure_android_vpn().stop();
+    s.stop_android_tun_bridge();
+    s.stop_core_and_cleanup_routes(true)
+        .await
+        .map_err(ApiError::internal)?;
+    let vpn_status = s.ensure_android_vpn().status();
     Ok(Json(serde_json::to_value(vpn_status).unwrap_or_default()))
 }
 

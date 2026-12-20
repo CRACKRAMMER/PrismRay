@@ -30,6 +30,7 @@ import {
 } from "../lib/api.ts";
 import { type Locale, getStoredLocale, setStoredLocale, t, type TranslationKey } from "../lib/i18n.ts";
 import { DEFAULT_HIGH_LATENCY_MS, formatRate } from "../lib/helpers.ts";
+import { pairRoutingSnapshot, type RoutingSnapshot } from "../lib/routingSnapshot.ts";
 import {
   type ThemeMode,
   applyThemeMode,
@@ -147,7 +148,9 @@ export interface TrafficPoint {
 }
 
 export interface UnsavedTabGuard {
+  discard?: () => void;
   isDirty: () => boolean;
+  isBusy?: () => boolean;
   save: () => Promise<boolean>;
 }
 
@@ -194,6 +197,12 @@ export interface AppStoreValue {
   groups: GroupConfig[];
   listeners: ListenConfig[];
   routing: RoutingProfile | null;
+  routingWritePending: boolean;
+  withRoutingWrite: <T>(write: () => Promise<T>) => Promise<T | undefined>;
+  updateRoutingPatch: (patch: Partial<RoutingProfile>, message: string) => Promise<void>;
+  loadingRoutingProfile: boolean;
+  refreshAfterProfileChange: (id: string) => Promise<void>;
+  switchRoutingMode: (mode: "rule" | "global" | "direct") => Promise<void>;
   profiles: RoutingProfileSummary[];
   activeProfileId: string;
   ruleSets: RuleSetSpec[];
@@ -206,6 +215,7 @@ export interface AppStoreValue {
   systemProxyEnabled: boolean;
   tailscaleEnabled: boolean;
   tailscaleState: string;
+  tailscaleDetourId?: string;
   storeRevision: number;
   lastImportDiagnostic: SubscriptionImportResult | null;
   setLastImportDiagnostic: (res: SubscriptionImportResult | null) => void;
@@ -559,13 +569,11 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const confirmTabSwitchDiscard = useCallback(() => {
-    setPendingTabSwitch((target) => {
-      if (target) {
-        setActiveTabState(target);
-      }
-      return null;
-    });
-  }, []);
+    if (!pendingTabSwitch || savingPendingTabSwitch) return;
+    unsavedGuardsRef.current[activeTab]?.discard?.();
+    setActiveTabState(pendingTabSwitch);
+    setPendingTabSwitch(null);
+  }, [activeTab, pendingTabSwitch, savingPendingTabSwitch]);
 
   const cancelTabSwitch = useCallback(() => {
     if (savingPendingTabSwitch) return;
@@ -618,9 +626,10 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [nodes, setNodes] = useState<NodeConfig[]>([]);
   const [groups, setGroups] = useState<GroupConfig[]>([]);
   const [listeners, setListeners] = useState<ListenConfig[]>([]);
-  const [routing, setRouting] = useState<RoutingProfile | null>(null);
-  const [profiles, setProfiles] = useState<RoutingProfileSummary[]>([]);
-  const [activeProfileId, setActiveProfileId] = useState("default");
+  const [routingSnapshot, setRoutingSnapshot] = useState<RoutingSnapshot>({
+    routing: null, profiles: [], activeProfileId: "default", loadingRoutingProfile: false,
+  });
+  const { routing, profiles, activeProfileId, loadingRoutingProfile } = routingSnapshot;
   const [ruleSets, setRuleSets] = useState<RuleSetSpec[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
   const [tunState, setTunState] = useState<TUNState | null>(null);
@@ -634,6 +643,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       return false;
     }
   });
+  const [tailscaleDetourId, setTailscaleDetourId] = useState<string>();
   const [tailscaleState, setTailscaleState] = useState("");
   const [storeRevision, setStoreRevision] = useState(0);
   const [lastImportDiagnostic, setLastImportDiagnostic] = useState<SubscriptionImportResult | null>(null);
@@ -744,7 +754,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const clearNotice = useCallback(() => setNotice(null), []);
 
+  const refreshSequence = useRef(0);
   const refreshAll = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     const results = await Promise.allSettled([
       api.getStatus(),
       api.listNodes(),
@@ -762,6 +774,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       api.listProfiles(),
     ]);
 
+    if (sequence !== refreshSequence.current) return;
     const [stRes, ndRes, grRes, lsRes, rtRes, rsRes, sbRes, tunRes, coreRes, spRes, tabsRes, hsRes, tsRes, profRes] = results;
     if (stRes.status === "fulfilled") {
       setStatus(stRes.value);
@@ -772,7 +785,11 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     if (ndRes.status === "fulfilled") setNodes(ndRes.value || []);
     if (grRes.status === "fulfilled") setGroups(grRes.value || []);
     if (lsRes.status === "fulfilled") setListeners(lsRes.value || []);
-    if (rtRes.status === "fulfilled") setRouting(rtRes.value);
+    setRoutingSnapshot((current) => pairRoutingSnapshot(
+      current,
+      profRes.status === "fulfilled" ? profRes.value : undefined,
+      rtRes.status === "fulfilled" ? rtRes.value : undefined,
+    ));
     if (rsRes.status === "fulfilled") setRuleSets(rsRes.value || []);
     if (sbRes.status === "fulfilled") setSubscriptions(sbRes.value || []);
     if (tunRes.status === "fulfilled") setTunState(tunRes.value);
@@ -793,6 +810,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     if (tsRes.status === "fulfilled") {
       const enabled = Boolean(tsRes.value?.config?.enabled);
       setTailscaleEnabled(enabled);
+      setTailscaleDetourId(tsRes.value?.config?.detour_id ?? "");
       setTailscaleState(tsRes.value?.status?.state || "");
       try {
         window.localStorage.setItem("prismray-tailscale-enabled", enabled ? "1" : "0");
@@ -800,15 +818,18 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         // Ignore storage errors.
       }
     }
-    if (profRes.status === "fulfilled") {
-      setProfiles(profRes.value?.profiles || []);
-      setActiveProfileId(profRes.value?.active_id || "default");
-    }
     if (androidBridge.available()) {
       setAndroidVpnActive(Boolean(androidBridge.getVpnStatus()?.active));
     }
     setStoreRevision((r) => r + 1);
   }, []);
+
+  const refreshAfterProfileChange = useCallback(async (id: string) => {
+    setRoutingSnapshot((current) => ({
+      ...current, routing: null, expectedProfileId: id, loadingRoutingProfile: true,
+    }));
+    await refreshAll();
+  }, [refreshAll]);
 
   const isProxyRunning = androidBridge.available()
     ? Boolean(status?.running && status?.android_vpn_active && androidVpnActive)
@@ -1132,6 +1153,53 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     [refreshAll, notify],
   );
 
+  // Activation changes the destination of every whole-profile PUT. Reserve
+  // the writer synchronously, including the time spent waiting for a refresh.
+  const routingWriter = useRef(false);
+  const [routingWritePending, setRoutingWritePending] = useState(false);
+  const withRoutingWrite = useCallback(async <T>(write: () => Promise<T>) => {
+    if (routingWriter.current) return;
+    routingWriter.current = true;
+    setRoutingWritePending(true);
+    try {
+      return await write();
+    } finally {
+      routingWriter.current = false;
+      setRoutingWritePending(false);
+    }
+  }, []);
+
+  const updateRoutingPatch = useCallback(async (patch: Partial<RoutingProfile>, message: string) => {
+    if (!routing || loadingRoutingProfile) {
+      notify(tr("routing.awaitingProfile"), "warning");
+      return;
+    }
+    const guard = unsavedGuardsRef.current.routing;
+    if (guard?.isDirty() || guard?.isBusy?.()) {
+      notify(tr(patch.mode ? "routing.modeChangeBlocked" : "routing.quickChangeBlocked"), "warning");
+      return;
+    }
+    await withRoutingWrite(async () => {
+      try {
+        const saved = await api.saveRouting({ ...routing, ...patch });
+        // Keep the confirmed write even if the following GET fails.
+        setRoutingSnapshot((current) => current.activeProfileId === activeProfileId && current.routing
+          ? { ...current, routing: saved } : current);
+        await refreshAll();
+        notify(message);
+      } catch (err) {
+        notify(formatApiError(err), "error");
+      }
+    });
+  }, [routing, loadingRoutingProfile, activeProfileId, withRoutingWrite, refreshAll, tr, notify]);
+
+  const switchRoutingMode = useCallback(async (mode: "rule" | "global" | "direct") => {
+    if (routing?.mode === mode) return;
+    const label = mode === "rule" ? tr("routing.modeRule")
+      : mode === "global" ? tr("routing.modeGlobal") : tr("routing.modeDirect");
+    await updateRoutingPatch({ mode }, locale === "zh-CN" ? `路由模式已切换为 ${label}` : `Routing mode switched to ${label}`);
+  }, [routing, updateRoutingPatch, tr, locale]);
+
   // Keep native desktop tray icon (5 states), tooltip, and interactive menu synchronized.
   const syncNativeTray = useCallback(() => {
     if (!unlocked) return;
@@ -1240,8 +1308,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       if (action.startsWith("mode:") && routing) {
         const nextMode = action.slice("mode:".length);
         if (nextMode === "rule" || nextMode === "global" || nextMode === "direct") {
-          await api.saveRouting({ ...routing, mode: nextMode });
-          await refreshAll();
+          await switchRoutingMode(nextMode);
         }
         return;
       }
@@ -1351,6 +1418,12 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       groups,
       listeners,
       routing,
+      routingWritePending,
+      withRoutingWrite,
+      updateRoutingPatch,
+      loadingRoutingProfile,
+      refreshAfterProfileChange,
+      switchRoutingMode,
       profiles,
       activeProfileId,
       ruleSets,
@@ -1363,6 +1436,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       systemProxyEnabled,
       tailscaleEnabled,
       tailscaleState,
+      tailscaleDetourId,
       storeRevision,
       lastImportDiagnostic,
       setLastImportDiagnostic,
@@ -1416,6 +1490,12 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       groups,
       listeners,
       routing,
+      routingWritePending,
+      withRoutingWrite,
+      updateRoutingPatch,
+      loadingRoutingProfile,
+      refreshAfterProfileChange,
+      switchRoutingMode,
       profiles,
       activeProfileId,
       ruleSets,
@@ -1428,6 +1508,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       systemProxyEnabled,
       tailscaleEnabled,
       tailscaleState,
+      tailscaleDetourId,
       storeRevision,
       lastImportDiagnostic,
       busy,

@@ -1,4 +1,4 @@
-# Arch Linux / Pacman Repository & PKGBUILDs (v2.0.1)
+# Arch Linux / Pacman Repository & PKGBUILDs (v2.0.2)
 
 PrismRay provides **two ways** to install on Arch Linux / CachyOS / EndeavourOS:
 
@@ -46,7 +46,7 @@ systemctl --user enable --now prismray-server.service
 You can also download `prismray-<ver>-1-x86_64.pkg.tar.zst` or `prismray-server-<ver>-1-x86_64.pkg.tar.zst` directly from **GitHub Releases** and install with:
 
 ```sh
-sudo pacman -U prismray-2.0.1-1-x86_64.pkg.tar.zst
+sudo pacman -U prismray-2.0.2-1-x86_64.pkg.tar.zst
 ```
 
 ### GPG Signing (Maintainer Optional Upgrade)

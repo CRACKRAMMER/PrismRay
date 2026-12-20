@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +32,28 @@ use super::tools::{
     inspect_network_interfaces, redact_compiled_json_value, resolve_effective_multi_nic_routing,
 };
 use super::{new_random_id, ApiError, ApiServer};
+
+struct ReconcileGuard<'a>(&'a AtomicI32);
+
+impl Drop for ReconcileGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// A TPROXY change may still fail after the new core starts. Publish the
+// selection, launch preference and network state only after the rules mount.
+pub(super) struct PendingRuntime<'a> {
+    _guard: ReconcileGuard<'a>,
+    status: OrchestratorStatus,
+    node_id: String,
+    group_id: String,
+    enable_tun: bool,
+    pinned_nic: String,
+    topology: String,
+    compiled_ips: Option<HashMap<String, Vec<String>>>,
+    kill_switch: bool,
+}
 
 fn is_unix_socket_listening(p: &str) -> bool {
     if p.trim().is_empty() {
@@ -101,13 +123,11 @@ impl ApiServer {
             if core == "sing-box" {
                 if let Some(server) = weak_exit.upgrade() {
                     tokio::spawn(async move {
-                        server.stop_router_tproxy_if_active().await;
-                        if cfg!(any(target_os = "linux", target_os = "macos"))
-                            && server.mode() != MODE_ANDROID
+                        let _op = server.op_mu.lock().await;
+                        if !server.shutting_down() && !server.ensure_orchestrator().status().running
                         {
-                            let sudo = server.effective_sudo_password();
-                            let pass = sudo.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
-                            let _ = tun::cleanup_stale_routes(pass);
+                            server.detach_proxy_routes(true).await;
+                            server.cleanup_stale_tun_routes();
                         }
                     });
                 }
@@ -223,18 +243,44 @@ impl ApiServer {
         false
     }
 
-    pub async fn stop_core_and_cleanup_routes(&self, restore_proxy: bool) -> Result<(), String> {
+    async fn detach_proxy_routes(&self, restore_proxy: bool) {
+        // Restore first: even a slow or denied firewall operation must not
+        // leave the system proxy pointing at a listener about to be stopped.
+        if restore_proxy && self.proxy_manager().active() && self.restore_system_proxy().is_err() {
+            tracing::warn!("system proxy restore failed during runtime cleanup");
+        }
+        // The router dispatcher already selects the Linux desktop backend.
         self.stop_router_tproxy_if_active().await;
-        self.ensure_orchestrator().stop().await;
+    }
+
+    fn cleanup_stale_tun_routes(&self) {
         if cfg!(any(target_os = "linux", target_os = "macos")) && self.mode() != MODE_ANDROID {
             let sudo = self.effective_sudo_password();
             let pass = sudo.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
             let _ = tun::cleanup_stale_routes(pass);
         }
-        if restore_proxy && self.proxy_manager().active() {
-            let _ = self.restore_system_proxy();
-        }
+    }
+
+    pub async fn stop_core_and_cleanup_routes(&self, restore_proxy: bool) -> Result<(), String> {
+        self.detach_proxy_routes(restore_proxy).await;
+        self.ensure_orchestrator().stop().await;
+        // Let sing-box release its TUN device first, then recover leftovers.
+        self.cleanup_stale_tun_routes();
         Ok(())
+    }
+
+    // Called under op_mu so stop cannot interleave between checking the
+    // listener and changing the host's proxy settings.
+    pub(super) fn enable_wanted_system_proxy(&self, st: &OrchestratorStatus) {
+        if st.running
+            && st.mixed_port > 0
+            && self.mode() != MODE_ANDROID
+            && !self.shutting_down()
+            && self.runtime_state().system_proxy_wanted
+            && !self.proxy_manager().active()
+        {
+            let _ = self.proxy_manager().enable(st.mixed_port);
+        }
     }
 
     pub async fn stop_tun(&self) -> Result<(), ApiError> {
@@ -279,26 +325,24 @@ impl ApiServer {
         enable_tun: bool,
         sync_tproxy: bool,
     ) -> Result<OrchestratorStatus, ApiError> {
-        self.reconciling.fetch_add(1, Ordering::SeqCst);
-        let result = self
-            .reconcile_runtime_inner(
-                active_node_id_in,
-                active_group_id_in,
-                enable_tun,
-                sync_tproxy,
-            )
-            .await;
-        self.reconciling.fetch_sub(1, Ordering::SeqCst);
-        result
+        let pending = self
+            .prepare_runtime(active_node_id_in, active_group_id_in, enable_tun)
+            .await?;
+        if sync_tproxy && !pending.status.android_mode && !self.shutting_down() {
+            self.sync_router_tproxy_after_start().await;
+        }
+        Ok(self.commit_runtime(pending))
     }
 
-    async fn reconcile_runtime_inner(
+    pub(super) async fn prepare_runtime(
         &self,
         active_node_id_in: &str,
         active_group_id_in: &str,
         enable_tun: bool,
-        sync_tproxy: bool,
-    ) -> Result<OrchestratorStatus, ApiError> {
+    ) -> Result<PendingRuntime<'_>, ApiError> {
+        self.check_runtime_available()?;
+        self.reconciling.fetch_add(1, Ordering::SeqCst);
+        let guard = ReconcileGuard(&self.reconciling);
         let orch = self.ensure_orchestrator();
         let (android_mode, protect_path) = self.android_runtime_settings();
 
@@ -566,15 +610,23 @@ impl ApiServer {
             tun_exclude_interfaces: tun_exclude_ifaces,
         };
 
-        let st = orch.apply(input).await.map_err(ApiError::bad_gateway)?;
-        {
-            let mut sm = self.state_mu.write().unwrap();
-            sm.active_pinned_nic = effective_default_interface;
-            sm.active_net_topology_fp = net_topology_fp;
-        }
-        if routing.bypass_proxy_nodes {
-            self.record_compiled_proxy_node_ips(&resolved_node_ips);
-        }
+        let was_running = orch.status().running;
+        let st = match orch.apply(input).await {
+            Ok(st) if st.running => st,
+            result => {
+                // A failed preflight leaves the original core alive. An
+                // unsuccessful reload may also have rolled back successfully.
+                if was_running && !orch.status().running {
+                    self.detach_proxy_routes(true).await;
+                    self.cleanup_stale_tun_routes();
+                }
+                return Err(ApiError::bad_gateway(
+                    result
+                        .err()
+                        .unwrap_or_else(|| "sing-box exited during startup".into()),
+                ));
+            }
+        };
         if enable_tun
             && st.running
             && st.tun_enabled
@@ -596,15 +648,35 @@ impl ApiServer {
             }
         }
 
-        self.persist_runtime_selection(&active_node_id, &active_group_id, enable_tun);
+        Ok(PendingRuntime {
+            _guard: guard,
+            status: st,
+            node_id: active_node_id,
+            group_id: active_group_id,
+            enable_tun,
+            pinned_nic: effective_default_interface,
+            topology: net_topology_fp,
+            compiled_ips: routing.bypass_proxy_nodes.then_some(resolved_node_ips),
+            kill_switch: routing.kill_switch_enabled() && routing.mode != "direct",
+        })
+    }
+
+    pub(super) fn commit_runtime(&self, pending: PendingRuntime<'_>) -> OrchestratorStatus {
+        let st = pending.status;
+        {
+            let mut sm = self.state_mu.write().unwrap();
+            sm.active_pinned_nic = pending.pinned_nic;
+            sm.active_net_topology_fp = pending.topology;
+        }
+        if let Some(ips) = pending.compiled_ips {
+            self.record_compiled_proxy_node_ips(&ips);
+        }
+        self.persist_runtime_selection(&pending.node_id, &pending.group_id, pending.enable_tun);
         self.persist_want_running(true);
 
         if !st.active_tag.is_empty() && st.active_tag != BLOCK_OUTBOUND_TAG {
             self.set_kill_switch_baseline(&st.active_tag);
-        } else if routing.kill_switch_enabled()
-            && routing.mode != "direct"
-            && st.active_tag == BLOCK_OUTBOUND_TAG
-        {
+        } else if pending.kill_switch && st.active_tag == BLOCK_OUTBOUND_TAG {
             self.set_kill_switch_tripped(
                 "",
                 "无可用代理节点，Kill Switch 已阻断代理流量防止直连泄漏",
@@ -613,10 +685,7 @@ impl ApiServer {
             self.clear_kill_switch();
         }
 
-        if st.running && !android_mode && sync_tproxy {
-            self.sync_router_tproxy_after_start().await;
-        }
-        Ok(st)
+        st
     }
 
     pub async fn restore_last_session(self: &Arc<Self>) {
@@ -676,8 +745,11 @@ impl ApiServer {
             }
         }
 
+        let _op = self.op_mu.lock().await;
+        if !self.runtime_state().want_running || orch.status().running {
+            return;
+        }
         let res = {
-            let _op = self.op_mu.lock().await;
             let r = self
                 .reconcile_runtime(&node_id, &group_id, effective_tun)
                 .await;
@@ -705,7 +777,13 @@ impl ApiServer {
             }
         };
 
-        if want_sys && st.running && st.mixed_port > 0 && self.mode() != MODE_ANDROID {
+        if want_sys
+            && self.runtime_state().system_proxy_wanted
+            && !self.shutting_down()
+            && st.running
+            && st.mixed_port > 0
+            && self.mode() != MODE_ANDROID
+        {
             if !self.runtime_capabilities().system_proxy.supported {
                 self.persist_system_proxy_wanted(false);
             } else {
@@ -743,7 +821,7 @@ impl ApiServer {
         let rs = self.runtime_state();
         let mut active_node_id = rs.active_node_id.clone();
         let mut active_group_id = rs.active_group_id.clone();
-        if active_node_id.is_empty() && active_group_id.is_empty() {
+        if st.running && active_node_id.is_empty() && active_group_id.is_empty() {
             active_node_id = st.active_node_id.clone();
             active_group_id = st.active_group_id.clone();
         }
@@ -902,18 +980,14 @@ pub async fn handle_start(State(s): State<Arc<ApiServer>>) -> Result<Json<Value>
     let st = {
         let _op = s.op_mu.lock().await;
         let rs = s.runtime_state();
-        s.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-            .await?
+        let st = s
+            .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+            .await?;
+        s.enable_wanted_system_proxy(&st);
+        st
     };
     if st.running {
         s.maybe_auto_sync_rule_sets_async();
-    }
-    if s.runtime_state().system_proxy_wanted
-        && st.running
-        && st.mixed_port > 0
-        && !s.proxy_manager().active()
-    {
-        let _ = s.proxy_manager().enable(st.mixed_port);
     }
     Ok(Json(s.build_status_payload().await))
 }
@@ -923,6 +997,7 @@ pub async fn handle_stop(State(s): State<Arc<ApiServer>>) -> Result<Json<Value>,
         let _op = s.op_mu.lock().await;
         s.persist_want_running(false);
         s.clear_kill_switch();
+        s.stop_android_tun_bridge();
         s.stop_core_and_cleanup_routes(true)
             .await
             .map_err(ApiError::internal)?;
@@ -933,35 +1008,26 @@ pub async fn handle_stop(State(s): State<Arc<ApiServer>>) -> Result<Json<Value>,
 pub async fn handle_restart(State(s): State<Arc<ApiServer>>) -> Result<Json<Value>, ApiError> {
     let st = {
         let _op = s.op_mu.lock().await;
-        s.stop_router_tproxy_if_active().await;
-        s.ensure_orchestrator().stop().await;
+        s.stop_core_and_cleanup_routes(true)
+            .await
+            .map_err(ApiError::internal)?;
         let rs = s.runtime_state();
         match s
             .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
             .await
         {
-            Ok(st) => st,
+            Ok(st) => {
+                s.enable_wanted_system_proxy(&st);
+                st
+            }
             Err(err) => {
-                if cfg!(any(target_os = "linux", target_os = "macos")) && s.mode() != MODE_ANDROID {
-                    let sudo = s.effective_sudo_password();
-                    let pass = sudo.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
-                    let _ = tun::cleanup_stale_routes(pass);
-                }
+                s.cleanup_stale_tun_routes();
                 return Err(err);
             }
         }
     };
     if st.running {
         s.maybe_auto_sync_rule_sets_async();
-    }
-    let rs = s.runtime_state();
-    if rs.system_proxy_wanted
-        && st.running
-        && st.mixed_port > 0
-        && s.mode() != MODE_ANDROID
-        && !s.proxy_manager().active()
-    {
-        let _ = s.proxy_manager().enable(st.mixed_port);
     }
     Ok(Json(s.build_status_payload().await))
 }
@@ -1043,19 +1109,15 @@ pub async fn handle_connect_or_apply(
         }
 
         let rs = s.runtime_state();
-        s.reconcile_runtime(&target_node_id, &target_group_id, rs.tun_enabled)
-            .await?
+        let st = s
+            .reconcile_runtime(&target_node_id, &target_group_id, rs.tun_enabled)
+            .await?;
+        s.enable_wanted_system_proxy(&st);
+        st
     };
 
     if st.running {
         s.maybe_auto_sync_rule_sets_async();
-    }
-    if s.runtime_state().system_proxy_wanted
-        && st.running
-        && st.mixed_port > 0
-        && !s.proxy_manager().active()
-    {
-        let _ = s.proxy_manager().enable(st.mixed_port);
     }
     Ok(Json(s.build_status_payload().await))
 }
@@ -1234,7 +1296,9 @@ pub async fn handle_put_system_proxy(
 ) -> Result<Json<Value>, ApiError> {
     let m = s.proxy_manager();
     let caps = s.runtime_capabilities().system_proxy;
+    let _op = s.op_mu.lock().await;
     if req.enabled {
+        s.check_runtime_available()?;
         if !caps.supported {
             let reason = if caps.reason.is_empty() {
                 "当前运行环境不支持系统代理".to_string()
@@ -1244,7 +1308,6 @@ pub async fn handle_put_system_proxy(
             return Err(ApiError::bad_request(reason));
         }
         let st = {
-            let _op = s.op_mu.lock().await;
             let cur = s.ensure_orchestrator().status();
             if !cur.running && !s.store.list_nodes().is_empty() {
                 let rs = s.runtime_state();
@@ -1372,13 +1435,7 @@ pub async fn handle_tun_authorize(
             {
                 Ok(next_st) => {
                     reconciled = next_st.running && next_st.tun_enabled;
-                    if rs.system_proxy_wanted
-                        && next_st.running
-                        && next_st.mixed_port > 0
-                        && !s.proxy_manager().active()
-                    {
-                        let _ = s.proxy_manager().enable(next_st.mixed_port);
-                    }
+                    s.enable_wanted_system_proxy(&next_st);
                 }
                 Err(e) => {
                     orch.append_log(
@@ -1527,14 +1584,7 @@ pub async fn handle_put_tun(
         .reconcile_runtime(&target_node_id, &target_group_id, true)
         .await?;
     let rs_after = s.runtime_state();
-    if rs_after.system_proxy_wanted
-        && st.running
-        && st.mixed_port > 0
-        && s.mode() != MODE_ANDROID
-        && !s.proxy_manager().active()
-    {
-        let _ = s.proxy_manager().enable(st.mixed_port);
-    }
+    s.enable_wanted_system_proxy(&st);
     Ok(Json(json!({
         "enabled": true,
         "node_id": rs_after.active_node_id,

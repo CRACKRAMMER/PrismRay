@@ -100,11 +100,13 @@ interface EnrichedConnection {
   source: string;
   route: ResolvedConnectionRoute;
   totalBytes: number;
-  startMs: number;
+  durationMs: number;
   upRate: number;
   downRate: number;
   closedAt?: number;
 }
+
+type ConnectionRates = Record<string, { upRate: number; downRate: number }>;
 
 interface ClosedConnectionEntry {
   item: ConnectionItem;
@@ -112,6 +114,11 @@ interface ClosedConnectionEntry {
 }
 
 const MAX_CLOSED_HISTORY = 150;
+
+function endpoint(host: string, port: string): string {
+  if (!port) return host;
+  return (host.includes(":") && !host.startsWith("[") ? `[${host}]` : host) + ":" + port;
+}
 
 function isLikelyIpAddress(host: string): boolean {
   const h = host.trim();
@@ -136,7 +143,8 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     routing,
     connectionColumns,
     setConnectionColumns,
-    refreshAll,
+    updateRoutingPatch,
+    routingWritePending,
     notify,
   } = useAppStore();
   const { connections } = useConnectionsTelemetry();
@@ -154,8 +162,12 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
   const [protoFilter, setProtoFilter] = useState<string>("all");
   const [engineFilter, setEngineFilter] = useState<string>("all");
   const [outboundFilter, setOutboundFilter] = useState<string>("all");
-  const [paused, setPaused] = useState(false);
-  const [frozenList, setFrozenList] = useState<ConnectionItem[]>(connections.connections || []);
+  const [frozen, setFrozen] = useState<{
+    snapshot: ConnectionsSnapshot;
+    rates: ConnectionRates;
+    at: number;
+  } | null>(null);
+  const paused = frozen !== null;
   const [manualSnapshot, setManualSnapshot] = useState<ConnectionsSnapshot | null>(null);
   const [colMenuOpen, setColMenuOpen] = useState(false);
   const colMenuRef = useRef<HTMLDivElement>(null);
@@ -163,13 +175,13 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [sortStatus, setSortStatus] = useState("");
   const [closingAll, setClosingAll] = useState(false);
-  const [addingQuickRule, setAddingQuickRule] = useState(false);
+  const quickRuleDisabled = !routing || routingWritePending;
   const [inspectedConnId, setInspectedConnId] = useState<string | null>(null);
 
   const prevSamplesRef = useRef<Map<string, { up: number; down: number; ts: number; item: ConnectionItem }>>(
     new Map(),
   );
-  const [liveRates, setLiveRates] = useState<Record<string, { upRate: number; downRate: number }>>({});
+  const [liveRates, setLiveRates] = useState<ConnectionRates>({});
   const [closedHistory, setClosedHistory] = useState<ClosedConnectionEntry[]>([]);
 
   useEffect(() => {
@@ -177,7 +189,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     const now = Date.now();
     const current = connections.connections || [];
     const currentIds = new Set<string>();
-    const nextRates: Record<string, { upRate: number; downRate: number }> = {};
+    const nextRates: ConnectionRates = {};
 
     for (const c of current) {
       currentIds.add(c.id);
@@ -221,11 +233,9 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
       });
     }
 
-    if (isActive && !paused) {
-      setLiveRates(nextRates);
-      setFrozenList(current);
-    }
-  }, [connections, paused, isActive]);
+    setLiveRates(nextRates);
+  }, [connections]);
+  const rates = frozen?.rates ?? liveRates;
 
   useLayer({
     open: colMenuOpen && !isMobile,
@@ -233,8 +243,9 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     onDismiss: () => setColMenuOpen(false),
   });
 
-  const effectiveSnapshot = manualSnapshot ?? connections;
-  const activeList = paused ? frozenList : isActive ? effectiveSnapshot.connections || [] : [];
+  const effectiveSnapshot = frozen?.snapshot ?? manualSnapshot ?? connections;
+  const activeList = effectiveSnapshot.connections ?? [];
+  const nowMs = frozen?.at ?? Date.now();
   const closedAtMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const entry of closedHistory) {
@@ -262,26 +273,28 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
 
   const enriched = useMemo<EnrichedConnection[]>(() => {
     if (!isActive || displaySourceList.length === 0) return [];
+    const endMs = frozen?.at ?? Date.now();
     return displaySourceList.map((item) => {
       const m = item.metadata;
-      const dest = `${m.host || m.destinationIP || "unknown"}:${m.destinationPort || ""}`;
-      const source = m.sourceIP ? `${m.sourceIP}:${m.sourcePort || ""}` : "--";
+      const dest = endpoint(m.host || m.destinationIP || "unknown", m.destinationPort);
+      const source = m.sourceIP ? endpoint(m.sourceIP, m.sourcePort) : "--";
       const route = resolveConnectionRoute(item.chains, nodes, groups, nodeMap, groupMap);
-      const startMs = Date.parse(item.start) || 0;
-      const rate = viewMode === "active" ? liveRates[item.id] : undefined;
+      const startMs = Date.parse(item.start);
+      const closedAt = viewMode === "closed" ? closedAtMap.get(item.id) : undefined;
+      const rate = viewMode === "active" ? rates[item.id] : undefined;
       return {
         item,
         dest,
         source,
         route,
         totalBytes: (item.upload || 0) + (item.download || 0),
-        startMs,
+        durationMs: Number.isFinite(startMs) ? Math.max(0, (closedAt ?? endMs) - startMs) : -1,
         upRate: rate?.upRate ?? 0,
         downRate: rate?.downRate ?? 0,
-        closedAt: viewMode === "closed" ? closedAtMap.get(item.id) : undefined,
+        closedAt,
       };
     });
-  }, [isActive, displaySourceList, nodes, groups, nodeMap, groupMap, viewMode, liveRates, closedAtMap]);
+  }, [isActive, displaySourceList, nodes, groups, nodeMap, groupMap, viewMode, rates, closedAtMap, frozen]);
 
   const uniqueOutbounds = useMemo(() => {
     const names = new Set<string>();
@@ -336,7 +349,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
           cmp = textCollator.compare(a.route.groupName || "--", b.route.groupName || "--");
           break;
         case "duration":
-          cmp = a.startMs - b.startMs;
+          cmp = a.durationMs - b.durationMs;
           break;
         case "traffic":
         default:
@@ -382,7 +395,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
       await api.closeAllConnections();
       const fresh = await api.getConnections();
       setManualSnapshot(fresh);
-      if (paused) setFrozenList(fresh.connections || []);
+      setFrozen((prev) => prev && { snapshot: fresh, rates: {}, at: Date.now() });
     } catch (err) {
       notify(formatApiError(err), "error");
     } finally {
@@ -395,7 +408,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
       await api.closeConnection(id);
       const fresh = await api.getConnections();
       setManualSnapshot(fresh);
-      if (paused) setFrozenList(fresh.connections || []);
+      setFrozen((prev) => prev && { snapshot: fresh, rates: {}, at: Date.now() });
     } catch (err) {
       notify(formatApiError(err), "error");
     }
@@ -448,34 +461,21 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
           : tr("routing.outboundMainProxy");
     newRule.name = `${label} -> ${outboundLabel}`;
 
-    setAddingQuickRule(true);
-    try {
-      const base = routing || (await api.getRouting());
-      const nextRules = [newRule, ...(base.custom_rules || [])];
-      await api.saveRouting({
-        ...base,
-        custom_rules_enabled: true,
-        custom_rules: nextRules,
-      });
-      await refreshAll();
-      notify(tr("conns.quickRuleCreated", { target: label, outbound: outboundLabel }));
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    } finally {
-      setAddingQuickRule(false);
-    }
+    await updateRoutingPatch(
+      { custom_rules_enabled: true, custom_rules: [newRule, ...(routing?.custom_rules || [])] },
+      tr("conns.quickRuleCreated", { target: label, outbound: outboundLabel }),
+    );
   };
 
   const visibleColumns = ALL_CONNECTION_COLUMNS.filter((c) => connectionColumns.includes(c));
-  const nowMs = Date.now();
   const inspectedEntry = useMemo(
     () => sortedItems.find((e) => e.item.id === inspectedConnId) ?? null,
     [sortedItems, inspectedConnId],
   );
 
   const handleListKeyDown = (e: React.KeyboardEvent) => {
-    const tag = (e.target as HTMLElement)?.tagName;
-    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (e.defaultPrevented || !(e.target as Element).closest("[data-connection-list]")) return;
+    if ((e.target as Element).closest("button,input,select,textarea")) return;
     if (sortedItems.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -541,7 +541,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
               className="flex cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2 py-1.5 max-md:min-h-12 hover:bg-muted/60"
             >
               <span className="text-foreground">{tr(COLUMN_LABEL_KEY[colId])}</span>
-              <Checkbox size="sm" checked={checked} onChange={() => toggleColumn(colId)} />
+              <Checkbox size="sm" checked={checked} disabled={checked && connectionColumns.length <= 2} onChange={() => toggleColumn(colId)} />
             </label>
           );
         })}
@@ -614,7 +614,9 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
               type="button"
               variant={paused ? "default" : "outline"}
               size="sm"
-              onClick={() => setPaused((p) => !p)}
+              onClick={() => {
+                setFrozen(paused ? null : { snapshot: effectiveSnapshot, rates: liveRates, at: Date.now() });
+              }}
             >
               {paused ? <Play className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" /> : <Pause className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />}
               {paused ? tr("conns.resume") : tr("conns.pause")}
@@ -717,12 +719,12 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
       {sortedItems.length === 0 ? (
         <Card>
           <CardContent className="p-8 text-center text-xs text-muted-foreground">
-            {tr("connections.empty")}
+            {displaySourceList.length ? tr("conns.noMatches") : viewMode === "closed" ? tr("conns.noHistory") : tr("connections.empty")}
           </CardContent>
         </Card>
       ) : (
         <>
-          <div className="space-y-2 md:hidden">
+          <div data-connection-list="" className="space-y-2 md:hidden">
             {sortedItems.map(({ item, dest, route, upRate, downRate }) => (
               <SwipeActionRow
                 key={item.id}
@@ -773,7 +775,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
             ))}
           </div>
 
-          <div tabIndex={0} role="region" aria-labelledby={headingId} className="hidden md:block table-wrapper">
+          <div data-connection-list="" tabIndex={0} role="region" aria-labelledby={headingId} className="hidden md:block table-wrapper">
             <table className="responsive-table table-resizable [&_th]:py-1.5 [&_th]:px-2.5 [&_td]:py-1.5 [&_td]:px-2.5">
               <colgroup>
                 {visibleColumns.map((colId) => (
@@ -1081,7 +1083,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={addingQuickRule}
+                          disabled={quickRuleDisabled}
                           onClick={() => void handleQuickAddRule(inspectedEntry, "target", "direct")}
                         >
                           {tr("routing.outboundDirect")}
@@ -1090,7 +1092,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={addingQuickRule}
+                          disabled={quickRuleDisabled}
                           onClick={() => void handleQuickAddRule(inspectedEntry, "target", "proxy")}
                         >
                           {tr("routing.outboundMainProxy")}
@@ -1099,7 +1101,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={addingQuickRule}
+                          disabled={quickRuleDisabled}
                           onClick={() => void handleQuickAddRule(inspectedEntry, "target", "block")}
                         >
                           {tr("routing.outboundBlock")}
@@ -1117,7 +1119,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={addingQuickRule}
+                          disabled={quickRuleDisabled}
                           onClick={() => void handleQuickAddRule(inspectedEntry, "process", "direct")}
                         >
                           {tr("routing.outboundDirect")}
@@ -1126,7 +1128,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={addingQuickRule}
+                          disabled={quickRuleDisabled}
                           onClick={() => void handleQuickAddRule(inspectedEntry, "process", "proxy")}
                         >
                           {tr("routing.outboundMainProxy")}
@@ -1135,7 +1137,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={addingQuickRule}
+                          disabled={quickRuleDisabled}
                           onClick={() => void handleQuickAddRule(inspectedEntry, "process", "block")}
                         >
                           {tr("routing.outboundBlock")}

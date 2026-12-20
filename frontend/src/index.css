@@ -972,6 +972,24 @@ body.prismray-col-resizing * {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px), var(--prismray-inset-bottom, 0px));
 }
 
+/* The wide layout hides the mobile bars that normally consume Android insets. */
+@media (width >= 48rem) {
+  html[data-android-insets] .app-shell-root {
+    padding: var(--prismray-inset-top) var(--prismray-inset-right)
+      var(--prismray-inset-bottom) var(--prismray-inset-left);
+  }
+
+  /* Scroll the whole sidebar when the header and footer would crowd out navigation. */
+  html[data-android-insets] .prism-sidebar {
+    overflow: hidden auto;
+  }
+
+  html[data-android-insets] .prism-sidebar > nav {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+}
+
 @media (width < 768px) {
   main.mobile-safe-main {
     padding-bottom: calc(6rem + max(env(safe-area-inset-bottom, 0px), var(--prismray-inset-bottom, 0px)));

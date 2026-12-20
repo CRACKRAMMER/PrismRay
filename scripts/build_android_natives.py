@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -49,7 +50,8 @@ ABI_MAP = {
 
 
 def verify_elf(path: Path) -> None:
-    data = path.read_bytes()[:4]
+    with path.open("rb") as stream:
+        data = stream.read(4)
     if data != b"\x7fELF":
         raise RuntimeError(f"Expected ELF binary at {path}, got header {data!r}")
 
@@ -208,17 +210,6 @@ def clean_legacy_go_backend(abi: str) -> None:
         print(f"Removed legacy Go backend artifact: {legacy}")
 
 
-def _singbox_android_sources_newer_than(binary: Path) -> bool:
-    if not binary.is_file():
-        return True
-    bin_mtime = binary.stat().st_mtime
-    for path in SINGBOX_ANDROID_DIR.rglob("*"):
-        if path.is_file() and (path.suffix == ".go" or path.name in ("go.mod", "go.sum")):
-            if path.stat().st_mtime > bin_mtime:
-                return True
-    return False
-
-
 def build_android_singbox(abi: str, version: str, dest: Path) -> None:
     """Compile PrismRay's Android sing-box wrapper with PlatformInterface (fixes netlinkrib on Android 11+ Tailscale)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -252,14 +243,17 @@ def stage_android_singbox(abi: str, version: str, explicit_bin: Path | None) -> 
         stage_core(abi, "sing-box", version, "libsingbox.so", explicit_bin, None)
         return
     cache_path = ANDROID_CORES_DIR / abi / f"sing-box-{version}-prismray"
-    if _singbox_android_sources_newer_than(cache_path):
-        build_android_singbox(abi, version, cache_path)
+    # Go tracks source contents, build flags and toolchain in its own cache.
+    build_android_singbox(abi, version, cache_path)
     shutil.copy2(cache_path, jni_dest)
     verify_elf(jni_dest)
     set_exec(jni_dest)
 
 
-def stage_core(abi: str, core_name: str, version: str, lib_name: str, explicit_bin: Path | None, download_fn) -> None:
+def stage_core(
+    abi: str, core_name: str, version: str, lib_name: str, explicit_bin: Path | None,
+    download_fn, *, force_download: bool = False,
+) -> None:
     jni_dest = JNI_LIBS_DIR / abi / lib_name
     jni_dest.parent.mkdir(parents=True, exist_ok=True)
     cache_path = ANDROID_CORES_DIR / abi / f"{core_name}-{version}"
@@ -275,12 +269,18 @@ def stage_core(abi: str, core_name: str, version: str, lib_name: str, explicit_b
         set_exec(jni_dest)
         return
 
-    if not cache_path.is_file():
+    if force_download or not cache_path.is_file():
         if download_fn is None:
             raise FileNotFoundError(
                 f"Missing {core_name} for {abi} at {cache_path}; pass --download or --{core_name}-bin"
             )
-        download_fn(cache_path)
+        # Keep a valid cached copy if downloading or verifying a refresh fails.
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache_path.parent) as tmp:
+            candidate = Path(tmp) / cache_path.name
+            download_fn(candidate)
+            verify_elf(candidate)
+            candidate.replace(cache_path)
 
     shutil.copy2(cache_path, jni_dest)
     verify_elf(jni_dest)
@@ -300,9 +300,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--singbox-bin", type=Path, default=None, help="Explicit sing-box Android ELF path (single ABI)")
     parser.add_argument("--xray-bin", type=Path, default=None, help="Explicit xray Android ELF path (single ABI)")
     parser.add_argument("--hevtun-bin", type=Path, default=None, help="Explicit libhev-socks5-tunnel.so path (single ABI)")
-    parser.add_argument("--download", action="store_true", help="Download missing core binaries from GitHub releases")
+    downloads = parser.add_mutually_exclusive_group()
+    downloads.add_argument("--download", action="store_true", help="Download missing core binaries from GitHub releases")
+    downloads.add_argument("--force-download", action="store_true", help="Refresh cached Xray and hev-socks5-tunnel")
     parser.add_argument("--allow-unverified", action="store_true", help="Allow downloads without upstream SHA-256 verification")
-    parser.add_argument("--skip-cores", action="store_true", help="Skip staging sing-box, xray, and hev-socks5-tunnel cores")
+    downloads.add_argument("--skip-cores", action="store_true", help="Skip staging sing-box, xray, and hev-socks5-tunnel cores")
     return parser.parse_args()
 
 
@@ -321,11 +323,13 @@ def main() -> int:
     for abi in abis:
         clean_legacy_go_backend(abi)
         if not args.skip_cores:
-            xr_dl = (lambda dest, a=abi: download_xray(a, args.xray_version, dest, allow_unverified=args.allow_unverified)) if args.download else None
-            ht_dl = (lambda dest, a=abi: download_hevtun(a, args.hevtun_version, dest, allow_unverified=args.allow_unverified)) if args.download else None
+            download = args.download or args.force_download
+            xr_dl = (lambda dest, a=abi: download_xray(a, args.xray_version, dest, allow_unverified=args.allow_unverified)) if download else None
+            ht_dl = (lambda dest, a=abi: download_hevtun(a, args.hevtun_version, dest, allow_unverified=args.allow_unverified)) if download else None
             stage_android_singbox(abi, args.singbox_version, args.singbox_bin)
-            stage_core(abi, "xray", args.xray_version, "libxray.so", args.xray_bin, xr_dl)
-            stage_core(abi, "hev-socks5-tunnel", args.hevtun_version, "libhev-socks5-tunnel.so", args.hevtun_bin, ht_dl)
+            stage_core(abi, "xray", args.xray_version, "libxray.so", args.xray_bin, xr_dl, force_download=args.force_download)
+            stage_core(abi, "hev-socks5-tunnel", args.hevtun_version, "libhev-socks5-tunnel.so", args.hevtun_bin, ht_dl,
+                       force_download=args.force_download)
 
     print("Android native binaries staged successfully.")
     return 0

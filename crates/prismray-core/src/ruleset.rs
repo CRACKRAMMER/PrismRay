@@ -1022,6 +1022,8 @@ pub struct SimulationInput {
     pub package_name: String,
     #[serde(default)]
     pub port: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<i32>,
     #[serde(default)]
     pub protocol: String,
     #[serde(default)]
@@ -1443,6 +1445,21 @@ fn is_cn_probe_hint_ip(ip: IpAddr) -> bool {
         .any(|c| c.parse::<IpNet>().map(|n| n.contains(&ip)).unwrap_or(false))
 }
 
+fn matches_port_range(port: i32, range: &str) -> bool {
+    // Profile normalization already translates hyphenated ranges to colons.
+    let Some((start, end)) = range.split_once(':') else {
+        return false;
+    };
+    let bound = |value: &str, default: u16| match value.trim() {
+        "" => Some(default),
+        value => value.parse::<u16>().ok(),
+    };
+    match (bound(start, 0), bound(end, u16::MAX)) {
+        (Some(lo), Some(hi)) => (i32::from(lo)..=i32::from(hi)).contains(&port),
+        _ => false,
+    }
+}
+
 fn matches_rule(
     rule: &RoutingRule,
     domain: &str,
@@ -1596,26 +1613,25 @@ fn eval_rule_conditions(
             return (false, has_cond);
         }
     }
-    if !rule.port.is_empty() {
+    // sing-box groups exact destination ports and ranges together. The source
+    // port is a separate condition, and an omitted input cannot satisfy it.
+    if !rule.source_port.is_empty() {
         has_cond = true;
-        if input.port == 0 || !rule.port.contains(&input.port) {
+        if !input
+            .source_port
+            .is_some_and(|port| (1..=65535).contains(&port) && rule.source_port.contains(&port))
+        {
             return (false, has_cond);
         }
     }
-    if !rule.port_range.is_empty() {
+    if !rule.port.is_empty() || !rule.port_range.is_empty() {
         has_cond = true;
-        let ok = input.port > 0
-            && rule.port_range.iter().any(|pr| {
-                let clean = pr.trim().replace('-', ":");
-                if let Some((lo_s, hi_s)) = clean.split_once(':') {
-                    if let (Ok(lo), Ok(hi)) =
-                        (lo_s.trim().parse::<i32>(), hi_s.trim().parse::<i32>())
-                    {
-                        return input.port >= lo && input.port <= hi;
-                    }
-                }
-                false
-            });
+        let ok = (1..=65535).contains(&input.port)
+            && (rule.port.contains(&input.port)
+                || rule
+                    .port_range
+                    .iter()
+                    .any(|range| matches_port_range(input.port, range)));
         if !ok {
             return (false, has_cond);
         }
@@ -1877,4 +1893,61 @@ pub fn default_common_custom_rules() -> Vec<RoutingRule> {
             ..Default::default()
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulation_combines_destination_ports_and_ranges() {
+        let profile = RoutingProfile {
+            custom_rules: vec![RoutingRule {
+                name: "ports".into(),
+                enabled: true,
+                port: vec![443],
+                port_range: vec![":80".into(), "8000-9000".into(), "50000:".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let matches = |port| {
+            let input = SimulationInput {
+                port,
+                ..Default::default()
+            };
+            simulate(&profile, &input).matched_rule == "ports"
+        };
+        for port in [1, 80, 443, 8000, 8080, 9000, 50000, 65535] {
+            assert!(matches(port), "expected a match for {port}");
+        }
+        for port in [0, 81, 7999, 9001, 49999, 65536] {
+            assert!(!matches(port), "unexpected match for {port}");
+        }
+    }
+
+    #[test]
+    fn simulation_requires_source_port_only_when_filtered() {
+        let mut profile = RoutingProfile {
+            custom_rules: vec![RoutingRule {
+                name: "ports".into(),
+                enabled: true,
+                port: vec![443],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut input: SimulationInput = serde_json::from_str(r#"{"port":443}"#).unwrap();
+        assert_eq!(simulate(&profile, &input).matched_rule, "ports");
+        profile.custom_rules[0].source_port = vec![1234];
+        assert_ne!(simulate(&profile, &input).matched_rule, "ports");
+        input.source_port = Some(1234);
+        assert_eq!(simulate(&profile, &input).matched_rule, "ports");
+        input.port = 80;
+        assert_ne!(simulate(&profile, &input).matched_rule, "ports");
+        profile.custom_rules[0].port.clear();
+        assert_eq!(simulate(&profile, &input).matched_rule, "ports");
+        input.source_port = Some(4321);
+        assert_ne!(simulate(&profile, &input).matched_rule, "ports");
+    }
 }

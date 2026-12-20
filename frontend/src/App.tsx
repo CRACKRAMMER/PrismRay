@@ -86,14 +86,14 @@ function ConnectionsCountBadge({ mobile = false }: { mobile?: boolean }) {
   );
 }
 
-function SidebarTrafficRates() {
+function SidebarTrafficRates({ narrow }: { narrow: boolean }) {
   const { tr } = useAppStore();
   const { trafficNow } = useTrafficTelemetry();
   return (
     <div className="space-y-1 mono-num text-[11px]">
       <div className="flex items-center justify-between gap-1.5">
         <span className="shrink-0 text-[10px] font-medium text-primary/90">{tr("overview.proxyTraffic")}</span>
-        <div className="flex min-w-0 items-center gap-2">
+        <div className={narrow ? "flex flex-col items-end gap-0.5" : "flex min-w-0 items-center gap-2"}>
           <span className="inline-flex items-center gap-0.5 text-primary">
             <ArrowDown className="h-3 w-3 shrink-0" aria-hidden="true" />
             {formatRate(trafficNow.proxy_down ?? 0)}
@@ -106,7 +106,7 @@ function SidebarTrafficRates() {
       </div>
       <div className="flex items-center justify-between gap-1.5">
         <span className="shrink-0 text-[10px] font-medium text-emerald-500/90">{tr("overview.directTraffic")}</span>
-        <div className="flex min-w-0 items-center gap-2">
+        <div className={narrow ? "flex flex-col items-end gap-0.5" : "flex min-w-0 items-center gap-2"}>
           <span className="inline-flex items-center gap-0.5 text-emerald-500">
             <ArrowDown className="h-3 w-3 shrink-0" aria-hidden="true" />
             {formatRate(trafficNow.direct_down ?? 0)}
@@ -142,8 +142,8 @@ type SidebarFooterTier = 0 | 1 | 2;
 function loadSidebarFooterTier(): SidebarFooterTier {
   if (typeof window === "undefined") return 2;
   try {
-    const raw = Number(window.localStorage.getItem(SIDEBAR_FOOTER_TIER_KEY));
-    if (raw === 0 || raw === 1 || raw === 2) return raw;
+    const raw = window.localStorage.getItem(SIDEBAR_FOOTER_TIER_KEY);
+    if (raw === "0" || raw === "1" || raw === "2") return Number(raw) as SidebarFooterTier;
   } catch {
     // Ignore storage read errors.
   }
@@ -170,7 +170,7 @@ function loadSidebarWidth(): number {
   try {
     const raw = Number(window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
     if (Number.isFinite(raw) && raw >= SIDEBAR_MIN_WIDTH) {
-      return clampSidebarWidth(raw);
+      return Math.min(480, Math.round(raw));
     }
   } catch {
     // Ignore storage read errors.
@@ -206,6 +206,8 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
     nodes,
     groups,
     routing,
+    switchRoutingMode,
+    routingWritePending,
     systemProxyEnabled,
     toggleConnect,
     toggleTUN,
@@ -228,7 +230,11 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
   });
   const [wallpaperUrl, setWallpaperUrl] = useState<string | null>(null);
 
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() => loadSidebarWidth());
+  const [preferredWidth, setSidebarWidth] = useState(loadSidebarWidth);
+  const [maxSidebarWidth, setMaxSidebarWidth] = useState(computeMaxSidebarWidth);
+  const sidebarWidth = Math.min(preferredWidth, maxSidebarWidth);
+  const narrowSidebar = sidebarWidth < 204;
+  const commandShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl+K";
   const [resizingSidebarW, setResizingSidebarW] = useState(false);
   const [sidebarFooterTier, setSidebarFooterTier] = useState<SidebarFooterTier>(() => loadSidebarFooterTier());
   const [draggingFooterTier, setDraggingFooterTier] = useState(false);
@@ -309,7 +315,8 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
     if (typeof window === "undefined") return;
     window.PrismRayAndroid?.applyInsetsNow?.();
     const onResize = () => {
-      setSidebarWidth((prev) => clampSidebarWidth(prev));
+      // A temporarily narrow window must not replace the user’s saved width.
+      setMaxSidebarWidth(computeMaxSidebarWidth());
     };
     const onBadge = (event: Event) => {
       const detail = (event as CustomEvent<{ hasUpdate?: boolean; latestVersion?: string }>).detail;
@@ -376,11 +383,11 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
   useEffect(() => {
     if (typeof window === "undefined") return;
     try {
-      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
+      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(preferredWidth));
     } catch {
       // Ignore storage write errors.
     }
-  }, [sidebarWidth]);
+  }, [preferredWidth]);
 
   const startSidebarWidthResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -434,19 +441,6 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
       ? activeNode.user_alias || activeNode.name
       : tr("overview.noneSelected");
   const currentRoutingMode = routing?.mode || "rule";
-
-  const switchSidebarMode = async (mode: "rule" | "global" | "direct") => {
-    if (!routing || routing.mode === mode) return;
-    try {
-      await api.saveRouting({ ...routing, mode });
-      await refreshAll();
-      const label =
-        mode === "rule" ? tr("routing.modeRule") : mode === "global" ? tr("routing.modeGlobal") : tr("routing.modeDirect");
-      notify(locale === "zh-CN" ? `路由模式已切换为 ${label}` : `Routing mode switched to ${label}`);
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    }
-  };
 
   useEffect(() => {
     let active = true;
@@ -554,6 +548,8 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
           tabIndex={0}
           aria-orientation="vertical"
           aria-label={tr("sidebar.resizeWidthHint")}
+          aria-valuemin={SIDEBAR_COLLAPSED_WIDTH}
+          aria-valuemax={maxSidebarWidth}
           aria-valuenow={sidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : sidebarWidth}
           title={tr("sidebar.resizeWidthHint")}
           onPointerDown={startSidebarWidthResize}
@@ -564,14 +560,14 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
           onKeyDown={(e) => {
             if (e.key === "ArrowLeft") {
               e.preventDefault();
-              if (!sidebarCollapsed) setSidebarWidth((w) => clampSidebarWidth(w - 12));
+              if (!sidebarCollapsed) setSidebarWidth(clampSidebarWidth(sidebarWidth - 12));
             } else if (e.key === "ArrowRight") {
               e.preventDefault();
               if (sidebarCollapsed) {
                 setSidebarCollapsed(false);
                 setSidebarWidth(SIDEBAR_MIN_WIDTH);
               } else {
-                setSidebarWidth((w) => clampSidebarWidth(w + 12));
+                setSidebarWidth(clampSidebarWidth(sidebarWidth + 12));
               }
             } else if (e.key === "Enter") {
               e.preventDefault();
@@ -629,8 +625,9 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
             {!sidebarCollapsed && (
               <div className="flex items-center gap-1 shrink-0">
                 <span
+                  title={isProxyRunning ? tr("status.running") : tr("status.stopped")}
                   className={[
-                    "inline-flex items-center gap-1.5 overflow-hidden badge-radius border px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums",
+                    narrowSidebar ? "inline-flex items-center" : "inline-flex items-center gap-1.5 overflow-hidden badge-radius border px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums",
                     isProxyRunning
                       ? "border-primary/30 bg-primary/15 text-primary"
                       : "border-border bg-muted text-muted-foreground",
@@ -642,7 +639,7 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
                     }`}
                     aria-hidden="true"
                   />
-                  {isProxyRunning ? "ON" : "OFF"}
+                  <span className={narrowSidebar ? "visually-hidden" : undefined}>{isProxyRunning ? "ON" : "OFF"}</span>
                 </span>
                 <InlineButton
                   type="button"
@@ -660,7 +657,7 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
           <InlineButton
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            title={`${tr("cmd.trigger")} (Ctrl+K)`}
+            title={`${tr("cmd.trigger")} (${commandShortcut})`}
             aria-label={tr("cmd.trigger")}
             className={[
               "w-full flex items-center rounded-[6px] border border-border bg-card text-muted-foreground hover:text-foreground hover:border-primary/40 transition-colors duration-150",
@@ -671,9 +668,9 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
               <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               {!sidebarCollapsed && <span className="truncate">{tr("cmd.trigger")}</span>}
             </span>
-            {!sidebarCollapsed && (
+            {!sidebarCollapsed && sidebarWidth >= 220 && (
               <kbd className="shrink-0 badge-radius border border-border bg-muted px-1 py-0.5 text-[10px] mono-num">
-                ⌘K
+                {commandShortcut}
               </kbd>
             )}
           </InlineButton>
@@ -821,9 +818,9 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
                       <InlineButton
                         key={m.id}
                         type="button"
-                        disabled={busy}
+                        disabled={busy || routingWritePending || !routing}
                         aria-pressed={active}
-                        onClick={() => void switchSidebarMode(m.id)}
+                        onClick={() => void switchRoutingMode(m.id)}
                         className={[
                           "min-h-0 truncate rounded-md px-1 py-1 font-medium leading-none transition-all",
                           active
@@ -840,8 +837,8 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
 
               {/* 3. Live Traffic Speed + TUN / System Proxy Quick Toggles (Always visible) */}
               <div className="space-y-1.5">
-                <SidebarTrafficRates />
-                <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums">
+                <SidebarTrafficRates narrow={narrowSidebar} />
+                <div className={`grid ${narrowSidebar ? "grid-cols-1" : "grid-cols-2"} gap-1.5 text-[11px] tabular-nums`}>
                   {sidebarRouterTProxySupported ? (
                     <InlineButton
                       type="button"
@@ -1249,6 +1246,10 @@ const designDensity = {
 function ThemedApp() {
   const { locale, resolvedTheme } = useAppStore();
   const [appearance, setAppearance] = useState(loadAppearanceConfig);
+
+  useEffect(() => {
+    window.PrismRayAndroid?.setSystemBarTheme?.(resolvedTheme === "dark");
+  }, [resolvedTheme]);
 
   useEffect(() => {
     const sync = () => setAppearance(loadAppearanceConfig());

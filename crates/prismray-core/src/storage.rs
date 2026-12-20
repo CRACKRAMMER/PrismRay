@@ -509,24 +509,48 @@ impl Store {
     }
 
     pub fn list_nodes(&self) -> Vec<Node> {
+        self.try_list_nodes().unwrap_or_default()
+    }
+
+    pub(crate) fn try_list_nodes(&self) -> Result<Vec<Node>, StorageError> {
         let guard = self.inner.lock().unwrap();
-        let Ok(mut stmt) = guard.conn.prepare(
+        let mut stmt = guard.conn.prepare(
             "SELECT id, sub_id, user_alias, favorite, engine_pref, latency_ms, sealed_credentials FROM nodes ORDER BY favorite DESC, rowid ASC",
-        ) else {
-            return vec![];
-        };
-        let Ok(mut rows) = stmt.query([]) else {
-            return vec![];
-        };
+        )?;
+        let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        while let Ok(Some(r)) = rows.next() {
-            if let Ok(node) = decode_node_row(guard.key.as_deref().map(|k| &k[..]), r) {
-                out.push(node);
-            } else {
-                return vec![];
+        while let Some(row) = rows.next()? {
+            out.push(decode_node_row(guard.key.as_deref().map(|k| &k[..]), row)?);
+        }
+        Ok(out)
+    }
+
+    // All API clients write through this store's single connection. The
+    // counter also covers writers that do not acquire the runtime operation lock.
+    pub(crate) fn change_counter(&self) -> u64 {
+        self.inner.lock().unwrap().conn.total_changes()
+    }
+
+    pub(crate) fn delete_verified_duplicates(
+        &self,
+        ids: &std::collections::HashSet<&str>,
+        revision: u64,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
+        if guard.conn.total_changes() != revision {
+            return Ok(false);
+        }
+        let tx = guard.conn.transaction()?;
+        for id in ids {
+            if tx.execute("DELETE FROM nodes WHERE id=?1", params![id])? != 1 {
+                return Ok(false);
             }
         }
-        out
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn list_nodes_by_subscription(&self, sub_id: &str) -> Vec<Node> {
@@ -820,37 +844,27 @@ impl Store {
     }
 
     pub fn list_listeners(&self) -> Vec<ListenConfig> {
+        self.try_list_listeners().unwrap_or_default()
+    }
+
+    pub(crate) fn try_list_listeners(&self) -> Result<Vec<ListenConfig>, StorageError> {
         let guard = self.inner.lock().unwrap();
-        let Ok(mut stmt) = guard
+        let mut stmt = guard
             .conn
-            .prepare("SELECT id, document FROM inbounds ORDER BY rowid ASC")
-        else {
-            return vec![];
-        };
-        let Ok(mut rows) = stmt.query([]) else {
-            return vec![];
-        };
+            .prepare("SELECT id, document FROM inbounds ORDER BY rowid ASC")?;
+        let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        while let Ok(Some(r)) = rows.next() {
-            let Ok(id) = r.get::<_, String>(0) else {
-                return vec![];
-            };
-            let Ok(body) = r.get::<_, Vec<u8>>(1) else {
-                return vec![];
-            };
-            let Ok((plain, _)) = open_document(
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let body: Vec<u8> = row.get(1)?;
+            let (plain, _) = open_document(
                 guard.key.as_deref().map(|k| &k[..]),
                 &body,
                 &format!("inbound:{id}"),
-            ) else {
-                return vec![];
-            };
-            let Ok(l) = serde_json::from_slice::<ListenConfig>(&plain) else {
-                return vec![];
-            };
-            out.push(l);
+            )?;
+            out.push(serde_json::from_slice(&plain)?);
         }
-        out
+        Ok(out)
     }
 
     pub fn get_listener(&self, id: &str) -> Option<ListenConfig> {

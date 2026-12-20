@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MPL-2.0
+import json
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
 
-from package_artifacts import PLATFORMS, package
+from package_artifacts import PLATFORMS, package, select_android_apk
 
 
 class PackageTests(unittest.TestCase):
@@ -79,6 +81,51 @@ class PackageTests(unittest.TestCase):
             (apk_dir / "app-universal-debug.apk").unlink()
             with self.assertRaises(FileNotFoundError):
                 package(root, "android-arm64", target)
+
+    def test_android_package_requires_requested_variant_and_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target, debug_dir = self.fixture(root, "android-arm64")
+            (root / "frontend/package.json").write_text('{"version":"2.0.1"}')
+            release_dir = debug_dir.parent / "release"
+            release_dir.mkdir()
+            signed = release_dir / "app-universal-release.apk"
+            with zipfile.ZipFile(signed, "w") as archive:
+                for name in ("libfrontend_lib.so", "libsingbox.so", "libxray.so", "libhev-socks5-tunnel.so"):
+                    archive.writestr(f"lib/arm64-v8a/{name}", b"fixture")
+            (release_dir / "app-universal-release-unsigned.apk").write_bytes(b"unsigned")
+            (release_dir / "app-x86_64-release.apk").write_bytes(b"other")
+            element = {"outputFile": signed.name, "versionName": "2.0.1", "versionCode": 20_001_999}
+            metadata = {
+                "applicationId": "com.crackrammer.prismray",
+                "variantName": "universalRelease",
+                "elements": [element],
+            }
+            meta_path = release_dir / "output-metadata.json"
+            meta_path.write_text(json.dumps(metadata))
+            [exported] = package(root, "android-arm64", target, android_build_type="release")
+            self.assertEqual(exported.read_bytes(), signed.read_bytes())
+            for key, stale in [("versionName", "2.0.0"), ("versionCode", 20_001_001), ("outputFile", "other.apk")]:
+                with self.subTest(key=key):
+                    meta_path.write_text(json.dumps({**metadata, "elements": [{**element, key: stale}]}))
+                    with self.assertRaises(FileNotFoundError):
+                        package(root, "android-arm64", target, android_build_type="release")
+            meta_path.write_text(json.dumps(metadata))
+            with zipfile.ZipFile(signed, "a") as archive:
+                archive.writestr("lib/arm64-v8a/libprismray.so", b"old")
+            with self.assertRaisesRegex(ValueError, "legacy"):
+                package(root, "android-arm64", target, android_build_type="release")
+            with zipfile.ZipFile(signed, "w") as archive:
+                archive.writestr("lib/x86_64/libfrontend_lib.so", b"other")
+            with self.assertRaisesRegex(ValueError, "ARM64"):
+                package(root, "android-arm64", target, android_build_type="release")
+            signed.unlink()
+            with self.assertRaises(FileNotFoundError):
+                package(root, "android-arm64", target, android_build_type="release")
+            self.assertEqual(
+                select_android_apk(sorted(debug_dir.parent.rglob("*.apk")), "debug"),
+                debug_dir / "app-universal-debug.apk",
+            )
 
     def test_mismatched_target_fails(self):
         with tempfile.TemporaryDirectory() as temporary:

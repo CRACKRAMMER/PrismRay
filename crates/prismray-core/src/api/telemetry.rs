@@ -285,6 +285,7 @@ struct LedgerInner {
 pub struct TrafficLedger {
     store: Arc<Store>,
     inner: Mutex<LedgerInner>,
+    flush_mu: Mutex<()>,
 }
 
 fn utc_hour_bucket(t: DateTime<Utc>) -> i64 {
@@ -301,6 +302,7 @@ impl TrafficLedger {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
+            flush_mu: Mutex::new(()),
             inner: Mutex::new(LedgerInner {
                 pending_hourly: HashMap::new(),
                 pending_daily: HashMap::new(),
@@ -357,6 +359,9 @@ impl TrafficLedger {
     }
 
     pub fn flush(&self) -> Result<(), String> {
+        // A periodic flush may have taken its batch out of pending while it
+        // writes to SQLite. Shutdown must wait for that write or its requeue.
+        let _writer = self.flush_mu.lock().unwrap();
         let (hourly, daily, should_prune) = {
             let mut g = self.inner.lock().unwrap();
             if g.pending_hourly.is_empty() && g.pending_daily.is_empty() {
@@ -429,14 +434,15 @@ impl TrafficLedger {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.pending_hourly.clear();
-            g.pending_daily.clear();
-        }
+        let _writer = self.flush_mu.lock().unwrap();
+        // Pending entries remain intact if SQLite rejects the clear.
         self.store
             .clear_traffic_buckets()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let mut g = self.inner.lock().unwrap();
+        g.pending_hourly.clear();
+        g.pending_daily.clear();
+        Ok(())
     }
 
     pub fn query(
@@ -469,6 +475,8 @@ impl TrafficLedger {
                 ),
             };
 
+        // Stored and pending totals must describe the same flush generation.
+        let _writer = self.flush_mu.lock().unwrap();
         let mut by_ts: HashMap<i64, TrafficBucketTotals> = HashMap::with_capacity(count);
         let stored = self
             .store
@@ -677,7 +685,7 @@ impl ConnectionsHub {
     }
 
     fn ensure_loop_locked(self: &Arc<Self>, st: &mut HubState) {
-        if st.running {
+        if st.running || self.server.upgrade().is_none_or(|s| s.shutting_down()) {
             return;
         }
         st.loop_gen += 1;
@@ -691,9 +699,34 @@ impl ConnectionsHub {
         });
     }
 
-    fn broadcast(&self, rates: TrafficRates, snap: ConnectionsSnapshot, pid: u32) {
+    fn publish_sample(
+        &self,
+        server: &ApiServer,
+        gen: u64,
+        rates: TrafficRates,
+        snap: ConnectionsSnapshot,
+        pid: u32,
+        deltas: TrafficSplitDeltas,
+    ) {
         {
             let mut st = self.state.lock().unwrap();
+            // stop() takes this same lock before the final ledger flush.
+            // A snapshot already in flight must commit before stop or be ignored.
+            if !st.running || st.loop_gen != gen {
+                return;
+            }
+            if deltas.proxy_up > 0
+                || deltas.proxy_down > 0
+                || deltas.direct_up > 0
+                || deltas.direct_down > 0
+            {
+                server.ensure_traffic_ledger().record(
+                    deltas.proxy_up,
+                    deltas.proxy_down,
+                    deltas.direct_up,
+                    deltas.direct_down,
+                );
+            }
             st.last_rates = rates.clone();
             st.last_snap = snap.clone();
             st.last_snap_at = Some(Instant::now());
@@ -750,15 +783,7 @@ impl ConnectionsHub {
                                 };
                                 let default_direct = server.is_direct_routing_mode();
                                 let (rates, deltas) = tracker.update_with_deltas(&snap, Instant::now(), default_direct);
-                                self.broadcast(rates, snap, orch_status.singbox_pid);
-                                if deltas.proxy_up > 0 || deltas.proxy_down > 0 || deltas.direct_up > 0 || deltas.direct_down > 0 {
-                                    server.ensure_traffic_ledger().record(
-                                        deltas.proxy_up,
-                                        deltas.proxy_down,
-                                        deltas.direct_up,
-                                        deltas.direct_down,
-                                    );
-                                }
+                                self.publish_sample(&server, gen, rates, snap, orch_status.singbox_pid, deltas);
                             }
                             _ = idle_tick.tick() => {
                                 let mut st = self.state.lock().unwrap();
@@ -783,7 +808,14 @@ impl ConnectionsHub {
                 timestamp: Utc::now().timestamp_millis(),
                 ..Default::default()
             };
-            self.broadcast(zero_rates, ConnectionsSnapshot::default(), 0);
+            self.publish_sample(
+                &server,
+                gen,
+                zero_rates,
+                ConnectionsSnapshot::default(),
+                0,
+                TrafficSplitDeltas::default(),
+            );
 
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -1307,4 +1339,73 @@ impl ApiServer {
 #[allow(dead_code)]
 fn _unused_tz_check() {
     let _ = Utc.timestamp_opt(0, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_merges_pending_deltas_and_clears_both_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("test.db")).unwrap());
+        let ledger = TrafficLedger::new(store);
+        let now = Utc::now();
+        ledger.record_at(now, 7, 0, 0, 0);
+        ledger.flush().unwrap();
+        ledger.record_at(now, 5, 0, 0, 0);
+        for range in ["24h", "7d"] {
+            assert_eq!(ledger.query(range, now).unwrap().totals.proxy_up, 12);
+        }
+        ledger.clear().unwrap();
+        ledger.flush().unwrap();
+        for range in ["24h", "7d"] {
+            assert_eq!(ledger.query(range, now).unwrap().totals.proxy_up, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_stale_samples_and_blocks_late_subscribers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("test.db")).unwrap());
+        let server = ApiServer::new(store, crate::appconfig::AppConfig::default());
+        let hub = server.ensure_connections_hub();
+        let (mut traffic, _) = hub.subscribe_traffic();
+        let gen = hub.state.lock().unwrap().loop_gen;
+        let sample = |generation, proxy_up| {
+            hub.publish_sample(
+                &server,
+                generation,
+                TrafficRates::default(),
+                ConnectionsSnapshot::default(),
+                1,
+                TrafficSplitDeltas {
+                    proxy_up,
+                    ..Default::default()
+                },
+            );
+        };
+        sample(gen, 12);
+        traffic.try_recv().unwrap();
+        hub.stop();
+        let (_connections, _) = hub.subscribe_connections();
+        let current = hub.state.lock().unwrap().loop_gen;
+        assert_ne!(current, gen);
+        sample(gen, 7);
+        assert!(traffic.try_recv().is_err());
+        server.signal_ws_shutdown();
+        server.stop_hub_and_flush_ledger();
+        let _late_traffic = hub.subscribe_traffic();
+        let _late_connections = hub.subscribe_connections();
+        assert!(!hub.state.lock().unwrap().running);
+        sample(current, 5);
+        assert!(traffic.try_recv().is_err());
+        let ledger = server.ensure_traffic_ledger();
+        let inner = ledger.inner.lock().unwrap();
+        assert!(inner.pending_hourly.is_empty() && inner.pending_daily.is_empty());
+        drop(inner);
+        let rows = server.store.list_traffic_buckets("hour", 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].proxy_up, 12);
+    }
 }

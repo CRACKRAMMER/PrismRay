@@ -15,6 +15,8 @@ import sys
 import tempfile
 
 from build_appimage import ensure_appimage_runtime
+from package_artifacts import SEMVER_RE, compute_android_version_code, select_android_apk
+from release import CARGO_LOCK_PACKAGES, local_package_version
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX_RUST_TARGET = 'x86_64-unknown-linux-gnu'
@@ -144,9 +146,6 @@ def build_headless_archives(output_dir: Path, *, version: str | None = None) -> 
     return built
 
 
-SEMVER_RE = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$')
-
-
 def next_patch_version(version: str) -> str:
     """Return MAJOR.MINOR.(PATCH+1) so local APKs cleanly upgrade over installed MAJOR.MINOR.PATCH releases."""
     match = SEMVER_RE.fullmatch(version.strip())
@@ -154,18 +153,6 @@ def next_patch_version(version: str) -> str:
         raise ValueError(f'Invalid semver version: {version!r}')
     major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
     return f'{major}.{minor}.{patch + 1}'
-
-
-def compute_android_version_code(version: str, local_seq: int | None = None) -> int:
-    """Mirror frontend/src-tauri/gen/android/app/build.gradle.kts monotonic versionCode formula."""
-    match = SEMVER_RE.fullmatch(version.strip())
-    if not match:
-        raise ValueError(f'Invalid semver version: {version!r}')
-    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
-    if local_seq is not None and not (1 <= local_seq <= 998):
-        raise ValueError(f'local_seq must be in 1..998, got {local_seq}')
-    offset = local_seq if local_seq is not None else 999
-    return major * 10_000_000 + minor * 100_000 + patch * 1_000 + offset
 
 
 def read_repo_version(root: Path = ROOT) -> str:
@@ -183,19 +170,38 @@ def next_local_build_seq(state_file: Path, base_version: str) -> int:
                 seq = saved['seq'] + 1
         except (ValueError, OSError):
             seq = 1
-    if seq > 998:
-        seq = 998
+    if not 1 <= seq <= 998:
+        raise ValueError(f'No valid local build sequence left for {base_version}. Choose a new base version.')
     state_file.parent.mkdir(parents=True, exist_ok=True)
     state_file.write_text(json.dumps({'version': base_version, 'seq': seq}, indent=2) + '\n', encoding='utf-8')
     return seq
 
 
 def bump_repo_version(root: Path, new_version: str) -> list[str]:
-    """Synchronize version string across frontend, Tauri, Cargo, i18n, and Go backend."""
+    """Synchronize version strings across frontend, Tauri, Cargo, i18n, and packaging."""
     clean = new_version.strip().lstrip('v')
     if not SEMVER_RE.fullmatch(clean):
         raise ValueError(f'Expected MAJOR.MINOR.PATCH[-prerelease], got {new_version!r}')
     updated: list[str] = []
+
+    # Check both lockfiles before writing. A missing path dependency needs a
+    # deliberate Cargo update, never an implicit resolution during packaging.
+    lock_updates = {}
+    for rel, names in CARGO_LOCK_PACKAGES.items():
+        path = root / rel
+        if not path.is_file():
+            if path.with_name('Cargo.toml').is_file():
+                raise FileNotFoundError(f'Missing lockfile {rel}')
+            continue
+        text = path.read_text(encoding='utf-8')
+        for name in names:
+            text, count = local_package_version(name).subn(rf'\g<1>{clean}"', text)
+            if count != 1:
+                raise ValueError(f'{rel} must contain exactly one local {name}')
+        lock_updates[rel] = text
+    for rel, text in lock_updates.items():
+        (root / rel).write_text(text, encoding='utf-8')
+        updated.append(rel)
 
     for rel in ('frontend/package.json', 'frontend/src-tauri/tauri.conf.json'):
         p = root / rel
@@ -225,19 +231,6 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
             if n:
                 cargo_path.write_text(head + sep + pkg_block + next_sep + rest, encoding='utf-8')
                 updated.append('frontend/src-tauri/Cargo.toml')
-
-    cargo_lock_path = root / 'frontend/src-tauri/Cargo.lock'
-    if cargo_lock_path.is_file():
-        text = cargo_lock_path.read_text(encoding='utf-8')
-        next_text, n = re.subn(
-            r'(name\s*=\s*"prismray"\r?\nversion\s*=\s*")[^"]+(")',
-            rf'\g<1>{clean}\2',
-            text,
-            count=1,
-        )
-        if n:
-            cargo_lock_path.write_text(next_text, encoding='utf-8')
-            updated.append('frontend/src-tauri/Cargo.lock')
 
     android_props_path = root / 'frontend/src-tauri/gen/android/app/tauri.properties'
     if android_props_path.is_file():
@@ -279,18 +272,6 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
                 root_cargo.write_text(head + sep + pkg_block + next_sep + rest, encoding='utf-8')
                 updated.append('Cargo.toml')
 
-    root_cargo_lock = root / 'Cargo.lock'
-    if root_cargo_lock.is_file():
-        text = root_cargo_lock.read_text(encoding='utf-8')
-        next_text, n = re.subn(
-            r'(name\s*=\s*"prismray-(?:core|server)"\r?\nversion\s*=\s*")[^"]+(")',
-            rf'\g<1>{clean}\2',
-            text,
-        )
-        if n:
-            root_cargo_lock.write_text(next_text, encoding='utf-8')
-            updated.append('Cargo.lock')
-
     extra_patterns: list[tuple[str, str, str]] = [
         ('packaging/arch/prismray/PKGBUILD', r'^(pkgver=)[^\s]+', rf'\g<1>{clean.replace("-", ".")}'),
         ('packaging/arch/prismray-server/PKGBUILD', r'^(pkgver=)[^\s]+', rf'\g<1>{clean.replace("-", ".")}'),
@@ -327,12 +308,6 @@ def build_android_apk(
     use_release_version_code: bool = False,
     android_base_version: str | None = None,
 ) -> Path:
-    jni_dir = ROOT / 'frontend' / 'src-tauri' / 'gen' / 'android' / 'app' / 'src' / 'main' / 'jniLibs' / 'arm64-v8a'
-    has_staged_cores = (
-        (jni_dir / 'libsingbox.so').is_file()
-        and (jni_dir / 'libxray.so').is_file()
-        and (jni_dir / 'libhev-socks5-tunnel.so').is_file()
-    )
     release_signed = has_android_release_signing()
     repo_version = read_repo_version(ROOT)
     seq: int | None = None
@@ -383,9 +358,9 @@ def build_android_apk(
             env['JAVA_HOME'] = java_home
             env['PATH'] = f'{java_home}/bin:{env.get("PATH", "")}'
 
-        stage_cmd = [sys.executable, str(ROOT / 'scripts' / 'build_android_natives.py'), '--abi', 'arm64-v8a']
-        if not has_staged_cores or force_download_cores:
-            stage_cmd.append('--download')
+        stage_cmd = [sys.executable, str(ROOT / 'scripts' / 'build_android_natives.py'), '--abis', 'arm64-v8a']
+        # jniLibs is an output. The staging script checks the versioned caches.
+        stage_cmd.append('--force-download' if force_download_cores else '--download')
         run(stage_cmd, env=env)
         run(
             [
@@ -402,6 +377,8 @@ def build_android_apk(
                 '--apk',
                 '--target',
                 'aarch64',
+                '--',
+                '--locked',
             ],
             env=env,
         )
@@ -418,37 +395,15 @@ def build_android_apk(
             else:
                 debug_env.pop('PRISMRAY_ANDROID_LOCAL_BASE_VERSION', None)
         cmd = [sys.executable, str(ROOT / 'scripts' / 'android_studio_dev.py'), '--abis', 'arm64-v8a']
-        if has_staged_cores and not force_download_cores:
-            cmd.append('--skip-cores')
+        if force_download_cores:
+            cmd.append('--force-download')
         run(cmd, env=debug_env)
 
     apk_root = ROOT / 'frontend' / 'src-tauri' / 'gen' / 'android' / 'app' / 'build' / 'outputs' / 'apk'
     candidates = sorted(p for p in apk_root.rglob('*.apk') if p.is_file())
-    if not candidates:
-        raise FileNotFoundError(f'No .apk produced under {apk_root}')
-
-    if release_signed:
-        signed_release = [
-            p for p in candidates
-            if 'release' in p.name.lower() and 'unsigned' not in p.name.lower()
-        ]
-        if not signed_release:
-            raise RuntimeError(
-                f'Release signing was configured but no signed release APK was produced under {apk_root}: {candidates}'
-            )
-        pool = signed_release
-    else:
-        pool = [p for p in candidates if 'debug' in p.name.lower()] or candidates
-
-    selected = pool[0]
-    for token in ('universal', 'arm64'):
-        for cand in pool:
-            if token in cand.name.lower():
-                selected = cand
-                break
-        else:
-            continue
-        break
+    selected = select_android_apk(
+        candidates, 'release' if release_signed else 'debug', resolved_name, resolved_code,
+    )
 
     dest = output_dir / format_versioned_artifact_name(resolved_name, 'android-arm64.apk')
     tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
@@ -490,12 +445,12 @@ def main() -> int:
     parser.add_argument(
         '--download-android-cores',
         action='store_true',
-        help='Force re-downloading Android sing-box + Xray cores even when already staged',
+        help='Refresh cached Android Xray and hev-socks5-tunnel binaries. The sing-box wrapper builds from source.',
     )
     parser.add_argument(
         '--bump-version',
         default='',
-        help='Synchronize repository version across manifests, i18n, and Go backend (e.g. 1.0.2) before building',
+        help='Synchronize repository version across manifests, i18n, and packaging (e.g. 1.0.2) before building',
     )
     parser.add_argument(
         '--android-base-version',

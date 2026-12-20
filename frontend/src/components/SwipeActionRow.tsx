@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { InlineButton } from "@/components/ui/inline.tsx";
-import React, { useRef, useState } from "react";
+import React, { useId, useRef, useState } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { useIsMobile } from "./ContextInspector.tsx";
 import { useAppStore } from "../store/appStore.ts";
@@ -11,6 +11,7 @@ export interface SwipeAction {
   label: string;
   icon: React.ReactNode;
   tone?: "default" | "primary" | "danger";
+  disabled?: boolean;
   onClick: () => void;
 }
 
@@ -31,6 +32,8 @@ export function SwipeActionRow({
   const { tr } = useAppStore();
   const isMobile = useIsMobile();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
   const [expanded, setExpanded] = useState(false);
 
   if (!isMobile || actions.length === 0) {
@@ -48,6 +51,7 @@ export function SwipeActionRow({
 
   const resetScroll = () => {
     const el = scrollerRef.current;
+    toggleRef.current?.focus({ preventScroll: true });
     if (el) el.scrollTo({ left: 0, behavior: "smooth" });
     setExpanded(false);
   };
@@ -66,16 +70,18 @@ export function SwipeActionRow({
       <div className="SwipeReveal-content flex items-center gap-1 min-w-0">
         <div className="flex-1 min-w-0">{children}</div>
         <InlineButton
+          ref={toggleRef}
           type="button"
           onClick={toggleReveal}
           aria-expanded={expanded}
+          aria-controls={panelId}
           aria-label={tr("mobile.actions")}
           className="shrink-0 min-h-12 min-w-10 inline-flex items-center justify-center text-muted-foreground hover:text-foreground px-1.5"
         >
           <MoreHorizontal className="w-4 h-4" />
         </InlineButton>
       </div>
-      <div className="SwipeReveal-panel bg-muted/95 border-l border-border">
+      <div id={panelId} inert={!expanded} className="SwipeReveal-panel bg-muted/95 border-l border-border">
         {actions.map((act) => {
           const toneCls =
             act.tone === "danger"
@@ -87,6 +93,7 @@ export function SwipeActionRow({
             <InlineButton
               key={act.key}
               type="button"
+              disabled={act.disabled}
               tabIndex={expanded ? 0 : -1}
               onClick={(e) => {
                 e.stopPropagation();
@@ -95,7 +102,7 @@ export function SwipeActionRow({
               }}
               aria-label={act.label}
               title={act.label}
-              className={`min-h-12 min-w-[56px] px-2.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium border-r border-border/50 last:border-r-0 ${toneCls}`}
+              className={`min-h-12 min-w-[56px] px-2.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium border-r border-border/50 last:border-r-0 disabled:opacity-50 ${toneCls}`}
             >
               {act.icon}
               <span className="truncate max-w-[56px]">{act.label}</span>

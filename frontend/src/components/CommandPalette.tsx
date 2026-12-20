@@ -19,7 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { formatLatency } from "../lib/helpers.ts";
-import { api, formatApiError, isAndroidClient } from "../lib/api.ts";
+import { isAndroidClient } from "../lib/api.ts";
 import {
   type ClientPoint,
   isPointOutsideRect,
@@ -57,8 +57,7 @@ export function CommandPalette() {
     toggleConnect,
     toggleTUN,
     toggleSystemProxy,
-    refreshAll,
-    notify,
+    switchRoutingMode,
   } = useAppStore();
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -102,16 +101,6 @@ export function CommandPalette() {
     const actGroup = tr("cmd.groupActions");
     const pgGroup = tr("cmd.groupPolicyGroups");
     const nodeGroup = tr("cmd.groupNodes");
-
-    const switchMode = async (nextMode: "rule" | "global" | "direct") => {
-      if (!routing) return;
-      try {
-        await api.saveRouting({ ...routing, mode: nextMode });
-        await refreshAll();
-      } catch (err) {
-        notify(formatApiError(err), "error");
-      }
-    };
 
     const items: CommandEntry[] = [
       {
@@ -263,7 +252,7 @@ export function CommandPalette() {
         icon: Split,
         keywords: "mode rule split 规则分流",
         active: routing?.mode === "rule",
-        run: () => switchMode("rule"),
+        run: () => switchRoutingMode("rule"),
       },
       {
         id: "act:mode-global",
@@ -273,7 +262,7 @@ export function CommandPalette() {
         icon: Split,
         keywords: "mode global 全局代理",
         active: routing?.mode === "global",
-        run: () => switchMode("global"),
+        run: () => switchRoutingMode("global"),
       },
       {
         id: "act:mode-direct",
@@ -283,7 +272,7 @@ export function CommandPalette() {
         icon: Split,
         keywords: "mode direct 直连",
         active: routing?.mode === "direct",
-        run: () => switchMode("direct"),
+        run: () => switchRoutingMode("direct"),
       },
       {
         id: "act:check-update",
@@ -341,8 +330,7 @@ export function CommandPalette() {
     toggleConnect,
     toggleTUN,
     toggleSystemProxy,
-    refreshAll,
-    notify,
+    switchRoutingMode,
   ]);
 
   const filtered = useMemo(() => {

@@ -41,7 +41,7 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build unified sing-box for live compiler & orchestrator checks
         working-directory: backend/singbox-android
         run: |
@@ -51,6 +51,7 @@ jobs:
       - name: Run Rust workspace tests (unit, v100 SQLite interop, 33 Golden-Files, orchestrator, HTTP/WS API)
         env:
           PRISMRAY_SINGBOX_BINARY: /tmp/prismray-singbox-check
+          SINGBOX_TEST_BINARY: /tmp/prismray-singbox-check
         run: cargo test --workspace --locked
       - name: Build release prismray-server and run Desktop & Subscription E2E
         run: |
@@ -117,6 +118,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
+          components: rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: frontend/src-tauri -> target
@@ -125,5 +127,6 @@ jobs:
       - name: Check & test Tauri with locked dependencies
         working-directory: frontend/src-tauri
         run: |
+          cargo fmt -- --check
           cargo check --locked
           cargo test --locked

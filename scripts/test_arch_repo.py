@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 from pathlib import Path
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,6 +11,74 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / 'packaging' / 'arch'))
 
 import build_repo  # noqa: E402
+
+
+@unittest.skipUnless(shutil.which('bash') and shutil.which('git') and os.name == 'posix', 'requires Git and Bash')
+class ArchPagesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.remote = self.root / 'remote.git'
+        self.helper = str(REPO_ROOT / 'scripts/arch_pages.sh')
+        self.run_checked('git', 'init', '-q', '--bare', str(self.remote))
+
+    def run_checked(self, *args, ok=True):
+        result = subprocess.run(
+            args, cwd=self.root, text=True, capture_output=True,
+            env={'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1',
+                 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_ALLOW_PROTOCOL': 'file'},
+        )
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result.stdout.strip()
+
+    def snapshot(self, name):
+        return self.run_checked('bash', self.helper, 'snapshot', self.remote.as_uri(), name)
+
+    def publish(self, name, base, content, *, ok=True):
+        site = self.root / name
+        site.mkdir()
+        (site / 'index.html').write_text(content)
+        self.run_checked('bash', self.helper, 'publish', self.remote.as_uri(), name, base, name, ok=ok)
+        return self.run_checked('git', '--git-dir', str(self.remote), 'rev-parse', 'refs/heads/gh-pages')
+
+    def test_snapshot_guards_creation_updates_and_upload_retries(self):
+        empty = self.snapshot('empty')
+        self.assertEqual(empty, 'absent')
+        first = self.publish('initial', empty, 'first')
+        self.assertEqual(self.publish('creation-race', empty, 'stale', ok=False), first)
+        self.assertEqual(self.publish('retry-creation', empty, 'first'), first)
+        base = self.snapshot('existing')
+        self.assertEqual(base, first)
+        self.assertEqual((self.root / 'existing/index.html').read_text(), 'first')
+        second = self.publish('next', base, 'second')
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.publish('stale', base, 'stale', ok=False), second)
+        self.assertEqual(self.publish('retry-upload', base, 'second'), second)
+        self.assertEqual(self.run_checked('git', '--git-dir', str(self.remote), 'rev-list', '--count', 'gh-pages'), '1')
+        self.assertEqual(self.snapshot('latest'), second)
+        self.assertEqual((self.root / 'latest/index.html').read_text(), 'second')
+
+    def test_snapshot_fails_closed_on_read_errors_or_changed_checkout(self):
+        self.assertFalse(self.run_checked('bash', self.helper, 'snapshot',
+                                          (self.root / 'missing.git').as_uri(), 'error', ok=False))
+        # Advertise a ref that disappears or changes before the real local clone.
+        fake_listing = (
+            'git() { for arg; do if [ "$arg" = ls-remote ]; then '
+            'printf "%040d\\trefs/heads/gh-pages\\n" 1; return; fi; done; command git "$@"; }\n'
+            'source "$0" "$@"'
+        )
+        for site in ('disappeared', 'changed'):
+            self.assertFalse(self.run_checked('bash', '-c', fake_listing, self.helper, 'snapshot',
+                                              self.remote.as_uri(), site, ok=False))
+            if site == 'disappeared':
+                self.publish('initial', self.snapshot('empty'), 'first')
+        current = self.snapshot('check')
+        for i, invalid in enumerate(('', '0' * 40, 'broken')):
+            self.assertEqual(self.publish(f'bad-{i}', invalid, 'bad', ok=False), current)
 
 
 class ArchRepoTests(unittest.TestCase):

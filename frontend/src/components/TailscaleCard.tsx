@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { copyTextSafe } from "../lib/clipboard.ts";
 import { InlineButton } from "@/components/ui/inline.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -206,18 +207,8 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
   const copyText = async (value: string) => {
     const clean = value.trim();
     if (!clean) return;
-    try {
-      if (window.PrismRayAndroid?.copyToClipboard?.(clean)) {
-        notify(tr("toast.copied"));
-        return;
-      }
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(clean);
-        notify(tr("toast.copied"));
-      }
-    } catch {
-      // Ignore clipboard failures.
-    }
+    if (await copyTextSafe(clean)) notify(tr("toast.copied"));
+    else notify(tr("toast.copyFailed"), "error");
   };
 
   const handleManualRefreshStatus = async () => {

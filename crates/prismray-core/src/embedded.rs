@@ -272,8 +272,11 @@ impl EmbeddedHandle {
     }
 
     pub async fn wait_server(&mut self) -> Result<(), String> {
-        if let Some(handle) = self.server_task.take() {
-            match handle.await {
+        if let Some(handle) = self.server_task.as_mut() {
+            // Keep ownership if select! switches to SIGTERM/stdin shutdown.
+            let result = handle.await;
+            self.server_task.take();
+            match result {
                 Ok(res) => res,
                 Err(e) => Err(format!("server task join error: {e}")),
             }
@@ -284,17 +287,19 @@ impl EmbeddedHandle {
 
     pub async fn shutdown(mut self) {
         let _ = self.bg_cancel_tx.send(true);
-        for t in self.bg_tasks.drain(..) {
-            t.abort();
-        }
-        // Close active WebSockets and flush traffic ledger first so HTTP server drains quickly.
+        // Stop accepting new requests now, but do not wait on HTTP drain
+        // while proxy settings or firewall rules still redirect traffic.
         self.server.signal_ws_shutdown();
-        self.server.stop_hub_and_flush_ledger();
-        // Run Fail-Open teardown (unmount TPROXY/restore system proxy) BEFORE stopping sing-box
-        // and BEFORE waiting on the HTTP server drain timeout.
-        let _ = self.server.shutdown_cleanup().await;
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        self.server.stop_hub_and_flush_ledger();
+        // Wait for in-flight applies before aborting background tasks. Cancelling
+        // a launch before the orchestrator tracks its child can orphan a core.
+        let _ = self.server.shutdown_cleanup().await;
+        for t in self.bg_tasks.drain(..) {
+            t.abort();
+            let _ = t.await;
         }
         if let Some(handle) = self.server_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
@@ -689,4 +694,55 @@ pub async fn start_embedded(opts: EmbeddedOptions) -> Result<StartOutcome, Strin
         bg_tasks,
         _instance_lock: instance_lock,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fail_open_shutdown_after_cancelled_server_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("runtime.db")).unwrap());
+        let mut cfg = AppConfig::default();
+        cfg.set_runtime_dir(dir.path().to_string_lossy());
+        let server = ApiServer::new(store, cfg);
+        server.set_mode(MODE_ANDROID);
+        let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel();
+        let (bg_cancel_tx, mut bg_cancel_rx) = watch::channel(false);
+        let (drained, mut drained_rx) = oneshot::channel();
+        let (applied, mut applied_rx) = oneshot::channel();
+        let (ready, start) = oneshot::channel();
+        let applying = server.clone();
+        let background = tokio::spawn(async move {
+            let _op = applying.op_mu.lock().await;
+            ready.send(()).unwrap();
+            bg_cancel_rx.changed().await.unwrap();
+            applied.send(()).unwrap();
+        });
+        start.await.unwrap();
+        let mut handle = EmbeddedHandle {
+            url: String::new(),
+            token: String::new(),
+            mode: MODE_ANDROID.into(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            bootstrap_token: None,
+            server,
+            http_shutdown_tx: Some(http_shutdown_tx),
+            bg_cancel_tx,
+            server_task: Some(tokio::spawn(async move {
+                http_shutdown_rx.await.unwrap();
+                tokio::task::yield_now().await;
+                drained.send(()).unwrap();
+                Ok(())
+            })),
+            bg_tasks: vec![background],
+            _instance_lock: None,
+        };
+        // The signal branch in prismray-server cancels wait_server().
+        assert!(futures_util::poll!(Box::pin(handle.wait_server())).is_pending());
+        handle.shutdown().await;
+        applied_rx.try_recv().unwrap();
+        drained_rx.try_recv().unwrap();
+    }
 }

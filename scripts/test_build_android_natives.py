@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -13,6 +14,44 @@ import stage_desktop_cores as sdc
 
 
 class BuildAndroidNativesTests(unittest.TestCase):
+    def test_android_staging_rebuilds_wrapper_and_uses_versioned_download_cache(self):
+        def fake_build(abi, version, dest, **kwargs):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"\x7fELF" + version.encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jni = root / "jni" / "arm64-v8a"
+            jni.mkdir(parents=True)
+            for lib in ("libsingbox.so", "libxray.so", "libhev-socks5-tunnel.so"):
+                (jni / lib).write_bytes(b"old")
+            args = ["build_android_natives", "--download"]
+            with (mock.patch.object(sys, "argv", args),
+                  mock.patch.object(ban, "JNI_LIBS_DIR", jni.parent),
+                  mock.patch.object(ban, "ANDROID_CORES_DIR", root / "cache"),
+                  mock.patch.object(ban, "build_android_singbox", side_effect=fake_build) as wrapper,
+                  mock.patch.object(ban, "download_xray", side_effect=fake_build) as xray,
+                  mock.patch.object(ban, "download_hevtun", side_effect=fake_build) as hev):
+                ban.main()
+                ban.main()
+                self.assertEqual(wrapper.call_count, 2)
+                self.assertEqual(xray.call_count, 1)
+                self.assertEqual(hev.call_count, 1)
+                self.assertEqual((jni / "libsingbox.so").read_bytes(), b"\x7fELF" + ban.DEFAULT_SINGBOX_VERSION.encode())
+                args.extend(["--xray-version", "fixture"])
+                ban.main()
+                self.assertEqual((jni / "libxray.so").read_bytes(), b"\x7fELFfixture")
+                self.assertEqual(xray.call_count, 2)
+                self.assertEqual(hev.call_count, 1)
+                args[1] = "--force-download"
+                ban.main()
+                self.assertEqual(xray.call_count, 3)
+                self.assertEqual(hev.call_count, 2)
+                xray.side_effect = lambda abi, version, dest, **kwargs: dest.write_bytes(b"bad")
+                with self.assertRaisesRegex(RuntimeError, "ELF"):
+                    ban.main()
+                self.assertEqual((root / "cache/arm64-v8a/xray-fixture").read_bytes(), b"\x7fELFfixture")
+
     def test_extract_hevtun_from_aar(self) -> None:
         buf = io.BytesIO()
         elf_payload = b"\x7fELF" + b"\x00" * 64

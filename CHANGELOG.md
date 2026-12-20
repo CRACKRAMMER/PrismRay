@@ -4,6 +4,23 @@ All notable changes to PrismRay are documented in this file.
 
 > 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [Unreleased]
+
+## [2.0.2] - 2026-12-20
+
+- Keep navigation accessible on short Android landscape screens, respect system bar insets and match system icons to the app theme.
+- Prevent quick changes from overwriting routing rules while switching profiles or after a failed profile read.
+
+- Wait for the embedded backend on cold starts and show a retry action if startup times out. Restore the system proxy and remove active traffic redirection before stopping the proxy core.
+- Preserve node and routing edits during background refreshes. Separate subscription warnings from previous imports and ask before deleting subscriptions or batches of nodes.
+- Keep nodes referenced by relays, groups, listeners or other routing profiles during deduplication. Protect unsaved edits when switching profiles.
+- Accept an optional source port in route simulation. Match destination ports and ranges as a union and support open-ended ranges.
+- Wait for pending traffic writes on shutdown and prevent late subscribers from restarting collection.
+- Keep connection totals and durations fixed when paused. Sort by elapsed duration and distinguish empty history from a filter with no matches.
+- Add a searchable log snapshot with keyboard navigation and full-line copying. Preserve the preferred sidebar width across mobile and desktop layouts.
+- Use the PrismDesign 1.1.0 release archives for shared controls and the log grid.
+- Check local crate versions in both lockfiles, verify Android package metadata and publish a separate checksum list for Arch packages.
+
 ## [2.0.1] - 2026-12-19
 
 - Migrated shared desktop, Android and web controls to PrismDesign 1.0.0 while retaining the existing themes, layout density and input clear buttons.

@@ -18,7 +18,9 @@ The UI uses shadcn/ui-style components, Radix UI, Lucide and framework-generated
 
 ## PrismDesign
 
-The shared frontend uses the React, headless and tokens packages from [PrismDesign](https://github.com/CRACKRAMMER/PrismDesign).
+The shared frontend uses the React, headless, tokens and Grid packages from [PrismDesign v1.1.0](https://github.com/CRACKRAMMER/PrismDesign/releases/tag/v1.1.0).
+The four packages in `frontend/vendor/` come directly from `prism-design-1.1.0.tar.gz` (SHA-256 `0ed049e7259e9440b2ff814c871efe8921c4851118da96c54716763516621e41`).
+Verify them against the release's `SHA256SUMS` before replacing them. The frontend lockfile pins each archive's SHA-512 digest.
 
 MIT License
 

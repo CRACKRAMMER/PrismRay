@@ -94,7 +94,9 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--abis', default='arm64-v8a', help='Comma-separated ABIs: arm64-v8a, x86_64')
-    parser.add_argument('--skip-cores', action='store_true', help='Skip downloading/staging sing-box and xray')
+    cores = parser.add_mutually_exclusive_group()
+    cores.add_argument('--skip-cores', action='store_true', help='Skip native core staging')
+    cores.add_argument('--force-download', action='store_true', help='Refresh cached Xray and hev-socks5-tunnel')
     parser.add_argument('--skip-apk', action='store_true', help='Only stage Go/frontend natives without running Tauri APK build')
     parser.add_argument('--install', action='store_true', help='Install built debug APK via adb and launch app')
     parser.add_argument('--open', action='store_true', help='Open frontend/src-tauri/gen/android in Android Studio')
@@ -113,7 +115,7 @@ def main() -> int:
     if args.skip_cores:
         native_cmd.append('--skip-cores')
     else:
-        native_cmd.append('--download')
+        native_cmd.append('--force-download' if args.force_download else '--download')
     run(native_cmd, cwd=ROOT, env=env)
 
     if not args.skip_apk:
@@ -124,13 +126,14 @@ def main() -> int:
         ]
         for target in tauri_targets:
             tauri_cmd.extend(['--target', target])
+        tauri_cmd.extend(['--', '--locked'])
         run(tauri_cmd, cwd=ROOT, env=env)
 
     if args.install:
         apk_root = ANDROID_PROJECT_DIR / 'app' / 'build' / 'outputs' / 'apk'
-        apks = sorted(apk_root.rglob('*.apk'))
+        apks = sorted(apk_root.rglob('*-debug.apk'))
         if not apks:
-            raise SystemExit(f'No APK found under {apk_root}')
+            raise SystemExit(f'No debug APK found under {apk_root}')
         apk = next((p for p in apks if 'universal' in p.name.lower()), apks[0])
         run(['adb', 'install', '-r', str(apk)], env=env)
         run(['adb', 'shell', 'am', 'start', '-n', 'com.crackrammer.prismray/.MainActivity'], env=env)

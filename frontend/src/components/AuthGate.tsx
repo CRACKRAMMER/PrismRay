@@ -39,23 +39,33 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const lastActivityRef = useRef<number>(Date.now());
   const lastTouchSentRef = useRef<number>(0);
   const idleLockingRef = useRef(false);
+  const currentCheck = useRef<AbortController | null>(null);
 
   const loadStatus = useCallback(async () => {
+    currentCheck.current?.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    currentCheck.current = controller;
     setChecking(true);
     setConnectError("");
     try {
-      await initializeBackend();
-      const status = await api.getAuthStatus();
-      setAuthStatus(status);
+      await initializeBackend(signal);
+      if (signal.aborted) return;
+      const status = await api.getAuthStatus(signal);
+      if (!signal.aborted) setAuthStatus(status);
     } catch (err) {
-      setConnectError(formatApiError(err));
+      if (!signal.aborted) setConnectError(formatApiError(err));
     } finally {
-      setChecking(false);
+      if (!signal.aborted) {
+        currentCheck.current = null;
+        setChecking(false);
+      }
     }
   }, [setAuthStatus]);
 
   useEffect(() => {
     void loadStatus();
+    return () => currentCheck.current?.abort();
   }, [loadStatus]);
 
   useEffect(() => {
@@ -98,13 +108,22 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const initializing = Boolean(authStatus && !authStatus.initialized);
 
   // Refresh real lock-screen proxy/Tailscale status while locked (e.g. when toggled from Android Quick Settings tiles).
+  const pollLocked = Boolean(authStatus && !checking && !isUnlocked && !initializing && !submitting && !bioUnlocking);
   useEffect(() => {
-    if (isUnlocked || initializing) return;
+    if (!pollLocked) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let pending = false;
     const poll = () => {
+      if (pending) return;
+      pending = true;
       void api
-        .getAuthStatus()
-        .then((next) => setAuthStatus(next))
-        .catch(() => {});
+        .getAuthStatus(signal)
+        .then((next) => {
+          if (!signal.aborted) setAuthStatus(next);
+        })
+        .catch(() => {})
+        .finally(() => { pending = false; });
     };
     const onVisible = () => {
       if (document.visibilityState === "visible") poll();
@@ -113,11 +132,12 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     document.addEventListener("visibilitychange", onVisible);
     const timer = window.setInterval(poll, 5000);
     return () => {
+      controller.abort();
       window.removeEventListener("focus", poll);
       document.removeEventListener("visibilitychange", onVisible);
       window.clearInterval(timer);
     };
-  }, [isUnlocked, initializing, setAuthStatus]);
+  }, [pollLocked, setAuthStatus]);
 
   // Auto-prompt system biometric once per lock session when supported & enabled.
   useEffect(() => {
@@ -294,7 +314,11 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     return (
       <ConnectionError
         endpoint={API_URL}
-        error={connectError}
+        error={
+          connectError === "backend_start_timeout" ? tr("auth.startTimeout")
+          : connectError === "backend_stopping" ? tr("auth.stopping")
+          : connectError
+        }
         retrying={checking}
         onRetry={() => void loadStatus()}
       />
@@ -304,7 +328,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   if (checking && !authStatus) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-background p-4">
-        <div className="flex items-center gap-3 rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground shadow-sm">
+        <div role="status" className="flex items-center gap-3 rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground shadow-sm">
           <Loader2 className="h-4 w-4 animate-spin text-primary" aria-hidden="true" />
           <span>{tr("auth.checking")}</span>
         </div>

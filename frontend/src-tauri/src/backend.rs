@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
+#[cfg(not(target_os = "android"))]
+use std::sync::OnceLock;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, Once},
+    time::Duration,
 };
-#[cfg(not(target_os = "android"))]
-use std::{sync::OnceLock, time::Duration};
 use tauri::Manager;
 
 #[cfg(not(target_os = "android"))]
@@ -36,7 +37,18 @@ fn init_logging_once() {
     });
 }
 
+// Serialize start, update preparation and final exit without holding the
+// connection mutex while waiting for the startup thread or backend cleanup.
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct DesktopLifecycle {
+    startup: Option<std::thread::JoinHandle<()>>,
+    exiting: bool,
+}
+
 pub struct Backend {
+    #[cfg(not(target_os = "android"))]
+    lifecycle: Arc<Mutex<DesktopLifecycle>>,
     #[cfg(not(target_os = "android"))]
     pub handle: Option<EmbeddedHandle>,
     pub connection: Option<serde_json::Value>,
@@ -49,6 +61,8 @@ pub struct Backend {
 impl Default for Backend {
     fn default() -> Self {
         Self {
+            #[cfg(not(target_os = "android"))]
+            lifecycle: Default::default(),
             #[cfg(not(target_os = "android"))]
             handle: None,
             connection: None,
@@ -120,7 +134,32 @@ pub fn biometric_hmac_key_bytes(state: &State) -> [u8; 32] {
 }
 
 #[tauri::command]
-pub fn backend_connection(state: tauri::State<'_, State>) -> Result<serde_json::Value, String> {
+pub async fn backend_connection(
+    state: tauri::State<'_, State>,
+) -> Result<serde_json::Value, String> {
+    wait_for_connection(&state, Duration::from_secs(20)).await
+}
+
+// Cold starts can outlast the first WebView paint. Keep one IPC request open,
+// releasing the shared mutex between checks so the startup thread can publish.
+async fn wait_for_connection(
+    state: &State,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(connection) = current_connection(state)? {
+            return Ok(connection);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("backend_start_timeout".into());
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+    }
+}
+
+fn current_connection(state: &State) -> Result<Option<serde_json::Value>, String> {
     #[cfg(target_os = "android")]
     {
         if let Some(raw) = crate::android_jni::android_core_ipc_json() {
@@ -129,18 +168,87 @@ pub fn backend_connection(state: tauri::State<'_, State>) -> Result<serde_json::
                     s.connection = Some(val.clone());
                     s.error.clear();
                 }
-                return Ok(val);
+                return Ok(Some(val));
             }
         }
     }
     let s = state.lock().map_err(|e| e.to_string())?;
-    s.connection.clone().ok_or_else(|| {
-        if s.error.is_empty() {
-            "后台正在启动".into()
-        } else {
-            s.error.clone()
+    if s.stopping {
+        return Err("backend_stopping".into());
+    }
+    if !s.error.is_empty() {
+        return Err(s.error.clone());
+    }
+    Ok(s.connection.clone())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn update_waits_for_startup_and_exit_is_terminal() {
+        let state = State::default();
+        let lifecycle = state.lock().unwrap().lifecycle.clone();
+        let (release, wait) = std::sync::mpsc::channel();
+        let starting = state.clone();
+        lifecycle.lock().unwrap().startup = Some(std::thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut backend = starting.lock().unwrap();
+            assert!(backend.stopping);
+            backend.error = "startup finished".into();
+        }));
+        let stopping = state.clone();
+        let update = std::thread::spawn(move || stop_desktop(&stopping, false));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !state.lock().unwrap().stopping {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
         }
-    })
+        assert!(lifecycle.try_lock().is_err());
+        release.send(()).unwrap();
+        update.join().unwrap();
+        assert_eq!(state.lock().unwrap().error, "startup finished");
+        assert!(!lifecycle.lock().unwrap().exiting);
+        stop(&state);
+        stop_desktop(&state, false);
+        assert!(lifecycle.lock().unwrap().exiting);
+    }
+
+    #[test]
+    fn cold_start_waits_for_publication_without_blocking_the_writer() {
+        desktop_runtime().block_on(async {
+            let state = State::default();
+            let pending = wait_for_connection(&state, Duration::from_secs(2));
+            tokio::pin!(pending);
+            assert!(tokio::time::timeout(Duration::from_millis(5), &mut pending)
+                .await
+                .is_err());
+            let ready = serde_json::json!({"mode": "desktop"});
+            state.try_lock().unwrap().connection = Some(ready.clone());
+            assert_eq!(pending.await, Ok(ready));
+        });
+    }
+
+    #[test]
+    fn pending_times_out_but_failure_stop_and_retry_are_immediate() {
+        desktop_runtime().block_on(async {
+            let state = State::default();
+            let check = || wait_for_connection(&state, Duration::ZERO);
+            assert_eq!(check().await.unwrap_err(), "backend_start_timeout");
+            state.lock().unwrap().error = "startup failed".into();
+            assert_eq!(check().await.unwrap_err(), "startup failed");
+            let ready = serde_json::json!({"mode": "desktop"});
+            {
+                let mut backend = state.lock().unwrap();
+                backend.error.clear();
+                backend.connection = Some(ready.clone());
+            }
+            assert_eq!(check().await, Ok(ready));
+            state.lock().unwrap().stopping = true;
+            assert_eq!(check().await.unwrap_err(), "backend_stopping");
+        });
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -258,6 +366,14 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
 
     #[cfg(not(target_os = "android"))]
     {
+        let lifecycle = state.lock().unwrap().lifecycle.clone();
+        let mut lifecycle = lifecycle.lock().unwrap();
+        if lifecycle.exiting
+            || lifecycle.startup.as_ref().is_some_and(|t| !t.is_finished())
+            || state.lock().unwrap().handle.is_some()
+        {
+            return Ok(());
+        }
         let cfg_dir = app.path().config_dir()?.join("prismray");
         let run_dir = app.path().local_data_dir()?.join("prismray");
         std::fs::create_dir_all(&cfg_dir)?;
@@ -278,9 +394,10 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
             let mut s = state.lock().unwrap();
             s.data_dir = Some(run_dir.clone());
             s.stopping = false;
+            s.error.clear();
         }
 
-        std::thread::spawn(move || {
+        lifecycle.startup = Some(std::thread::spawn(move || {
             let opts = EmbeddedOptions {
                 config_path,
                 data_dir: Some(run_dir),
@@ -299,21 +416,14 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
                         "token": handle.token,
                         "mode": handle.mode,
                     });
-                    let mut should_shutdown = None;
                     if let Ok(mut s) = state.lock() {
-                        if s.stopping {
-                            should_shutdown = Some(handle);
-                        } else {
+                        if !s.stopping {
                             s.connection = Some(conn);
-                            s.handle = Some(handle);
                             s.error.clear();
                         }
-                    }
-                    if let Some(h) = should_shutdown {
-                        let _ = desktop_runtime().block_on(async move {
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(8), h.shutdown()).await;
-                        });
+                        // Even if exit raced startup, stop_desktop joins this
+                        // thread and owns teardown of the newly created handle.
+                        s.handle = Some(handle);
                     }
                 }
                 Ok(StartOutcome::AlreadyRunning) => {
@@ -330,7 +440,7 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
                     }
                 }
             }
-        });
+        }));
         Ok(())
     }
 }
@@ -347,18 +457,29 @@ pub fn stop(state: &State) {
     }
 
     #[cfg(not(target_os = "android"))]
+    stop_desktop(state, true);
+}
+
+#[cfg(not(target_os = "android"))]
+fn stop_desktop(state: &State, exiting: bool) {
+    let lifecycle = state.lock().unwrap().lifecycle.clone();
+    let mut lifecycle = lifecycle.lock().unwrap();
+    lifecycle.exiting |= exiting;
     {
-        let handle = {
-            let mut s = state.lock().unwrap();
-            s.stopping = true;
-            s.connection = None;
-            s.handle.take()
-        };
-        if let Some(h) = handle {
-            let _ = desktop_runtime().block_on(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(10), h.shutdown()).await;
-            });
+        let mut s = state.lock().unwrap();
+        s.stopping = true;
+        s.connection = None;
+    }
+    if let Some(startup) = lifecycle.startup.take() {
+        if startup.join().is_err() {
+            eprintln!("Desktop backend startup thread failed during shutdown");
         }
+    }
+    let handle = state.lock().unwrap().handle.take();
+    if let Some(h) = handle {
+        // Each TPROXY operation, core and HTTP drain has its own deadline.
+        // A shorter outer timeout would drop cleanup while it is in flight.
+        desktop_runtime().block_on(h.shutdown());
     }
 }
 
@@ -367,7 +488,7 @@ pub async fn prepare_update(state: tauri::State<'_, State>) -> Result<(), String
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let cloned = state.inner().clone();
-        tauri::async_runtime::spawn_blocking(move || stop(&cloned))
+        tauri::async_runtime::spawn_blocking(move || stop_desktop(&cloned, false))
             .await
             .map_err(|e| format!("prepare_update failed: {}", e))?;
     }
@@ -380,14 +501,7 @@ pub async fn prepare_update(state: tauri::State<'_, State>) -> Result<(), String
 pub fn resume_backend(app: tauri::AppHandle, state: tauri::State<'_, State>) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let needs_start = {
-            let mut s = state.lock().map_err(|e| e.to_string())?;
-            s.stopping = false;
-            s.handle.is_none()
-        };
-        if needs_start {
-            start(&app, state.inner().clone()).map_err(|e| e.to_string())?;
-        }
+        start(&app, state.inner().clone()).map_err(|e| e.to_string())?;
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = (app, state);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { InlineButton } from "@/components/ui/inline.tsx";
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -25,7 +25,6 @@ import {
   RotateCcw,
   Route,
   Save,
-  ScrollText,
   Server,
   Shield,
   ShieldAlert,
@@ -80,10 +79,12 @@ import {
 import { computeIPv4RangeCIDRs, formatBytes } from "../lib/helpers.ts";
 import { type TranslationKey } from "../lib/i18n.ts";
 import { RULE_SET_CATALOG, type RuleSetCatalogEntry } from "../lib/ruleSetCatalog.ts";
-import { ALL_CONNECTION_COLUMNS, type ConnectionColumnId, useAppStore, useLogsTelemetry } from "../store/appStore.ts";
+import { ALL_CONNECTION_COLUMNS, type ConnectionColumnId, useAppStore } from "../store/appStore.ts";
 import { ListenerRoutingModal, formatListenerPolicySummary } from "../components/ListenerRoutingModal.tsx";
 import { ColorWheelPicker } from "../components/ColorWheelPicker.tsx";
 import { DurationInput } from "../components/DurationInput.tsx";
+import { LogPanel } from "../components/LogPanel.tsx";
+import { copyTextSafe } from "../lib/clipboard.ts";
 import { AppUpdateCard } from "../components/AppUpdateCard.tsx";
 import { HelpTip } from "../components/HelpTip.tsx";
 import { SudoPasswordModal } from "../components/SudoPasswordModal.tsx";
@@ -116,6 +117,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     subscriptions,
     customNodeTabs,
     routing,
+    routingWritePending,
+    updateRoutingPatch,
     status,
     authStatus,
     setAuthStatus,
@@ -131,13 +134,13 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     refreshAll,
     notify,
   } = useAppStore();
-  const { logs } = useLogsTelemetry();
   const idPrefix = useId();
 
   const [lisName, setLisName] = useState("Local Mixed");
   const [lisProto, setLisProto] = useState("mixed");
   const [lisAddr, setLisAddr] = useState("127.0.0.1");
-  const [lisPort, setLisPort] = useState(2081);
+  const [lisPort, setLisPort] = useState("2081");
+  const [addingListener, setAddingListener] = useState(false);
   const [lisAllowLan, setLisAllowLan] = useState(false);
   const [lisUsername, setLisUsername] = useState("");
   const [lisPassword, setLisPassword] = useState("");
@@ -172,11 +175,16 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     recover: true,
   });
   const [healthBaseline, setHealthBaseline] = useState<HealthSettings | null>(null);
+  const [healthLoadError, setHealthLoadError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [savingHealth, setSavingHealth] = useState(false);
 
   const [settingsDraft, setSettingsDraft] = useState<AppSettings | null>(null);
   const [settingsBaseline, setSettingsBaseline] = useState<AppSettings | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
+  // A refresh started before a successful save can finish after the draft
+  // becomes clean again. Ignore those old responses independently per form.
+  const lastSave = useRef({ ports: 0, health: 0, router: 0 });
   const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterfaceInfo[]>([]);
   const [loadingInterfaces, setLoadingInterfaces] = useState(false);
   const [autostartState, setAutostartState] = useState<AutostartStatus | null>(null);
@@ -204,6 +212,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const [savingAppliance, setSavingAppliance] = useState(false);
 
   const routerTProxySupported = !isAndroid && Boolean(status?.capabilities?.router_tproxy?.supported);
+  const [tproxyBaseline, setTproxyBaseline] = useState<RouterTProxyConfig | null>(null);
   const [tproxyDraft, setTproxyDraft] = useState<RouterTProxyConfig | null>(null);
   const [tproxyStatus, setTproxyStatus] = useState<RouterTProxyStatus | null>(null);
   const [tproxyExtraSrcText, setTproxyExtraSrcText] = useState("");
@@ -223,19 +232,19 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const [rsInterval, setRsInterval] = useState("24h");
   const [savingRuleSet, setSavingRuleSet] = useState(false);
   const [restoringRuleSets, setRestoringRuleSets] = useState(false);
-  const [logLevelFilter, setLogLevelFilter] = useState("all");
-  const [logSearch, setLogSearch] = useState("");
+
   const [syncingRulesets, setSyncingRulesets] = useState(false);
   const [ensuringCores, setEnsuringCores] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [addingCatalogId, setAddingCatalogId] = useState<string | null>(null);
   const [savingNetworkPolicy, setSavingNetworkPolicy] = useState(false);
-  const [savingCoreLogLevel, setSavingCoreLogLevel] = useState(false);
+
   const [changePwOpen, setChangePwOpen] = useState(false);
   const [changePwCurrent, setChangePwCurrent] = useState("");
   const [changePwNew, setChangePwNew] = useState("");
   const [changePwConfirm, setChangePwConfirm] = useState("");
   const [changingPw, setChangingPw] = useState(false);
+  const configRequest = useRef<AbortController | null>(null);
   const [compiledConfigModal, setCompiledConfigModal] = useState<{
     open: boolean;
     loading: boolean;
@@ -324,40 +333,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   };
 
   useEffect(() => {
-    void api
-      .getSettings()
-      .then((s) => {
-        setSettingsDraft(s);
-        setSettingsBaseline(s);
-      })
-      .catch(() => {});
     if (!isAndroid) {
       void api
         .getNetworkInterfaces()
         .then(setNetworkInterfaces)
         .catch(() => {});
     }
-    void api
-      .getHealthSettings()
-      .then((h) => {
-        const normalized: HealthSettings = {
-          ...h,
-          priority_rule: h.priority_rule === "speed_first" ? "speed_first" : "latency_first",
-        };
-        setHealthDraft(normalized);
-        setHealthBaseline(normalized);
-        const intParts = splitSeconds(h.interval_seconds || 60, ["s", "m", "h", "d"], "m");
-        setHealthIntervalVal(intParts.value);
-        setHealthIntervalUnit(intParts.unit);
-        const tolParts = splitMilliseconds(h.tolerance_ms ?? 50, ["ms", "s", "m"], "ms");
-        setHealthToleranceVal(tolParts.value);
-        setHealthToleranceUnit(tolParts.unit);
-      })
-      .catch(() => {});
-    void api
-      .getSecurityPolicy()
-      .then((p) => setAllowLanFetch(Boolean(p.allow_lan_subscription_fetch)))
-      .catch(() => {});
     void api
       .getSessionPolicy()
       .then((p) => setSessionPolicy(p))
@@ -381,83 +362,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
         .catch(() => {});
     }
   }, []);
-
-  useEffect(() => {
-    if (!routerTProxySupported) return;
-    let cancelled = false;
-    api
-      .getRouterTProxy()
-      .then((res) => {
-        if (cancelled) return;
-        setTproxyDraft(res.config);
-        setTproxyStatus(res.status);
-        setTproxyExtraSrcText((res.config.extra_bypass_src || []).join(", "));
-        setTproxyExtraDstText((res.config.extra_bypass_dst || []).join(", "));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [routerTProxySupported, storeRevision]);
-
-  const stripAnsiCodes = (raw: string): string =>
-    raw
-      .replace(/\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g, "")
-      .replace(/\[(?:\d{1,3}(?:;\d{1,3})*)m/g, "");
-
-  const formatLogTimeLocal = (raw: string): string => {
-    const d = new Date(raw);
-    if (Number.isNaN(d.getTime())) {
-      return raw.replace(/^.*T/, "").replace(/[Z+].*$/, "");
-    }
-    return d.toLocaleTimeString([], {
-      hour12: false,
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  };
-
-  const formatLogFullLocal = (raw: string): string => {
-    const d = new Date(raw);
-    if (Number.isNaN(d.getTime())) return raw;
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const offMin = -d.getTimezoneOffset();
-    const sign = offMin >= 0 ? "+" : "-";
-    const absMin = Math.abs(offMin);
-    const tz = `${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${tz}`;
-  };
-
-  const handleCopyLogLine = async (text: string) => {
-    try {
-      if (window.PrismRayAndroid?.copyToClipboard?.(text)) {
-        notify(tr("settings.logCopied"));
-        return;
-      }
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(text);
-        notify(tr("settings.logCopied"));
-        return;
-      }
-    } catch {
-      // Fallback below.
-    }
-    try {
-      const el = document.createElement("textarea");
-      el.value = text;
-      el.setAttribute("readonly", "");
-      el.style.position = "fixed";
-      el.style.opacity = "0";
-      document.body.appendChild(el);
-      el.select();
-      document.execCommand("copy");
-      document.body.removeChild(el);
-      notify(tr("settings.logCopied"));
-    } catch {
-      // Ignore clipboard restriction.
-    }
-  };
 
   useEffect(() => {
     if (!isActive || !pendingAnchor || !pendingAnchor.startsWith("settings-")) return;
@@ -485,33 +389,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     };
   }, [isActive, pendingAnchor, consumePendingAnchor, tproxyDraft, settingsDraft]);
-
-  const showDebugFilter = useMemo(
-    () =>
-      (routing?.log_level || "warn").toLowerCase() === "debug" ||
-      logs.some((entry) => entry.level.toLowerCase() === "debug"),
-    [routing?.log_level, logs],
-  );
-
-  useEffect(() => {
-    if (!showDebugFilter && logLevelFilter === "debug") {
-      setLogLevelFilter("all");
-    }
-  }, [showDebugFilter, logLevelFilter]);
-
-  const filteredLogs = useMemo(() => {
-    const q = logSearch.trim().toLowerCase();
-    return logs
-      .filter((entry) => {
-        if (logLevelFilter !== "all" && entry.level.toLowerCase() !== logLevelFilter) return false;
-        if (!q) return true;
-        return (
-          entry.message.toLowerCase().includes(q) ||
-          entry.core.toLowerCase().includes(q)
-        );
-      })
-      .slice(-200);
-  }, [logs, logLevelFilter, logSearch]);
 
   const decodeListenerExit = (l: ListenConfig): ListenerExitValue => {
     if ((l.target_outbound || "").trim().toLowerCase() === "direct") return { kind: "direct" };
@@ -547,6 +424,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
 
   const handleAddListener = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (addingListener) return;
+    setAddingListener(true);
     const encoded = encodeListenerExit(lisExit);
     try {
       await api.addListener({
@@ -568,6 +447,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       await refreshAll();
     } catch (err) {
       notify(formatApiError(err), "error");
+    } finally {
+      setAddingListener(false);
     }
   };
 
@@ -616,11 +497,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   };
 
   const saveHealthSettingsNow = async (): Promise<boolean> => {
+    if (savingHealth || !healthBaseline) return false;
     setSavingHealth(true);
     try {
       const saved = await api.saveHealthSettings(healthDraft);
-      setHealthDraft(saved);
-      setHealthBaseline(saved);
+      lastSave.current.health++;
+      resetHealthDraft(saved);
       await refreshAll();
       notify(tr("settings.healthSaved"));
       return true;
@@ -844,9 +726,25 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       .map((s) => s.trim())
       .filter(Boolean);
 
-  const handleSaveRouterTProxy = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tproxyDraft) return;
+  const resetRouterDraft = (config: RouterTProxyConfig) => {
+    setTproxyBaseline(config);
+    setTproxyDraft(config);
+    setTproxyExtraSrcText((config.extra_bypass_src || []).join(", "));
+    setTproxyExtraDstText((config.extra_bypass_dst || []).join(", "));
+  };
+
+  const syncRouterConfig = (config: RouterTProxyConfig) => {
+    if (!settingsUnsavedRef.current.routerDirty) {
+      resetRouterDraft(config);
+      return;
+    }
+    // The enable switch is applied immediately. Keep unsaved form fields.
+    setTproxyBaseline(config);
+    setTproxyDraft((draft) => draft && { ...draft, enabled: config.enabled });
+  };
+
+  const saveRouterDraft = async (): Promise<boolean> => {
+    if (!tproxyDraft || savingTProxy) return false;
     setSavingTProxy(true);
     try {
       const payload: RouterTProxyConfig = {
@@ -855,14 +753,15 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
         extra_bypass_dst: splitTokenList(tproxyExtraDstText),
       };
       const res = await api.saveRouterTProxy(payload);
-      setTproxyDraft(res.config);
+      lastSave.current.router++;
+      resetRouterDraft(res.config);
       setTproxyStatus(res.status);
-      setTproxyExtraSrcText((res.config.extra_bypass_src || []).join(", "));
-      setTproxyExtraDstText((res.config.extra_bypass_dst || []).join(", "));
       await refreshAll();
       notify(tr("settings.tproxySaved"));
+      return true;
     } catch (err) {
       notify(formatApiError(err), "error");
+      return false;
     } finally {
       setSavingTProxy(false);
     }
@@ -872,7 +771,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     setSavingTProxy(true);
     try {
       const res = await api.toggleRouterTProxy(enabled);
-      setTproxyDraft(res.config);
+      lastSave.current.router++;
+      syncRouterConfig(res.config);
       setTproxyStatus(res.status);
       await refreshAll();
       notify(enabled ? tr("overview.tproxyEnabledToast") : tr("overview.tproxyDisabledToast"));
@@ -928,9 +828,10 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     setAuthorizingDesktopTProxy(true);
     try {
       await api.authorizeTUN();
+      const before = lastSave.current.router;
       const tp = await api.getRouterTProxy().catch(() => null);
-      if (tp) {
-        setTproxyDraft(tp.config);
+      if (tp && before === lastSave.current.router) {
+        syncRouterConfig(tp.config);
         setTproxyStatus(tp.status);
       }
       await refreshAll();
@@ -943,19 +844,22 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   };
 
   const handleQuickDefaultInterfaceChange = async (nextIface: string) => {
-    if (!settingsDraft) return;
+    if (!settingsBaseline || savingSettings) return;
     const nextSettings: AppSettings = {
-      ...settingsDraft,
+      ...settingsBaseline,
       sing_box: {
-        ...settingsDraft.sing_box,
+        ...settingsBaseline.sing_box,
         default_interface: nextIface,
       },
     };
-    setSettingsDraft(nextSettings);
     setSavingSettings(true);
     try {
       const res = await api.saveSettings(nextSettings);
-      setSettingsDraft(res.saved);
+      lastSave.current.ports++;
+      // A quick interface switch must not implicitly save the other port fields.
+      setSettingsDraft((draft) => draft && settingsUnsavedRef.current.settingsPortsDirty
+        ? { ...draft, sing_box: { ...draft.sing_box, default_interface: res.saved.sing_box.default_interface } }
+        : res.saved);
       setSettingsBaseline(res.saved);
       await refreshAll();
       notify(res.applied_live ? tr("settings.appliedLiveNotice") : tr("action.save"));
@@ -1062,44 +966,13 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   };
 
   const handleToggleDisableIpv6 = async (checked: boolean) => {
-    setSavingNetworkPolicy(true);
-    try {
-      const base = routing || (await api.getRouting());
-      const curStrat = (base.domain_strategy || "").trim().toLowerCase();
-      const nextStrat = checked
-        ? "ipv4_only"
-        : curStrat === "ipv4_only" || !curStrat
-          ? "prefer_ipv4"
-          : base.domain_strategy;
-      await api.saveRouting({
-        ...base,
-        disable_ipv6: checked,
-        domain_strategy: nextStrat,
-      });
-      await refreshAll();
-      notify(tr("action.save"));
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    } finally {
-      setSavingNetworkPolicy(false);
-    }
+    const current = (routing?.domain_strategy || "").trim().toLowerCase();
+    const strategy = checked ? "ipv4_only" : current === "ipv4_only" || !current ? "prefer_ipv4" : routing?.domain_strategy;
+    await updateRoutingPatch({ disable_ipv6: checked, domain_strategy: strategy }, tr("action.save"));
   };
 
   const handleToggleBypassSystemTailscale = async (checked: boolean) => {
-    setSavingNetworkPolicy(true);
-    try {
-      const base = routing || (await api.getRouting());
-      await api.saveRouting({
-        ...base,
-        bypass_system_tailscale: checked,
-      });
-      await refreshAll();
-      notify(tr("action.save"));
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    } finally {
-      setSavingNetworkPolicy(false);
-    }
+    await updateRoutingPatch({ bypass_system_tailscale: checked }, tr("action.save"));
   };
 
   const handleChangeTunStack = async (stack: string) => {
@@ -1112,20 +985,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       notify(formatApiError(err), "error");
     } finally {
       setSavingNetworkPolicy(false);
-    }
-  };
-
-  const handleUpdateCoreLogLevel = async (level: string) => {
-    setSavingCoreLogLevel(true);
-    try {
-      const base = routing || (await api.getRouting());
-      await api.saveRouting({ ...base, log_level: level });
-      await refreshAll();
-      notify(tr("settings.coreLogLevelSaved", { level: level.toUpperCase() }));
-    } catch (err) {
-      notify(formatApiError(err), "error");
-    } finally {
-      setSavingCoreLogLevel(false);
     }
   };
 
@@ -1161,7 +1020,17 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     }
   };
 
+  useEffect(() => () => configRequest.current?.abort(), []);
+
+  const closeCompiledConfig = () => {
+    configRequest.current?.abort();
+    setCompiledConfigModal((m) => ({ ...m, open: false, loading: false, config: "" }));
+  };
+
   const handleOpenCompiledConfig = async () => {
+    configRequest.current?.abort();
+    const request = new AbortController();
+    configRequest.current = request;
     setCompiledConfigModal({
       open: true,
       loading: true,
@@ -1171,7 +1040,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       config: "",
     });
     try {
-      const res = await api.getCompiledConfig();
+      const res = await api.getCompiledConfig(request.signal);
+      if (request.signal.aborted) return;
       setCompiledConfigModal({
         open: true,
         loading: false,
@@ -1181,7 +1051,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
         config: res.config,
       });
     } catch (err) {
-      setCompiledConfigModal((m) => ({ ...m, open: false, loading: false }));
+      if (request.signal.aborted) return;
+      closeCompiledConfig();
       notify(formatApiError(err), "error");
     }
   };
@@ -1385,9 +1256,11 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
 
   const saveCoreSettingsNow = async (): Promise<boolean> => {
     if (!settingsDraft) return true;
+    if (savingSettings) return false;
     setSavingSettings(true);
     try {
       const res = await api.saveSettings(settingsDraft);
+      lastSave.current.ports++;
       setSettingsDraft(res.saved);
       setSettingsBaseline(res.saved);
       if (res.applied_live) {
@@ -1417,66 +1290,90 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       settingsBaseline &&
       JSON.stringify(settingsDraft) !== JSON.stringify(settingsBaseline),
   );
-  const settingsUnsavedRef = useRef({
-    healthDirty,
-    settingsPortsDirty,
-    saveHealthSettingsNow,
-    saveCoreSettingsNow,
-  });
-  settingsUnsavedRef.current = {
-    healthDirty,
-    settingsPortsDirty,
-    saveHealthSettingsNow,
-    saveCoreSettingsNow,
+  const routerDirty = Boolean(
+    routerTProxySupported && tproxyBaseline && tproxyDraft &&
+    (JSON.stringify(tproxyDraft) !== JSON.stringify(tproxyBaseline) ||
+      tproxyExtraSrcText !== (tproxyBaseline.extra_bypass_src || []).join(", ") ||
+      tproxyExtraDstText !== (tproxyBaseline.extra_bypass_dst || []).join(", ")),
+  );
+
+  const resetHealthDraft = (health: HealthSettings) => {
+    const normalized: HealthSettings = {
+      ...health,
+      priority_rule: health.priority_rule === "speed_first" ? "speed_first" : "latency_first",
+    };
+    setHealthDraft(normalized);
+    setHealthBaseline(normalized);
+    const interval = splitSeconds(health.interval_seconds || 60, ["s", "m", "h", "d"], "m");
+    setHealthIntervalVal(interval.value);
+    setHealthIntervalUnit(interval.unit);
+    const tolerance = splitMilliseconds(health.tolerance_ms ?? 50, ["ms", "s", "m"], "ms");
+    setHealthToleranceVal(tolerance.value);
+    setHealthToleranceUnit(tolerance.unit);
   };
 
+  const unsaved = {
+    healthDirty,
+    settingsPortsDirty,
+    routerDirty,
+    discard() {
+      if (settingsPortsDirty) setSettingsDraft(settingsBaseline);
+      if (healthDirty && healthBaseline) resetHealthDraft(healthBaseline);
+      if (routerDirty && tproxyBaseline) resetRouterDraft(tproxyBaseline);
+    },
+    async save() {
+      if (healthDirty && !(await saveHealthSettingsNow())) return false;
+      if (settingsPortsDirty && !(await saveCoreSettingsNow())) return false;
+      if (routerDirty && !(await saveRouterDraft())) return false;
+      return true;
+    },
+  };
+  const settingsUnsavedRef = useRef(unsaved);
+  settingsUnsavedRef.current = unsaved;
+
+  // Cached tabs share refreshes. A response can arrive after the user starts editing.
   useEffect(() => {
-    if (!isActive || storeRevision === 0) return;
+    if (!isActive) return;
+    let cancelled = false;
+    const before = { ...lastSave.current };
     if (!settingsUnsavedRef.current.settingsPortsDirty) {
-      void api
-        .getSettings()
-        .then((s) => {
-          setSettingsDraft(s);
-          setSettingsBaseline(s);
-        })
-        .catch(() => {});
+      void api.getSettings().then((settings) => {
+        if (cancelled || before.ports !== lastSave.current.ports || settingsUnsavedRef.current.settingsPortsDirty) return;
+        setSettingsDraft(settings);
+        setSettingsBaseline(settings);
+      }).catch(() => {});
     }
     if (!settingsUnsavedRef.current.healthDirty) {
-      void api
-        .getHealthSettings()
-        .then((h) => {
-          setHealthDraft(h);
-          setHealthBaseline(h);
-          const intParts = splitSeconds(h.interval_seconds || 60, ["s", "m", "h", "d"], "m");
-          setHealthIntervalVal(intParts.value);
-          setHealthIntervalUnit(intParts.unit);
-          const tolParts = splitMilliseconds(h.tolerance_ms ?? 50, ["ms", "s", "m"], "ms");
-          setHealthToleranceVal(tolParts.value);
-          setHealthToleranceUnit(tolParts.unit);
-        })
-        .catch(() => {});
+      setHealthLoadError("");
+      void api.getHealthSettings().then((health) => {
+        if (!cancelled && before.health === lastSave.current.health && !settingsUnsavedRef.current.healthDirty) {
+          resetHealthDraft(health);
+        }
+      }).catch((error) => {
+        if (!cancelled) setHealthLoadError(formatApiError(error));
+      });
     }
-    void api
-      .getSecurityPolicy()
-      .then((p) => setAllowLanFetch(Boolean(p.allow_lan_subscription_fetch)))
-      .catch(() => {});
-  }, [storeRevision, isActive]);
+    if (routerTProxySupported) {
+      void api.getRouterTProxy().then((res) => {
+        if (cancelled || before.router !== lastSave.current.router) return;
+        syncRouterConfig(res.config);
+        setTproxyStatus(res.status);
+      }).catch(() => {});
+    }
+    void api.getSecurityPolicy().then((policy) => {
+      if (!cancelled) setAllowLanFetch(Boolean(policy.allow_lan_subscription_fetch));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [storeRevision, isActive, routerTProxySupported, loadAttempt]);
 
   useEffect(() => {
     registerUnsavedGuard("settings", {
-      isDirty: () => settingsUnsavedRef.current.healthDirty || settingsUnsavedRef.current.settingsPortsDirty,
-      save: async () => {
-        const cur = settingsUnsavedRef.current;
-        if (cur.healthDirty) {
-          const ok = await cur.saveHealthSettingsNow();
-          if (!ok) return false;
-        }
-        if (cur.settingsPortsDirty) {
-          const ok = await cur.saveCoreSettingsNow();
-          if (!ok) return false;
-        }
-        return true;
+      isDirty: () => {
+        const current = settingsUnsavedRef.current;
+        return current.healthDirty || current.settingsPortsDirty || current.routerDirty;
       },
+      save: () => settingsUnsavedRef.current.save(),
+      discard: () => settingsUnsavedRef.current.discard(),
     });
     return () => registerUnsavedGuard("settings", null);
   }, [registerUnsavedGuard]);
@@ -1491,31 +1388,6 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       notify(formatApiError(err), "error");
     } finally {
       setSavingAutostart(false);
-    }
-  };
-
-  const handleExportLogs = async () => {
-    try {
-      const text = await api.fetchLogsText();
-      const fileName = `prismray-logs-${new Date().toISOString().slice(0, 10)}.txt`;
-      if (androidBridge.available()) {
-        if (androidBridge.exportTextFile(fileName, text, "text/plain")) {
-          return;
-        }
-        if (androidBridge.copyToClipboard(text)) {
-          notify(tr("settings.logCopied"));
-          return;
-        }
-      }
-      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = fileName;
-      a.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-    } catch (err) {
-      notify(formatApiError(err), "error");
     }
   };
 
@@ -2339,7 +2211,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   tproxyDraft.lan_subnet,
                 );
                 return (
-                  <form onSubmit={(e) => void handleSaveRouterTProxy(e)} className="space-y-4">
+                  <form onSubmit={(e) => { e.preventDefault(); void saveRouterDraft(); }}>
+                    <fieldset disabled={savingTProxy} className="space-y-4 min-w-0 disabled:opacity-70">
                     {/* Visual 4-Card Transparent Proxy Engine Selector */}
                     <div className="space-y-2.5 rounded-[10px] border border-border bg-muted/20 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2958,6 +2831,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         {tr("action.save")}
                       </Button>
                     </div>
+                    </fieldset>
                   </form>
                 );
               })()}
@@ -2981,11 +2855,12 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
           </Button>
         </CardHeader>
         <CardContent className="space-y-4">
-          <form onSubmit={(e) => void handleAddListener(e)} className="space-y-2.5 rounded-[10px] border border-border bg-muted/25 p-3">
+          <form onSubmit={(e) => void handleAddListener(e)}>
+            <fieldset disabled={addingListener} className="space-y-2.5 rounded-[10px] border border-border bg-muted/25 p-3 min-w-0 disabled:opacity-70">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-[1.2fr_0.8fr_1fr_0.7fr]">
-              <Input aria-label="Listener Name" value={lisName} onChange={(e) => setLisName(e.target.value)} placeholder="Name" />
+              <Input aria-label={tr("settings.listenerName")} value={lisName} onChange={(e) => setLisName(e.target.value)} placeholder={tr("settings.listenerName")} />
               <Select
-                aria-label="Listener Protocol"
+                aria-label={tr("settings.listenerProtocol")}
                 value={lisProto}
                 onChange={(e) => setLisProto(e.target.value)}
               >
@@ -2993,20 +2868,21 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 <option value="socks">socks</option>
                 <option value="http">http</option>
               </Select>
-              <Input aria-label="Listener Address" value={lisAddr} onChange={(e) => setLisAddr(e.target.value)} placeholder="127.0.0.1" />
+              <Input aria-label={tr("settings.listenerAddress")} value={lisAddr} onChange={(e) => setLisAddr(e.target.value)} placeholder="127.0.0.1" />
               <Input
-                aria-label="Listener Port"
+                aria-label={tr("settings.listenerPort")}
                 type="number"
                 min={1}
                 max={65535}
                 value={lisPort}
-                onChange={(e) => setLisPort(Number(e.target.value))}
+                required
+                onChange={(e) => setLisPort(e.target.value)}
               />
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
               <NodeMultiSelectDropdown
                 mode="listener-exit"
-                className="min-w-[220px] flex-1"
+                className="min-w-0 basis-[220px] flex-1"
                 nodes={nodes}
                 subscriptions={subscriptions}
                 customNodeTabs={customNodeTabs}
@@ -3027,7 +2903,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   {tr("settings.lanAllowCapsule")}
                 </label>
               </div>
-              <Button type="submit" size="sm" className="shrink-0">
+              <Button type="submit" size="sm" className="shrink-0" disabled={addingListener}>
                 <Plus className="mr-1 h-4 w-4" aria-hidden="true" />
                 {tr("action.add")}
               </Button>
@@ -3051,6 +2927,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 className="text-xs"
               />
             </div>
+            </fieldset>
           </form>
 
           <div className="space-y-2">
@@ -3140,27 +3017,41 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <form onSubmit={(e) => void handleSaveHealthSettings(e)} className="space-y-4 text-xs">
+            {!healthBaseline && (
+              <div role="status" className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
+                {healthLoadError || tr("common.loadingView")}
+                {healthLoadError && (
+                  <Button type="button" variant="outline" size="sm" onClick={() => setLoadAttempt((value) => value + 1)}>
+                    {tr("action.refresh")}
+                  </Button>
+                )}
+              </div>
+            )}
+            <form onSubmit={(e) => void handleSaveHealthSettings(e)}>
+              <fieldset disabled={!healthBaseline || savingHealth} className="space-y-4 text-xs min-w-0 disabled:opacity-70">
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                 <div className="space-y-1">
-                  <label className="block font-medium text-muted-foreground">Probe URL (204)</label>
+                  <label htmlFor={`${idPrefix}-url`} className="block font-medium text-muted-foreground">{tr("settings.probeUrl")}</label>
                   <Input
+                    id={`${idPrefix}-url`}
                     className="font-mono text-xs"
                     value={healthDraft.url}
                     onChange={(e) => setHealthDraft((h) => ({ ...h, url: e.target.value }))}
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="block font-medium text-muted-foreground">{tr("settings.speedDownUrl")}</label>
+                  <label htmlFor={`${idPrefix}-speed_down_url`} className="block font-medium text-muted-foreground">{tr("settings.speedDownUrl")}</label>
                   <Input
+                    id={`${idPrefix}-speed_down_url`}
                     className="font-mono text-xs"
                     value={healthDraft.speed_down_url}
                     onChange={(e) => setHealthDraft((h) => ({ ...h, speed_down_url: e.target.value }))}
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="block font-medium text-muted-foreground">{tr("settings.speedUpUrl")}</label>
+                  <label htmlFor={`${idPrefix}-speed_up_url`} className="block font-medium text-muted-foreground">{tr("settings.speedUpUrl")}</label>
                   <Input
+                    id={`${idPrefix}-speed_up_url`}
                     className="font-mono text-xs"
                     value={healthDraft.speed_up_url}
                     onChange={(e) => setHealthDraft((h) => ({ ...h, speed_up_url: e.target.value }))}
@@ -3301,6 +3192,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   {tr("action.save")}
                 </Button>
               </div>
+              </fieldset>
             </form>
           </CardContent>
         </Card>
@@ -4127,7 +4019,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   <Switch
                     aria-label={tr("routing.disableIpv6")}
                     checked={routing?.disable_ipv6 ?? true}
-                    disabled={savingNetworkPolicy}
+                    disabled={savingNetworkPolicy || routingWritePending || !routing}
                     onCheckedChange={(checked) => void handleToggleDisableIpv6(checked)}
                   />
                 </div>
@@ -4143,7 +4035,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     <Switch
                       aria-label={tr("routing.bypassSystemTailscale")}
                       checked={routing?.bypass_system_tailscale ?? true}
-                      disabled={savingNetworkPolicy}
+                      disabled={savingNetworkPolicy || routingWritePending || !routing}
                       onCheckedChange={(checked) => void handleToggleBypassSystemTailscale(checked)}
                     />
                   </div>
@@ -4410,7 +4302,8 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   .filter(([, names]) => names.length > 1)
                   .map(([p, names]) => `${p} (${names.join(" / ")})`);
                 return (
-                  <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-4 text-xs">
+                  <form onSubmit={(e) => void handleSaveSettings(e)}>
+                    <fieldset disabled={savingSettings} className="space-y-4 text-xs min-w-0 disabled:opacity-70">
                     {conflictingPorts.length > 0 ? (
                       <div
                         role="alert"
@@ -4422,13 +4315,14 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
                         <div className="flex items-center gap-1.5">
-                          <label className="text-muted-foreground">{tr("settings.mixedListenHost")}</label>
+                          <label htmlFor={`${idPrefix}-mixed-host`} className="text-muted-foreground">{tr("settings.mixedListenHost")}</label>
                           <HelpTip
                             ariaLabel={tr("settings.mixedListenHost")}
                             text={tr("settings.mixedListenHostHint")}
                           />
                         </div>
                         <Input
+                          id={`${idPrefix}-mixed-host`}
                           type="text"
                           placeholder="127.0.0.1"
                           className="font-mono text-xs"
@@ -4462,13 +4356,14 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
 
                       <div className="space-y-1.5">
                         <div className="flex items-center gap-1.5">
-                          <label className="text-muted-foreground">{tr("settings.controlPlaneHost")}</label>
+                          <label htmlFor={`${idPrefix}-control-host`} className="text-muted-foreground">{tr("settings.controlPlaneHost")}</label>
                           <HelpTip
                             ariaLabel={tr("settings.controlPlaneHost")}
                             text={tr("settings.controlPlaneHostHint")}
                           />
                         </div>
                         <Input
+                          id={`${idPrefix}-control-host`}
                           type="text"
                           className="font-mono text-xs"
                           disabled={!isWebRuntime}
@@ -4551,8 +4446,9 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                       </div>
 
                       <div className="space-y-1">
-                        <label className="text-muted-foreground">{tr("overview.mixedPort")}</label>
+                        <label htmlFor={`${idPrefix}-mixed-port`} className="text-muted-foreground">{tr("overview.mixedPort")}</label>
                         <Input
+                          id={`${idPrefix}-mixed-port`}
                           type="number"
                           value={settingsDraft.sing_box.mixed_port}
                           onChange={(e) =>
@@ -4563,8 +4459,9 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="text-muted-foreground">{tr("overview.clashPort")}</label>
+                        <label htmlFor={`${idPrefix}-clash-port`} className="text-muted-foreground">{tr("overview.clashPort")}</label>
                         <Input
+                          id={`${idPrefix}-clash-port`}
                           type="number"
                           value={settingsDraft.sing_box.clash_api_port}
                           onChange={(e) =>
@@ -4575,8 +4472,9 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="text-muted-foreground">{tr("settings.xraySocksPort")}</label>
+                        <label htmlFor={`${idPrefix}-xray-port`} className="text-muted-foreground">{tr("settings.xraySocksPort")}</label>
                         <Input
+                          id={`${idPrefix}-xray-port`}
                           type="number"
                           value={settingsDraft.xray.socks_port}
                           onChange={(e) =>
@@ -4587,8 +4485,9 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="text-muted-foreground">{tr("settings.controlPlanePort")}</label>
+                        <label htmlFor={`${idPrefix}-control-port`} className="text-muted-foreground">{tr("settings.controlPlanePort")}</label>
                         <Input
+                          id={`${idPrefix}-control-port`}
                           type="number"
                           value={settingsDraft.server.port}
                           onChange={(e) =>
@@ -4602,6 +4501,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                     <Button type="submit" size="sm" disabled={savingSettings}>
                       {tr("action.save")}
                     </Button>
+                    </fieldset>
                   </form>
                 );
               })()}
@@ -4611,117 +4511,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
           </section>
         ) : null}
 
-      {/* Live 4-Level Log Viewer */}
-      <section id="settings-logs" tabIndex={-1} className="scroll-mt-20 outline-none">
-      <Card>
-        <CardHeader className="flex flex-col gap-2.5 pb-3 sm:flex-row sm:items-center sm:justify-between">
-          <CardTitle className="flex shrink-0 items-center gap-2 whitespace-nowrap text-base">
-            <ScrollText className="h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
-            <span>{tr("settings.logsTitle")}</span>
-          </CardTitle>
-          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-            <div className="flex items-center gap-1.5 shrink-0">
-              <span className="text-[11px] text-muted-foreground whitespace-nowrap">{tr("settings.coreLogLevel")}:</span>
-              <div className="w-24 shrink-0">
-                <Select
-                  aria-label={tr("settings.coreLogLevel")}
-                  size="sm"
-                  disabled={savingCoreLogLevel}
-                  value={(routing?.log_level || "warn").toLowerCase()}
-                  onChange={(e) => void handleUpdateCoreLogLevel(e.target.value)}
-                >
-                  <option value="warn">WARN</option>
-                  <option value="info">INFO</option>
-                  <option value="debug">DEBUG</option>
-                </Select>
-              </div>
-            </div>
-            <div className="w-24 shrink-0">
-              <Select
-                aria-label="Log level"
-                size="sm"
-                value={logLevelFilter}
-                onChange={(e) => setLogLevelFilter(e.target.value)}
-              >
-                <option value="all">ALL</option>
-                {showDebugFilter ? <option value="debug">DEBUG</option> : null}
-                <option value="info">INFO</option>
-                <option value="warn">WARN</option>
-                <option value="error">ERROR</option>
-              </Select>
-            </div>
-            <Input
-              aria-label={tr("settings.filterLogsPlaceholder")}
-              className="h-8 min-h-0 min-w-0 basis-full sm:basis-auto sm:flex-1 sm:max-w-52 text-xs"
-              placeholder={tr("settings.filterLogsPlaceholder")}
-              value={logSearch}
-              onChange={(e) => setLogSearch(e.target.value)}
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-8 shrink-0 whitespace-nowrap"
-              onClick={() => void handleExportLogs()}
-            >
-              <Download className="mr-1.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {tr("settings.exportLogs")}
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="max-h-72 space-y-1 overflow-y-auto rounded-[10px] border border-border bg-muted/40 p-2.5 mono-num text-xs">
-            {filteredLogs.length === 0 ? (
-              <div className="py-4 text-center text-muted-foreground">--</div>
-            ) : (
-              filteredLogs.map((l) => {
-                const lvl = l.level.toLowerCase();
-                const cleanMsg = stripAnsiCodes(l.message);
-                const fullCopyText = `[${formatLogFullLocal(l.timestamp)}] [${l.core}/${lvl.toUpperCase()}] ${cleanMsg}`;
-                const badgeClass =
-                  lvl === "error" || lvl === "fatal"
-                    ? "border-destructive/40 bg-destructive/15 text-destructive"
-                    : lvl === "warn" || lvl === "warning"
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                      : lvl === "debug"
-                        ? "border-border bg-muted text-muted-foreground"
-                        : "border-sky-500/35 bg-sky-500/12 text-sky-600 dark:text-sky-400";
-                const msgClass =
-                  lvl === "error" || lvl === "fatal"
-                    ? "text-destructive"
-                    : lvl === "warn" || lvl === "warning"
-                      ? "text-amber-600 dark:text-amber-300"
-                      : lvl === "debug"
-                        ? "text-muted-foreground"
-                        : "text-foreground";
-                return (
-                  <div
-                    key={l.seq}
-                    role="button"
-                    tabIndex={0}
-                    title={tr("toast.clickToCopy")}
-                    onClick={() => void handleCopyLogLine(fullCopyText)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        void handleCopyLogLine(fullCopyText);
-                      }
-                    }}
-                    className="cursor-pointer rounded-[6px] px-1.5 py-1 leading-relaxed break-words transition-colors hover:bg-background/70 active:bg-background"
-                  >
-                    <span className="text-[11px] text-muted-foreground">{formatLogTimeLocal(l.timestamp)}</span>{" "}
-                    <span className={`inline-flex items-center rounded border px-1 py-0 text-[10px] font-semibold uppercase leading-tight ${badgeClass}`}>
-                      {l.core}/{lvl}
-                    </span>{" "}
-                    <span className={msgClass}>{cleanMsg}</span>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </CardContent>
-      </Card>
-      </section>
+      <LogPanel />
 
       <RoutingQrModal
         open={routingQrOpen}
@@ -4754,7 +4544,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
       />
       <ModalDialog
         open={compiledConfigModal.open}
-        onClose={() => setCompiledConfigModal((m) => ({ ...m, open: false }))}
+        onClose={closeCompiledConfig}
         ariaLabel={tr("settings.compiledConfigTitle")}
         className="max-w-3xl overflow-hidden"
       >
@@ -4780,7 +4570,10 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                 size="sm"
                 variant="outline"
                 disabled={compiledConfigModal.loading || !compiledConfigModal.config}
-                onClick={() => void handleCopyLogLine(compiledConfigModal.config)}
+                onClick={async () => {
+                  if (await copyTextSafe(compiledConfigModal.config)) notify(tr("toast.copied"));
+                  else notify(tr("toast.copyFailed"), "error");
+                }}
               >
                 <Copy className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
                 {tr("action.copy")}
@@ -4788,7 +4581,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
               <InlineButton
                 type="button"
                 aria-label={tr("action.close")}
-                onClick={() => setCompiledConfigModal((m) => ({ ...m, open: false }))}
+                onClick={closeCompiledConfig}
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
               >
                 <X className="h-4 w-4" aria-hidden="true" />

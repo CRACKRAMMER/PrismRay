@@ -39,6 +39,7 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -851,6 +852,16 @@ class MainActivity : TauriActivity() {
             } catch (err: Throwable) {
                 Log.w(TAG, "Failed to refresh VPN notification: ${err.message}")
                 false
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemBarTheme(dark: Boolean) {
+            runOnUiThread {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
             }
         }
 

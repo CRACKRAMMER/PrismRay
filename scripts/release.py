@@ -29,6 +29,18 @@ PLATFORMS = {
 
 DEFAULT_REPO = 'CRACKRAMMER/PrismRay'
 _RELATIVE_MD_LINK_RE = re.compile(r'\]\((?!https?://|mailto:|#)([^)\s]+)\)')
+CARGO_LOCK_PACKAGES = {
+    'Cargo.lock': ('prismray-core', 'prismray-server'),
+    'frontend/src-tauri/Cargo.lock': ('prismray', 'prismray-core'),
+}
+
+
+def local_package_version(name: str) -> re.Pattern:
+    """Match Cargo's generated local entries, excluding registry and git packages."""
+    return re.compile(
+        rf'^(\[\[package\]\]\nname = "{re.escape(name)}"\nversion = ")([^"\n]+)"$(?!\nsource\s*=)',
+        re.M,
+    )
 
 
 def validate_version(root, tag):
@@ -50,6 +62,17 @@ def validate_version(root, tag):
     ws_match = re.search(r'^version\s*=\s*"([^"]+)"', ws_cargo, re.M)
     if not ws_match or ws_match[1] != expected:
         raise ValueError('Root Cargo.toml workspace version does not match tag')
+    for path, names in CARGO_LOCK_PACKAGES.items():
+        text = (root / path).read_text(encoding='utf-8')
+        for name in names:
+            versions = [m[2] for m in local_package_version(name).finditer(text)]
+            if versions != [expected]:
+                raise ValueError(f'{path} must contain exactly one local {name} at {expected}')
+    for name in ('prismray', 'prismray-server'):
+        path = f'packaging/arch/{name}/PKGBUILD'
+        versions = re.findall(r'^pkgver=(\S+)$', (root / path).read_text(encoding='utf-8'), re.M)
+        if versions != [expected.replace('-', '.')]:
+            raise ValueError(f'{path} pkgver does not match {tag}')
 
 
 def extract_changelog_section(changelog_path: Path, tag: str) -> str:
@@ -86,9 +109,20 @@ def absolutize_repo_links(markdown: str, repo: str, ref: str) -> str:
     return _RELATIVE_MD_LINK_RE.sub(_replace, markdown)
 
 
-def render_release_notes(root: Path, tag: str, sha: str, repo: str = DEFAULT_REPO) -> str:
+def render_release_notes(
+    root: Path, tag: str, sha: str, repo: str = DEFAULT_REPO, *, android_build_type: str = '',
+) -> str:
     """Build bilingual (Simplified Chinese + English) GitHub release notes."""
     short_sha = sha[:12] if sha else ''
+    signing_notes = {
+        'release': ('Android APK 使用正式签名。', 'The Android APK uses release signing.'),
+        'debug': ('Android APK 使用调试签名，仅供测试。', 'The Android APK is debug-signed for testing only.'),
+        '': ('Android APK 的签名类型由构建任务记录。', 'The Android build records the APK signing mode.'),
+    }
+    if android_build_type not in signing_notes:
+        raise ValueError(f'Unexpected Android build type {android_build_type!r}')
+    zh_signing, en_signing = signing_notes[android_build_type]
+    deploy_url = f'https://github.com/{repo}/blob/{tag}/scripts/deploy-openwrt.sh'
     zh_body = extract_changelog_section(root / 'CHANGELOG.zh-CN.md', tag)
     en_body = extract_changelog_section(root / 'CHANGELOG.md', tag)
 
@@ -119,16 +153,18 @@ def render_release_notes(root: Path, tag: str, sha: str, repo: str = DEFAULT_REP
         '| **Linux x64（桌面端）** | `prismray-linux-x64-full.{deb,rpm,AppImage}`<br>`prismray-linux-x64-lite.{deb,rpm,AppImage}` | **Full 版**内置 `sing-box` + `Xray`，离线开箱即用；**Lite 版**为精简壳体，按需在线下载内核 |\n'
         '| **Windows x64（桌面端）** | `prismray-windows-x64-full.{exe,msi}`<br>`prismray-windows-x64-lite.{exe,msi}` | 同上提供 Full（离线开箱）与 Lite（精简壳体）双版本 |\n'
         '| **macOS ARM64（Apple Silicon）** | `prismray-macos-arm64-full.dmg`<br>`prismray-macos-arm64-lite.dmg` | 亦可通过 `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` 安装 |\n'
-        '| **Linux 无桌面 Web / 路由器** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | 内置静态 Rust 控制面 (`prismray-server`)、`sing-box` 与 Web 控制台；ARM64 OpenWrt 路由器亦可直接使用 `scripts/deploy-openwrt.sh` 部署 |\n'
+        f'| **Linux 无桌面 Web / 路由器** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | 内置静态 Rust 控制面 (`prismray-server`)、`sing-box` 与 Web 控制台。ARM64 OpenWrt 路由器亦可直接使用 [`scripts/deploy-openwrt.sh`]({deploy_url}) 部署 |\n'
         '| **Android ARM64** | `prismray-android-arm64.apk` | Rust 控制面内嵌于 `libfrontend_lib.so`（零后台子进程），内置 `libsingbox.so`、`libxray.so`、`libhev-socks5-tunnel.so` 与原生全流量 TUN VPN |\n\n'
         '### 完整性校验\n\n'
-        '下载完成后，请先对照 `SHA256SUMS.txt` 校验文件哈希：\n\n'
+        '将上表中的安装包和 `SHA256SUMS.txt` 下载到同一目录后执行以下命令。\n\n'
         '```sh\n'
         'sha256sum -c --ignore-missing SHA256SUMS.txt\n'
         '```\n\n'
+        'Arch Linux 的 `.pkg.tar.zst` 附件使用独立清单，下载后执行 `sha256sum -c --ignore-missing ARCH-SHA256SUMS.txt`。\n\n'
         '### 已知说明\n'
         '- 系统代理恢复、桌面/路由器 `TPROXY` 与特权 `TUN` 依赖宿主系统权限与具体硬件环境验证。\n'
-        '- Windows 安装包未购买商业代码签名；macOS 采用 ad-hoc 签名（无 Apple 公证，首次运行前可执行 `xattr -dr com.apple.quarantine "/Applications/PrismRay.app"`）；CI 生成的 APK 使用 Android 调试签名。\n'
+        '- Windows 和 macOS 安装包的签名方式取决于构建时配置的证书。\n'
+        f'- {zh_signing}\n'
         '- 应用内自动更新需配合独立部署的 HTTPS 清单与签名公钥。\n\n'
         '---\n\n'
         '## English\n\n'
@@ -139,29 +175,46 @@ def render_release_notes(root: Path, tag: str, sha: str, repo: str = DEFAULT_REP
         '| **Linux x64 (Desktop)** | `prismray-linux-x64-full.{deb,rpm,AppImage}`<br>`prismray-linux-x64-lite.{deb,rpm,AppImage}` | **Full** bundles `sing-box` + `Xray` (offline ready); **Lite** is shell-only and downloads cores on demand |\n'
         '| **Windows x64 (Desktop)** | `prismray-windows-x64-full.{exe,msi}`<br>`prismray-windows-x64-lite.{exe,msi}` | Available in both **Full** (offline ready) and **Lite** (shell only) editions |\n'
         '| **macOS ARM64 (Apple Silicon)** | `prismray-macos-arm64-full.dmg`<br>`prismray-macos-arm64-lite.dmg` | Also available via `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` |\n'
-        '| **Headless Linux / Routers** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | Embeds static Rust control plane (`prismray-server`), `sing-box`, and Web UI; OpenWrt ARM64 routers can also deploy directly via `scripts/deploy-openwrt.sh` |\n'
+        f'| **Headless Linux / Routers** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | Embeds static Rust control plane (`prismray-server`), `sing-box`, and Web UI. OpenWrt ARM64 routers can also deploy directly via [`scripts/deploy-openwrt.sh`]({deploy_url}) |\n'
         '| **Android ARM64** | `prismray-android-arm64.apk` | In-process Rust control plane in `libfrontend_lib.so` (zero control-plane subprocess) + `libsingbox.so`, `libxray.so`, `libhev-socks5-tunnel.so`, and full-device TUN VPN |\n\n'
         '### Checksum Verification\n\n'
-        'Verify downloaded packages against `SHA256SUMS.txt` before installing or publishing:\n\n'
+        'Download `SHA256SUMS.txt` alongside the packages in the table, then run the following command.\n\n'
         '```sh\n'
         'sha256sum -c --ignore-missing SHA256SUMS.txt\n'
         '```\n\n'
+        'For Arch Linux `.pkg.tar.zst` attachments, download the separate checksum list and run `sha256sum -c --ignore-missing ARCH-SHA256SUMS.txt`.\n\n'
         '### Known Validation Limits\n'
         '- System proxy restoration, desktop/router `TPROXY`, and privileged `TUN` require platform-specific hardware testing.\n'
-        '- Windows installers are unsigned; macOS uses ad-hoc signing without notarization (run `xattr -dr com.apple.quarantine "/Applications/PrismRay.app"` if needed); CI debug APKs use Android debug signing.\n'
+        '- Windows and macOS installer signing depends on the certificates configured for the build.\n'
+        f'- {en_signing}\n'
         '- In-app updates require a separately configured HTTPS manifest and signing key.\n'
     )
 
 
+def latest_artifact(downloads: Path, platform: str, sha: str) -> Path:
+    # A rerun of only the release job can reuse earlier successful jobs in this run.
+    pattern = re.compile(rf'prismray-{re.escape(platform)}-{re.escape(sha)}-(\d+)')
+    candidates = [(int(m[1]), p) for p in downloads.iterdir() if p.is_dir() and (m := pattern.fullmatch(p.name))]
+    if not candidates:
+        raise ValueError(f'Missing artifact for {platform}')
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def android_variant(downloads: Path, sha: str) -> str:
+    folder = latest_artifact(downloads, 'android-arm64', sha)
+    marker = folder / 'prismray-android-arm64.variant'
+    if not marker.is_file() or marker.is_symlink():
+        raise ValueError('Missing Android build type in the selected artifact')
+    variant = marker.read_text(encoding='utf-8').strip()
+    if variant not in ('debug', 'release'):
+        raise ValueError('Invalid Android build type in the selected artifact')
+    return variant
+
+
 def collect(downloads, output, sha):
     selected = []
-    # A rerun of only the release job can reuse earlier successful jobs in this run.
     for platform, suffixes in PLATFORMS.items():
-        pattern = re.compile(rf'prismray-{re.escape(platform)}-{re.escape(sha)}-(\d+)')
-        candidates = [(int(m[1]), p) for p in downloads.iterdir() if p.is_dir() and (m := pattern.fullmatch(p.name))]
-        if not candidates:
-            raise ValueError(f'Missing artifact for {platform}')
-        folder = max(candidates, key=lambda item: item[0])[1]
+        folder = latest_artifact(downloads, platform, sha)
         for suffix in suffixes:
             asset = folder / f'prismray-{platform}{suffix}'
             if not asset.is_file() or asset.is_symlink() or asset.stat().st_size == 0:
@@ -192,12 +245,13 @@ def main():
     tag, sha = os.environ['GITHUB_REF_NAME'], os.environ['GITHUB_SHA']
     repo = os.environ.get('GITHUB_REPOSITORY', DEFAULT_REPO)
     validate_version(root, tag)
-    rendered_notes = render_release_notes(root, tag, sha, repo)
     if os.environ.get('RELEASE_VALIDATE_ONLY') == '1':
+        render_release_notes(root, tag, sha, repo)
         return
     downloaded, output = root / 'release-downloads', root / 'release-assets'
     subprocess.run(['gh', 'run', 'download', os.environ['GITHUB_RUN_ID'], '--repo', repo,
                     '--pattern', f'prismray-*-{sha}-*', '--dir', str(downloaded)], check=True)
+    rendered_notes = render_release_notes(root, tag, sha, repo, android_build_type=android_variant(downloaded, sha))
     assets = collect(downloaded, output, sha)
     notes = output / 'RELEASE_NOTES.md'
     notes.write_text(rendered_notes, encoding='utf-8')

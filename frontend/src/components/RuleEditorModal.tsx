@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { InlineButton, InlineCheckbox } from "@/components/ui/inline.tsx";
+import { InlineButton, InlineCheckbox, InlineTextarea } from "@/components/ui/inline.tsx";
 import { dialogClosedBy, useDialogLayer } from "./ui/layers.ts";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronDown, Smartphone, X } from "lucide-react";
@@ -35,10 +35,17 @@ function splitCSV(text: string): string[] {
     .filter(Boolean);
 }
 
-function splitNums(text: string): number[] {
-  return splitCSV(text)
-    .map((v) => Number.parseInt(v, 10))
-    .filter((n) => Number.isFinite(n) && n > 0 && n <= 65535);
+function validPort(value: string): boolean {
+  return /^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 65535;
+}
+
+function validPortRange(value: string): boolean {
+  const pair = value.split(/[:-]/).map((s) => s.trim());
+  if (pair.length !== 2) return false;
+  const [from, to] = pair;
+  // sing-box accepts open ranges such as :1024 and 50000: as well.
+  return (Boolean(from) || Boolean(to)) && (!from || validPort(from)) && (!to || validPort(to)) &&
+    (!from || !to || Number(from) <= Number(to));
 }
 
 const EMPTY_RULE: RoutingRule = {
@@ -111,7 +118,7 @@ export function RuleEditorForm({
       domains: (base.domains || []).join(", "),
       domain_suffix: (base.domain_suffix || []).join(", "),
       domain_keyword: (base.domain_keyword || []).join(", "),
-      domain_regex: (base.domain_regex || []).join(", "),
+      domain_regex: (base.domain_regex || []).join("\n"),
       ip_cidr: (base.ip_cidr || []).join(", "),
       source_ip_cidr: (base.source_ip_cidr || []).join(", "),
       rule_set: (base.rule_set || []).join(", "),
@@ -131,8 +138,23 @@ export function RuleEditorForm({
     setTextFields((prev) => ({ ...prev, [key]: val }));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const checks = [
+      ["network", (value: string) => /^(tcp|udp)$/i.test(value),
+        locale === "zh-CN" ? "请输入 tcp 或 udp，多个值用逗号分隔。" : "Enter tcp or udp, separated by commas."],
+      ["port", validPort, locale === "zh-CN" ? "请输入 1 到 65535 之间的端口，用逗号分隔。" : "Enter ports from 1 to 65535, separated by commas."],
+      ["port_range", validPortRange,
+        locale === "zh-CN" ? "请填写有效的端口范围，例如 8000:9000。" : "Enter valid port ranges, e.g. 8000:9000."],
+      ["source_port", validPort, locale === "zh-CN" ? "请输入 1 到 65535 之间的端口，用逗号分隔。" : "Enter ports from 1 to 65535, separated by commas."],
+    ] as const;
+    for (const [key, valid, message] of checks) {
+      if (splitCSV(textFields[key] || "").every(valid)) continue;
+      const input = e.currentTarget.elements.namedItem(key) as HTMLInputElement;
+      input.setCustomValidity(message);
+      input.reportValidity();
+      return;
+    }
     const cleaned: RoutingRule = {
       id: form.id || `rule-${Date.now()}`,
       name: (form.name || "").trim() || "Custom Rule",
@@ -143,14 +165,14 @@ export function RuleEditorForm({
       domains: splitCSV(textFields.domains || ""),
       domain_suffix: splitCSV(textFields.domain_suffix || ""),
       domain_keyword: splitCSV(textFields.domain_keyword || ""),
-      domain_regex: splitCSV(textFields.domain_regex || ""),
+      domain_regex: (textFields.domain_regex || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
       ip_cidr: splitCSV(textFields.ip_cidr || ""),
       source_ip_cidr: splitCSV(textFields.source_ip_cidr || ""),
       rule_set: splitCSV(textFields.rule_set || ""),
       network: splitCSV(textFields.network || "").map((v) => v.toLowerCase()),
-      port: splitNums(textFields.port || ""),
-      port_range: splitCSV(textFields.port_range || ""),
-      source_port: splitNums(textFields.source_port || ""),
+      port: splitCSV(textFields.port || "").map(Number),
+      port_range: splitCSV(textFields.port_range || "").map((s) => s.replace(/\s*[:-]\s*/, ":")),
+      source_port: splitCSV(textFields.source_port || "").map(Number),
       process_name: splitCSV(textFields.process_name || ""),
       process_path: splitCSV(textFields.process_path || ""),
       package_name: splitCSV(textFields.package_name || ""),
@@ -255,10 +277,11 @@ export function RuleEditorForm({
             <legend className="px-1.5 text-xs font-semibold text-primary">{tr("routing.catDomain")}</legend>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-domains`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "精准域名 (domains)" : "Exact Domains"}
                 </label>
                 <Input
+                  id={`${idPrefix}-domains`}
                   className={inputCls}
                   placeholder="accounts.google.com, dl.google.com"
                   value={textFields.domains || ""}
@@ -266,10 +289,11 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-domain-suffix`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "域名后缀 (domain_suffix)" : "Domain Suffix"}
                 </label>
                 <Input
+                  id={`${idPrefix}-domain-suffix`}
                   className={inputCls}
                   placeholder="openai.com, anthropic.com"
                   value={textFields.domain_suffix || ""}
@@ -277,10 +301,11 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-domain-keyword`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "域名关键词 (domain_keyword)" : "Domain Keyword"}
                 </label>
                 <Input
+                  id={`${idPrefix}-domain-keyword`}
                   className={inputCls}
                   placeholder="youtube, googlevideo"
                   value={textFields.domain_keyword || ""}
@@ -288,13 +313,20 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">{tr("routing.domainRegex")}</label>
-                <Input
-                  className={inputCls}
-                  placeholder="^cdn[0-9]+\\.example\\.com$"
+                <label htmlFor={`${idPrefix}-domain-regex`} className="block font-medium text-muted-foreground">{tr("routing.domainRegex")}</label>
+                <InlineTextarea
+                  id={`${idPrefix}-domain-regex`}
+                  className="w-full min-h-8 rounded-[6px] border border-input bg-background px-2.5 py-1.5 font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  placeholder="^cdn[0-9]+\.example\.com$"
+                  rows={2}
+                  spellCheck={false}
+                  aria-describedby={`${idPrefix}-regex-hint`}
                   value={textFields.domain_regex || ""}
                   onChange={(e) => setTxt("domain_regex", e.target.value)}
                 />
+                <p id={`${idPrefix}-regex-hint`} className="text-[11px] text-muted-foreground">
+                  {locale === "zh-CN" ? "每行一条正则表达式，逗号保留在表达式中。" : "One regex per line. Commas are part of the expression."}
+                </p>
               </div>
             </div>
           </fieldset>
@@ -304,10 +336,11 @@ export function RuleEditorForm({
             <legend className="px-1.5 text-xs font-semibold text-primary">{tr("routing.catIP")}</legend>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-ip-cidr`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "目标 IP CIDR (ip_cidr)" : "Dest IP CIDR"}
                 </label>
                 <Input
+                  id={`${idPrefix}-ip-cidr`}
                   className={inputCls}
                   placeholder="1.1.1.1/32, 35.212.0.0/16"
                   value={textFields.ip_cidr || ""}
@@ -315,8 +348,9 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">{tr("routing.sourceIpCidr")}</label>
+                <label htmlFor={`${idPrefix}-source-ip-cidr`} className="block font-medium text-muted-foreground">{tr("routing.sourceIpCidr")}</label>
                 <Input
+                  id={`${idPrefix}-source-ip-cidr`}
                   className={inputCls}
                   placeholder="192.168.1.0/24"
                   value={textFields.source_ip_cidr || ""}
@@ -338,8 +372,11 @@ export function RuleEditorForm({
             <legend className="px-1.5 text-xs font-semibold text-primary">{tr("routing.catTransport")}</legend>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">{tr("routing.networkFilter")}</label>
+                <label htmlFor={`${idPrefix}-network`} className="block font-medium text-muted-foreground">{tr("routing.networkFilter")}</label>
                 <Input
+                  id={`${idPrefix}-network`}
+                  name="network"
+                  onInput={(e) => e.currentTarget.setCustomValidity("")}
                   className={inputCls}
                   placeholder="tcp, udp"
                   value={textFields.network || ""}
@@ -347,10 +384,13 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-port`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "目标端口 (port)" : "Dest Ports"}
                 </label>
                 <Input
+                  id={`${idPrefix}-port`}
+                  name="port"
+                  onInput={(e) => e.currentTarget.setCustomValidity("")}
                   className={inputCls}
                   placeholder="443, 8443"
                   value={textFields.port || ""}
@@ -358,8 +398,11 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">{tr("routing.portRange")}</label>
+                <label htmlFor={`${idPrefix}-port-range`} className="block font-medium text-muted-foreground">{tr("routing.portRange")}</label>
                 <Input
+                  id={`${idPrefix}-port-range`}
+                  name="port_range"
+                  onInput={(e) => e.currentTarget.setCustomValidity("")}
                   className={inputCls}
                   placeholder="1000:2000, 3478:3481"
                   value={textFields.port_range || ""}
@@ -367,8 +410,11 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">{tr("routing.sourcePort")}</label>
+                <label htmlFor={`${idPrefix}-source-port`} className="block font-medium text-muted-foreground">{tr("routing.sourcePort")}</label>
                 <Input
+                  id={`${idPrefix}-source-port`}
+                  name="source_port"
+                  onInput={(e) => e.currentTarget.setCustomValidity("")}
                   className={inputCls}
                   placeholder="50000"
                   value={textFields.source_port || ""}
@@ -376,10 +422,11 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1 sm:col-span-2">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-protocol`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "嗅探协议 (protocol)" : "Sniffed Protocol"}
                 </label>
                 <Input
+                  id={`${idPrefix}-protocol`}
                   className={inputCls}
                   placeholder="tls, http, quic, bittorrent, stun"
                   value={textFields.protocol || ""}
@@ -394,10 +441,11 @@ export function RuleEditorForm({
             <legend className="px-1.5 text-xs font-semibold text-primary">{tr("routing.catClient")}</legend>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-process-name`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "进程名 (process_name)" : "Process Name"}
                 </label>
                 <Input
+                  id={`${idPrefix}-process-name`}
                   className={inputCls}
                   placeholder="curl, chrome, firefox"
                   value={textFields.process_name || ""}
@@ -405,8 +453,9 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">{tr("routing.processPath")}</label>
+                <label htmlFor={`${idPrefix}-process-path`} className="block font-medium text-muted-foreground">{tr("routing.processPath")}</label>
                 <Input
+                  id={`${idPrefix}-process-path`}
                   className={inputCls}
                   placeholder="/usr/bin/curl"
                   value={textFields.process_path || ""}
@@ -414,8 +463,9 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">{tr("routing.inboundFilter")}</label>
+                <label htmlFor={`${idPrefix}-inbound`} className="block font-medium text-muted-foreground">{tr("routing.inboundFilter")}</label>
                 <Input
+                  id={`${idPrefix}-inbound`}
                   className={inputCls}
                   placeholder={inboundHintTags || "mixed-in, tun-in"}
                   value={textFields.inbound || ""}
@@ -423,10 +473,11 @@ export function RuleEditorForm({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block font-medium text-muted-foreground">
+                <label htmlFor={`${idPrefix}-rule-set`} className="block font-medium text-muted-foreground">
                   {locale === "zh-CN" ? "规则集标签 (rule_set)" : "Rule Set Tags"}
                 </label>
                 <Input
+                  id={`${idPrefix}-rule-set`}
                   className={inputCls}
                   placeholder="geosite-cn, geoip-cn"
                   value={textFields.rule_set || ""}
@@ -436,7 +487,7 @@ export function RuleEditorForm({
               {isAndroid || (form.package_name?.length || 0) > 0 ? (
                 <div className="space-y-2 sm:col-span-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="block font-medium text-muted-foreground">
+                    <label htmlFor={`${idPrefix}-package-name`} className="block font-medium text-muted-foreground">
                       {locale === "zh-CN" ? "应用包名 (package_name)" : "Package Name"}
                     </label>
                     {isAndroid && androidBridge.available() ? (
@@ -460,6 +511,7 @@ export function RuleEditorForm({
                   </div>
                   <Input
                     className={inputCls}
+                    id={`${idPrefix}-package-name`}
                     placeholder="com.android.vending, com.google.android.youtube"
                     value={textFields.package_name || ""}
                     onChange={(e) => setTxt("package_name", e.target.value)}

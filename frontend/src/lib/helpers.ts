@@ -42,12 +42,18 @@ export interface GroupLike {
   name: string;
 }
 
+// Mirrors Node::supports_xray and ::requires_xray in config/models.rs.
+export function nodeSupportsXray(protocol?: string): boolean {
+  return ["vmess", "vless", "trojan", "shadowsocks", "socks", "http"].includes(protocol?.toLowerCase() ?? "");
+}
+
 export function nodeNeedsXray(node: NodeLike): boolean {
+  if (!nodeSupportsXray(node.protocol)) return false;
   if (node.engine_pref?.toLowerCase() === "xray") return true;
   if (node.engine_pref?.toLowerCase() === "sing-box") return false;
-  const net = node.network?.toLowerCase();
+  const net = node.network?.trim().toLowerCase();
   if (net === "xhttp" || net === "splithttp" || net === "httpupgrade") return true;
-  const enc = node.vless_encryption?.trim().toLowerCase();
+  const enc = node.vless_encryption?.trim();
   if (enc && enc !== "none") return true;
   if (node.mldsa65_verify?.trim()) return true;
   return false;

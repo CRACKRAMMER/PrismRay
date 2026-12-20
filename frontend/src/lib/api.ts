@@ -18,6 +18,7 @@ export interface AndroidBridgeInterface {
   getAppIcons?: (packagesJson: string) => string;
   startQrScan?: () => boolean;
   applyInsetsNow?: () => boolean;
+  setSystemBarTheme?: (dark: boolean) => void;
   copyToClipboard?: (text: string) => boolean;
   exportTextFile?: (fileName: string, content: string, mimeType?: string) => boolean;
   getBiometricStatus?: () => string;
@@ -367,6 +368,7 @@ export interface SimulationInput {
   process_path?: string;
   package_name?: string;
   port?: number;
+  source_port?: number;
   protocol?: string;
   inbound?: string;
 }
@@ -508,6 +510,7 @@ export interface RoutingProfileSummary {
   active: boolean;
   mode: string;
   custom_rule_count: number;
+  referenced_outbounds?: string[];
   fake_ip: boolean;
   kill_switch: boolean;
   bypass_cn: boolean;
@@ -1010,9 +1013,10 @@ export function formatApiError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function initializeBackend(): Promise<void> {
+export async function initializeBackend(signal?: AbortSignal): Promise<void> {
   if (!isDesktop) return;
   const connection = await invoke<{ url: string; token: string }>("backend_connection");
+  if (signal?.aborted) return;
   API_URL = connection.url.replace(/\/$/, "");
   desktopToken = connection.token;
 }
@@ -1292,7 +1296,8 @@ export const androidBridge = {
 const apiUrl = (path: string) => buildApiUrl(API_URL, path);
 
 export const api = {
-  getAuthStatus: () => axios.get<AuthStatus>(apiUrl("/auth/status")).then((r) => r.data),
+  getAuthStatus: (signal?: AbortSignal) =>
+    axios.get<AuthStatus>(apiUrl("/auth/status"), { signal, timeout: 15_000 }).then((r) => r.data),
   initializeAuth: (password: string, bootstrap_token = "") =>
     axios.post(apiUrl("/auth/initialize"), { password, bootstrap_token }).then((r) => r.data),
   loginAuth: (password: string) => axios.post(apiUrl("/auth/login"), { password }).then((r) => r.data),
@@ -1356,7 +1361,7 @@ export const api = {
   updateNode: (id: string, node: NodeConfig) =>
     axios.put<NodeConfig>(apiUrl(`/nodes/${encodeURIComponent(id)}`), node).then((r) => r.data),
   batchNodes: (payload: {
-    action?: "update" | "delete";
+    action?: "update" | "delete" | "deduplicate";
     ids: string[];
     group?: string;
     tags?: string[];
@@ -1592,9 +1597,9 @@ export const api = {
     axios.post(apiUrl("/cores"), payload).then((r) => r.data),
   updateCoreAutoUpdate: (auto_update: { xray: boolean; sing_box: boolean }) =>
     axios.post(apiUrl("/cores"), { auto_update }).then((r) => r.data),
-  getCompiledConfig: () =>
+  getCompiledConfig: (signal?: AbortSignal) =>
     axios
-      .get<{ engine: string; active_tag: string; redacted: boolean; config: string }>(apiUrl("/config/compiled"))
+      .get<{ engine: string; active_tag: string; redacted: boolean; config: string }>(apiUrl("/config/compiled"), { signal })
       .then((r) => r.data),
 
   getSettings: () => axios.get<AppSettings>(apiUrl("/settings")).then((r) => r.data),

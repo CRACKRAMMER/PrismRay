@@ -103,8 +103,51 @@ function summarizeRuleConditions(rule: RoutingRule): string[] {
 }
 
 export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
+  const { routing, refreshAll, storeRevision, loadingRoutingProfile, tr } = useAppStore();
+  const [retrying, setRetrying] = useState(false);
+  if (routing) return <RoutingEditor isActive={isActive} routing={routing} />;
+
+  // A failed first fetch must never let the default template overwrite a real profile.
+  const loading = retrying || loadingRoutingProfile || storeRevision === 0;
+  return (
+    <Card>
+      <CardContent className="flex flex-wrap items-center gap-3 p-4">
+        <p role="status">{tr(loading ? "common.loadingView" : "routing.awaitingProfile")}</p>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={loading}
+          onClick={() => {
+            setRetrying(true);
+            void refreshAll().finally(() => setRetrying(false));
+          }}
+        >
+          <RefreshCw className="mr-1.5 h-4 w-4" aria-hidden="true" />
+          {tr("action.refresh")}
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
+// Keep local edits across background refreshes, including the rule objects
+// used by the open inspector when only unrelated fields (e.g. mode) changed.
+function mergeRoutingRefresh(draft: RoutingProfile, before: RoutingProfile, incoming: RoutingProfile) {
+  const merged = { ...draft };
+  const keys = new Set([...Object.keys(before), ...Object.keys(incoming)] as (keyof RoutingProfile)[]);
+  for (const key of keys) {
+    const oldValue = JSON.stringify(before[key]);
+    if (JSON.stringify(incoming[key]) !== oldValue && JSON.stringify(draft[key]) === oldValue) {
+      Object.assign(merged, { [key]: incoming[key] });
+    }
+  }
+  return merged;
+}
+
+function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: RoutingProfile }) {
   const {
     activeTab,
+    activeProfileId,
     navigateTo,
     pendingAnchor,
     consumePendingAnchor,
@@ -112,7 +155,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     consumePendingAction,
     tr,
     locale,
-    routing,
+    routingWritePending,
     ruleSets,
     status,
     isTunActive,
@@ -125,8 +168,10 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
     registerUnsavedGuard,
   } = useAppStore();
   const idPrefix = useId();
-  const [draft, setDraft] = useState<RoutingProfile>(routing || DEFAULT_PROFILE);
+  const [draft, setDraft] = useState<RoutingProfile>(routing);
+  const [editingFilter, setEditingFilter] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [profileChanging, setProfileChanging] = useState(false);
   const [syncingRuleSets, setSyncingRuleSets] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [tailscaleExpandSignal, setTailscaleExpandSignal] = useState(0);
@@ -258,7 +303,6 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   const holdOriginRef = useRef<{ x: number; y: number } | null>(null);
 
   const baselineProfile = useMemo<RoutingProfile>(() => {
-    if (!routing) return DEFAULT_PROFILE;
     const strategy: "whitelist" | "blacklist" | "custom" =
       routing.rule_strategy === "blacklist" || routing.rule_strategy === "custom" || routing.rule_strategy === "whitelist"
         ? routing.rule_strategy
@@ -305,11 +349,23 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   const isDirty = useMemo(() => !isRoutingProfileEqual(draft, baselineProfile), [draft, baselineProfile]);
   const isDefault = useMemo(() => isRoutingProfileEqual(draft, DEFAULT_PROFILE), [draft]);
 
+  // refreshAll returns new objects even when only node or rule-set status changed.
+  const previousBaseline = useRef<{ id: string; profile: RoutingProfile } | null>(null);
+  const submittedDraft = useRef<RoutingProfile | null>(null);
   useEffect(() => {
-    if (routing) {
+    const previous = previousBaseline.current;
+    previousBaseline.current = { id: activeProfileId, profile: baselineProfile };
+    const submitted = submittedDraft.current;
+    if (!saving) submittedDraft.current = null;
+    if (!previous || previous.id !== activeProfileId) {
       setDraft(baselineProfile);
+      setEditingFilter(null);
+    } else if (!isRoutingProfileEqual(previous.profile, baselineProfile)) {
+      setDraft((current) =>
+        current === submitted ? baselineProfile : mergeRoutingRefresh(current, submitted ?? previous.profile, baselineProfile),
+      );
     }
-  }, [routing, baselineProfile]);
+  }, [activeProfileId, baselineProfile, saving]);
 
   useLayer({
     open: presetsOpen && !isMobile,
@@ -450,6 +506,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   };
 
   const handleSave = async (): Promise<boolean> => {
+    if (saving || profileChanging || routingWritePending) return false;
     setSaving(true);
     try {
       const payload: RoutingProfile = {
@@ -485,6 +542,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
           hasEnabledPackageRule(prevRouting) !== hasEnabledPackageRule(payload));
 
       await api.saveRouting(payload);
+      submittedDraft.current = draft;
       await refreshAll();
 
       if (vpnLayerChanged && androidBridge.getVpnStatus()?.active) {
@@ -519,10 +577,16 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   useEffect(() => {
     registerUnsavedGuard("routing", {
       isDirty: () => isDirtyRef.current,
+      isBusy: () => saving || profileChanging || ruleModalOpen || qrModalOpen,
       save: () => handleSaveRef.current(),
+      discard: () => {
+        // Tab panes stay mounted, including their raw text input drafts.
+        setDraft(baselineProfile);
+        setEditingFilter(null);
+      },
     });
     return () => registerUnsavedGuard("routing", null);
-  }, [registerUnsavedGuard]);
+  }, [registerUnsavedGuard, baselineProfile, saving, profileChanging, ruleModalOpen, qrModalOpen]);
 
   const handleResetDefault = () => {
     setDraft(DEFAULT_PROFILE);
@@ -914,7 +978,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
   ];
 
   return (
-    <div className="flex flex-col md:flex-row md:items-start gap-4">
+    <div inert={profileChanging || routingWritePending} aria-busy={profileChanging || routingWritePending} className="flex flex-col md:flex-row md:items-start gap-4">
       <div className="flex-1 min-w-0 space-y-5">
       {/* Unified Sticky Top Bar (Desktop sticky; mobile flows normally so it never clips under mobile header) */}
       <div className="md:sticky md:top-0 md:z-20 rounded-[10px] border border-border bg-card/95 px-3 py-2.5 backdrop-blur space-y-2">
@@ -929,7 +993,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
             ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <ProfileSwitcher compact />
+            <ProfileSwitcher compact draftLocked={isDirty || saving || routingWritePending} onChanging={setProfileChanging} />
             <Button
               type="button"
               variant="outline"
@@ -952,7 +1016,7 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
             <Button
               type="button"
               size="sm"
-              disabled={!isDirty || saving}
+              disabled={!isDirty || saving || routingWritePending}
               onClick={() => void handleSave()}
               className="disabled:bg-muted disabled:text-muted-foreground disabled:border disabled:border-border disabled:opacity-100"
             >
@@ -1534,8 +1598,13 @@ export function RoutingView({ isActive = true }: { isActive?: boolean } = {}) {
                             autoCapitalize="none"
                             spellCheck={false}
                             placeholder=".lan, .ts.net, pool.ntp.org"
-                            value={(draft.fake_ip_filter || []).join(", ")}
-                            onChange={(e) => setDraft((prev) => ({ ...prev, fake_ip_filter: splitCSV(e.target.value) }))}
+                            value={editingFilter ?? (draft.fake_ip_filter || []).join(", ")}
+                            onChange={(e) => {
+                              const text = e.target.value;
+                              setEditingFilter(text);
+                              setDraft((prev) => ({ ...prev, fake_ip_filter: splitCSV(text) }));
+                            }}
+                            onBlur={() => setEditingFilter(null)}
                           />
                         </div>
                       </div>

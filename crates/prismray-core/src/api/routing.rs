@@ -60,6 +60,9 @@ pub struct RoutingProfileSummary {
     pub active: bool,
     pub mode: String,
     pub custom_rule_count: usize,
+    // Omit on read failure so consumers can decline unsafe bulk changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referenced_outbounds: Option<Vec<String>>,
     pub fake_ip: bool,
     pub kill_switch: bool,
     pub bypass_cn: bool,
@@ -71,6 +74,19 @@ pub struct ResolvedNodeIpEntry {
     pub ips: Vec<String>,
     pub seen_at: HashMap<String, Instant>,
     pub updated_at: Instant,
+}
+
+// Keep disabled rules too. Reactivating a saved profile must preserve its routes.
+fn profile_outbounds(profile: &RoutingProfile) -> Vec<String> {
+    let mut targets: Vec<_> = std::iter::once(profile.custom_final_outbound.as_str())
+        .chain(profile.custom_rules.iter().map(|r| r.outbound.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    targets
 }
 
 pub fn sanitize_ruleset_path(
@@ -576,13 +592,14 @@ impl ApiServer {
         let active_id = self.active_routing_profile_id();
         let mut out = Vec::with_capacity(metas.len());
         for m in metas {
-            let doc = self
-                .routing_profile_by_id(&m.id)
-                .unwrap_or_else(|_| RoutingProfile::default_profile());
+            let profile = self.routing_profile_by_id(&m.id);
+            let referenced_outbounds = profile.as_ref().ok().map(profile_outbounds);
+            let doc = profile.unwrap_or_else(|_| RoutingProfile::default_profile());
             out.push(RoutingProfileSummary {
                 active: m.id == active_id,
                 mode: doc.mode.clone(),
                 custom_rule_count: doc.custom_rules.len(),
+                referenced_outbounds,
                 fake_ip: doc.fake_ip,
                 kill_switch: doc.kill_switch_enabled(),
                 bypass_cn: doc.bypass_cn,
@@ -2043,4 +2060,54 @@ pub async fn handle_put_preferences(
         }
     }
     Ok(Json(p))
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn profile_summary_includes_inactive_rules_and_distinguishes_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::storage::Store::open(&dir.path().join("test.db")).unwrap());
+        let server = ApiServer::new(store, crate::appconfig::AppConfig::default());
+        let mut metas = server.list_profile_metas().unwrap();
+        metas.push(RoutingProfileMeta {
+            id: "other".into(),
+            name: "Other".into(),
+            ..Default::default()
+        });
+        server.save_profile_metas(&metas).unwrap();
+        let mut doc = RoutingProfile::default_profile();
+        doc.custom_rules = ["node-b", "node-b", "direct"]
+            .into_iter()
+            .map(|outbound| crate::ruleset::RoutingRule {
+                outbound: outbound.into(),
+                enabled: false,
+                ..Default::default()
+            })
+            .collect();
+        server.save_routing_profile_by_id("other", doc).unwrap();
+        let other = || {
+            server
+                .profile_summaries()
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|p| p.meta.id == "other")
+                .unwrap()
+        };
+        let inactive = other();
+        assert!(!inactive.active);
+        assert_eq!(inactive.referenced_outbounds.unwrap(), ["direct", "node-b"]);
+        server
+            .store
+            .save_routing_profile(&RoutingProfileRecord {
+                id: "other".into(),
+                document: serde_json::json!({"custom_rules": "invalid"}),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        assert!(other().referenced_outbounds.is_none());
+    }
 }
