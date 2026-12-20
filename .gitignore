@@ -121,3 +121,6 @@ __pycache__/
 *.keystore
 keystore.properties
 /Taildrop/
+
+/AGENTS.md
+/CLAUDE.md
