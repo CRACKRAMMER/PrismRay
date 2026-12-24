@@ -398,17 +398,22 @@ fn accept_loop_unix(
 
 #[cfg(unix)]
 fn recv_single_fd(sock_fd: i32) -> Option<i32> {
+    #[repr(C)]
+    union AlignedCmsgBuf {
+        _align: [libc::cmsghdr; 0],
+        bytes: [u8; 64],
+    }
     let mut data = [0u8; 16];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    let mut cmsg_buf = [0u8; 64];
+    let mut cmsg_buf = AlignedCmsgBuf { bytes: [0u8; 64] };
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = cmsg_buf.len() as _;
+    msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() } as *mut libc::c_void;
+    msg.msg_controllen = std::mem::size_of::<AlignedCmsgBuf>() as _;
 
     let tv = libc::timeval {
         tv_sec: 5,

@@ -382,13 +382,12 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
         let extra_dirs = desktop_core_search_dirs(app);
         let hmac_key = biometric_hmac_key_bytes(&state).to_vec();
 
-        if let Ok(appimage) = std::env::var("APPIMAGE") {
-            if !appimage.trim().is_empty() {
-                std::env::set_var("PRISMRAY_DESKTOP_EXECUTABLE", appimage);
-            }
-        } else if let Ok(current_exe) = std::env::current_exe() {
-            std::env::set_var("PRISMRAY_DESKTOP_EXECUTABLE", current_exe);
-        }
+        let desktop_executable = std::env::var("APPIMAGE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok());
 
         {
             let mut s = state.lock().unwrap();
@@ -408,6 +407,8 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
                 native_lib_dir: None,
                 extra_core_search_dirs: extra_dirs,
                 emit_stdout_ipc: false,
+                desktop_executable,
+                ..Default::default()
             };
             match desktop_runtime().block_on(start_embedded(opts)) {
                 Ok(StartOutcome::Running(handle)) => {

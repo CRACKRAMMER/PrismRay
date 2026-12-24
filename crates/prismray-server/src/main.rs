@@ -106,6 +106,7 @@ fn main() -> ExitCode {
             native_lib_dir: None,
             extra_core_search_dirs: Vec::new(),
             emit_stdout_ipc: mode == MODE_DESKTOP || mode == MODE_ANDROID,
+            ..Default::default()
         };
 
         let mut handle = match start_embedded(opts).await {

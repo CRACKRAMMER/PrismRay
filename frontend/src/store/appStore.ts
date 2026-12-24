@@ -1202,7 +1202,20 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   // Keep native desktop tray icon (5 states), tooltip, and interactive menu synchronized.
   const syncNativeTray = useCallback(() => {
-    if (!unlocked) return;
+    if (!unlocked) {
+      void updateNativeTray({
+        running: false,
+        tunEnabled: false,
+        systemProxyEnabled: false,
+        mode: "rule",
+        activeLabel: "",
+        locale,
+        tailscaleEnabled: false,
+        tailscaleState: "",
+        recentTargets: [],
+      });
+      return;
+    }
     const activeNode = nodes.find((n) => n.id === status?.active_node_id);
     const activeGroup = groups.find((g) => g.id === status?.active_group_id);
     const activeLabel = activeGroup
@@ -1275,6 +1288,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const trayActionHandlerRef = useRef<(action: string) => Promise<void>>(async () => {});
   trayActionHandlerRef.current = async (action: string) => {
+    if (!unlocked) return;
     try {
       if (action === "connect") {
         if (!isProxyRunning) await toggleConnect();
@@ -1522,6 +1536,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const trayTooltipBase = useMemo(() => {
     const isEn = locale === "en-US";
+    if (!unlocked) return isEn ? "PrismRay · Locked" : "PrismRay · 已锁定";
     if (!isProxyRunning) return isEn ? "PrismRay · Disconnected" : "PrismRay · 已断开";
     const channels: string[] = [];
     if (isTunActive) channels.push("TUN");
@@ -1538,7 +1553,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
           ? "Connected"
           : "已连接";
     return `PrismRay · ${channels.join(" + ")} · ${target}`;
-  }, [isProxyRunning, isTunActive, systemProxyEnabled, tailscaleEnabled, groups, nodes, status, locale]);
+  }, [unlocked, isProxyRunning, isTunActive, systemProxyEnabled, tailscaleEnabled, groups, nodes, status, locale]);
 
   return React.createElement(
     AppStoreContext.Provider,

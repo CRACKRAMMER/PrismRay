@@ -698,6 +698,7 @@ pub async fn handle_put_settings(
         ));
     };
 
+    let _op = s.op_mu.lock().await;
     let prev_disk_raw = std::fs::read(&settings_path).ok();
     cfg.save(&settings_path)
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -722,7 +723,6 @@ pub async fn handle_put_settings(
 
         if !ports_or_server_changed && bind_or_iface_changed {
             restart_required = false;
-            let _op = s.op_mu.lock().await;
             let (prev_ml, prev_di) = {
                 let mut g = s.cfg_mu.write().unwrap();
                 let p_ml = g.config.sing_box.mixed_listen.clone();
@@ -1822,19 +1822,21 @@ pub async fn lookup_proxy_bypass_host(local_dns: &str, host: &str, allow_lan: bo
         } else {
             raw.to_string()
         };
-        if let Ok(client) = safe_http_client_with_policy(Duration::from_secs(3), allow_lan) {
-            let mut out = Vec::new();
-            for qt in [1u16, 28u16] {
-                if let Ok(ips) = query_doh_with_type(&client, &endpoint, host, qt).await {
-                    for s in ips {
-                        if let Ok(a) = s.parse::<IpAddr>() {
-                            out.push(a);
+        if super::ssrf::validate_fetch_target_url_sync(&endpoint, allow_lan).is_ok() {
+            if let Ok(client) = safe_http_client_with_policy(Duration::from_secs(3), allow_lan) {
+                let mut out = Vec::new();
+                for qt in [1u16, 28u16] {
+                    if let Ok(ips) = query_doh_with_type(&client, &endpoint, host, qt).await {
+                        for s in ips {
+                            if let Ok(a) = s.parse::<IpAddr>() {
+                                out.push(a);
+                            }
                         }
                     }
                 }
-            }
-            if !out.is_empty() {
-                return out;
+                if !out.is_empty() {
+                    return out;
+                }
             }
         }
     } else if low.starts_with("tls://") {
@@ -1866,7 +1868,7 @@ pub async fn lookup_proxy_bypass_host(local_dns: &str, host: &str, allow_lan: bo
                     .map(|ip| SocketAddr::new(ip, 53))
             });
             if let Some(addr) = sa {
-                if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+                if !is_blocked_ssrf_ip_with_policy(addr.ip(), allow_lan) {
                     let mut out = Vec::new();
                     for qt in [1u16, 28u16] {
                         if let Ok(ips) = query_udp_dns_server(addr, host, qt).await {

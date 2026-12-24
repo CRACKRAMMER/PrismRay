@@ -404,8 +404,14 @@ if [[ "$NO_RESTART" -eq 0 ]]; then
     if [ -x /etc/init.d/prismray ]; then
       /etc/init.d/prismray stop >/dev/null 2>&1 || true
       i=0
-      while [ \$i -lt 10 ]; do
-        pgrep -f '${INSTALL_DIR}/prismray-server' >/dev/null 2>&1 || break
+      while [ \$i -lt 18 ]; do
+        if command -v pidof >/dev/null 2>&1; then
+          pidof prismray-server >/dev/null 2>&1 || break
+        elif command -v pgrep >/dev/null 2>&1; then
+          pgrep -f '${INSTALL_DIR}/prismray-server' >/dev/null 2>&1 || break
+        else
+          break
+        fi
         sleep 1
         i=\$((i + 1))
       done

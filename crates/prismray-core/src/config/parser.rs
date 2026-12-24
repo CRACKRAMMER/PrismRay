@@ -218,14 +218,23 @@ fn percent_decode_lossy(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode_userinfo(raw: &str) -> String {
     let mut bytes = Vec::with_capacity(raw.len());
     let b = raw.as_bytes();
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
-                bytes.push(v);
+            if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
+                bytes.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -349,7 +358,10 @@ fn parse_url_node(uri: &str, protocol: Protocol) -> Result<Node, String> {
 }
 
 pub fn parse_shadowsocks_uri(uri: &str) -> Result<Node, String> {
-    let mut part = if uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("ss://") {
+    let mut part = if uri
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ss://"))
+    {
         uri[5..].to_string()
     } else {
         uri.to_string()
@@ -401,7 +413,10 @@ pub fn parse_shadowsocks_uri(uri: &str) -> Result<Node, String> {
 }
 
 pub fn parse_hysteria2_uri(uri: &str) -> Result<Node, String> {
-    let normalized = if uri.len() >= 6 && uri[..6].eq_ignore_ascii_case("hy2://") {
+    let normalized = if uri
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("hy2://"))
+    {
         format!("hysteria2://{}", &uri[6..])
     } else {
         uri.to_string()
@@ -590,13 +605,20 @@ pub fn parse_wireguard_uri(uri: &str) -> Result<Node, String> {
 }
 
 pub fn parse_naive_uri(uri: &str) -> Result<Node, String> {
-    let lower = uri.to_ascii_lowercase();
-    let quic = lower.starts_with("naive+quic://");
-    let trimmed = if quic {
-        format!("https://{}", &uri["naive+quic://".len()..])
+    let (quic, rest) = if uri
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("naive+quic://"))
+    {
+        (true, &uri[13..])
+    } else if uri
+        .get(..14)
+        .is_some_and(|p| p.eq_ignore_ascii_case("naive+https://"))
+    {
+        (false, &uri[14..])
     } else {
-        format!("https://{}", &uri["naive+https://".len()..])
+        return Err("invalid NaiveProxy URI".to_string());
     };
+    let trimmed = format!("https://{rest}");
     let u = Url::parse(&trimmed).map_err(|_| "invalid NaiveProxy URI".to_string())?;
     let addr = hostname_clean(&u);
     let port = u.port().unwrap_or(443) as i32;

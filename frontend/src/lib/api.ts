@@ -140,6 +140,7 @@ export interface GroupConfig {
   failover_trigger?: "high_latency_or_unavailable" | "unavailable_only" | "";
   high_latency_ms?: number;
   load_balance_shards?: number;
+  load_balance_mode?: "random" | "round_robin" | "domain_hash" | "";
   detour_id?: string;
   tolerance_ms?: number;
   interval?: string;
@@ -557,6 +558,7 @@ export interface RuntimeCapabilities {
   router_tproxy?: FeatureCapability;
   single_core_mode?: boolean;
   openwrt?: boolean;
+  native_load_balance?: boolean;
   singbox_tags?: string[];
 }
 
@@ -759,8 +761,15 @@ export async function enrollAndroidBiometricKey(kekBase64: string, reason: strin
     throw new Error("Android hardware biometric enrollment is unavailable");
   }
   return new Promise<void>((resolve, reject) => {
-    const onResult = (ev: Event) => {
+    let settled = false;
+    const cleanup = () => {
       window.removeEventListener("prismray-biometric-enroll-result", onResult);
+      window.clearTimeout(timer);
+    };
+    const onResult = (ev: Event) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       const detail = (ev as CustomEvent<{ success?: boolean; error?: string }>).detail;
       if (detail?.success) {
         resolve();
@@ -768,10 +777,17 @@ export async function enrollAndroidBiometricKey(kekBase64: string, reason: strin
         reject(new Error(detail?.error || "Hardware biometric enrollment cancelled"));
       }
     };
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Hardware biometric enrollment timed out"));
+    }, 120_000);
     window.addEventListener("prismray-biometric-enroll-result", onResult, { once: true });
     const launched = window.PrismRayAndroid?.enrollBiometricKey?.(kekBase64, reason);
     if (!launched) {
-      window.removeEventListener("prismray-biometric-enroll-result", onResult);
+      settled = true;
+      cleanup();
       reject(new Error("Failed to launch Android BiometricPrompt enrollment"));
     }
   });
@@ -788,8 +804,15 @@ export function clearAndroidBiometricKey(): void {
 export async function authenticateBiometric(reason: string, challenge?: string): Promise<BiometricAuthResult> {
   if (isAndroidClient() && typeof window.PrismRayAndroid?.authenticateBiometric === "function") {
     return new Promise<BiometricAuthResult>((resolve, reject) => {
-      const onResult = (ev: Event) => {
+      let settled = false;
+      const cleanup = () => {
         window.removeEventListener("prismray-biometric-result", onResult);
+        window.clearTimeout(timer);
+      };
+      const onResult = (ev: Event) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         const detail = (ev as CustomEvent<{ success?: boolean; error?: string; biometric_kek?: string }>).detail;
         if (detail?.success && detail.biometric_kek) {
           resolve({ biometric_kek: detail.biometric_kek });
@@ -797,10 +820,17 @@ export async function authenticateBiometric(reason: string, challenge?: string):
           reject(new Error(detail?.error || "Biometric authentication cancelled"));
         }
       };
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("Biometric authentication timed out"));
+      }, 120_000);
       window.addEventListener("prismray-biometric-result", onResult, { once: true });
       const launched = window.PrismRayAndroid?.authenticateBiometric?.(reason);
       if (!launched) {
-        window.removeEventListener("prismray-biometric-result", onResult);
+        settled = true;
+        cleanup();
         reject(new Error("Failed to launch Android BiometricPrompt"));
       }
     });
@@ -1069,6 +1099,9 @@ export function subscribeStream(
     socket.onclose = (ev) => {
       if (ev.code === 1008 || ev.code === 4401 || ev.code === 4423) {
         stopped = true;
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+        }
         return;
       }
       if (!stopped) {

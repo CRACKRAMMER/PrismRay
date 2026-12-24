@@ -13,14 +13,14 @@ use tokio::sync::Semaphore;
 
 use crate::config::models::Node;
 use crate::orchestrator::ProbeResult;
-use crate::singbox::compiler::effective_load_balance_shards;
+use crate::singbox::compiler::{effective_load_balance_shards, group_uses_native_load_balance};
 use crate::singbox::outbounds::{
     group_auto_tag, group_scoped_node_tag, group_tag, node_tag, validate_all_detours,
     validate_group_interval,
 };
 use crate::storage::{
-    canonical_failover_trigger, canonical_group_strategy, Group, StorageError,
-    DEFAULT_LOAD_BALANCE_SHARDS, MAX_LOAD_BALANCE_SHARDS_LIMIT,
+    canonical_failover_trigger, canonical_group_strategy, canonical_load_balance_mode, Group,
+    StorageError, DEFAULT_LOAD_BALANCE_SHARDS, MAX_LOAD_BALANCE_SHARDS_LIMIT,
 };
 
 use super::recovery::{
@@ -175,6 +175,11 @@ fn validate_and_normalize_group_fields(group: &mut Group) -> Result<(), String> 
         return Err("高延迟阈值需为 0（继承全局）或 100~10000 毫秒".into());
     }
     if strat == "loadbalance" {
+        let raw_mode = group.load_balance_mode.trim().to_string();
+        group.load_balance_mode = canonical_load_balance_mode(&raw_mode).to_string();
+        if !raw_mode.is_empty() && group.load_balance_mode.is_empty() {
+            return Err("无效的负载均衡模式，仅支持 random、round_robin 或 domain_hash".into());
+        }
         if group.load_balance_shards < 0
             || group.load_balance_shards > MAX_LOAD_BALANCE_SHARDS_LIMIT
         {
@@ -186,6 +191,7 @@ fn validate_and_normalize_group_fields(group: &mut Group) -> Result<(), String> 
         group.manual_pin = false;
     } else {
         group.load_balance_shards = 0;
+        group.load_balance_mode.clear();
         if group.selected_node_id.trim().is_empty() {
             group.manual_pin = false;
         }
@@ -351,15 +357,33 @@ impl ApiServer {
                 if healthy.len() > limit {
                     healthy.truncate(limit);
                 }
-                healthy
+                if healthy.len() <= 1 {
+                    Vec::new()
+                } else {
+                    healthy
+                }
             };
+            let orch = self.ensure_orchestrator();
             let prev_lb_shards = if canonical_group_strategy(&target.strategy) == "loadbalance" {
                 compute_lb_shards(&target.node_ids, &target)
             } else {
                 Vec::new()
             };
+            // Snapshot the actually compiled live LB shard node IDs from Orchestrator so
+            // pre-probe DB latency updates (e.g., from handle_outbound_failure_event) never
+            // mask dead-shard eviction (LB-1).
+            let live_lb_shards: Vec<String> =
+                if canonical_group_strategy(&target.strategy) == "loadbalance" {
+                    orch.live_lb_shard_targets(&target.id)
+                        .iter()
+                        .map(|t| super::recovery::base_node_id_from_tag(t))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let initial_selected_node_id = target.selected_node_id.clone();
+            let initial_manual_pin = target.manual_pin;
 
-            let orch = self.ensure_orchestrator();
             let all_nodes = self.store.list_nodes();
             let group_hops = detour_chain_hops_for_group(&target, &all_nodes, &groups);
             let probe_timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, group_hops);
@@ -620,6 +644,42 @@ impl ApiServer {
                 }
             }
 
+            // CAS merge against latest persisted group so concurrent manual edits
+            // (renaming, manual node selection, strategy tweaks) are never overwritten.
+            let mut user_changed_selection = false;
+            if let Ok(latest_groups) = self.store.list_groups() {
+                if let Some(latest) = latest_groups.into_iter().find(|g| g.id == target.id) {
+                    let mut merged = latest.clone();
+                    // Preserve any newly added members while applying our probe ordering
+                    let mut final_order = Vec::with_capacity(latest.node_ids.len());
+                    let latest_set: HashSet<&str> =
+                        latest.node_ids.iter().map(String::as_str).collect();
+                    for id in &target.node_ids {
+                        if latest_set.contains(id.as_str()) {
+                            final_order.push(id.clone());
+                        }
+                    }
+                    for id in &latest.node_ids {
+                        if !final_order.contains(id) {
+                            final_order.push(id.clone());
+                        }
+                    }
+                    merged.node_ids = final_order;
+                    if !force_switch
+                        && (latest.selected_node_id != initial_selected_node_id
+                            || latest.manual_pin != initial_manual_pin)
+                    {
+                        user_changed_selection = true;
+                        switched = false;
+                        reverted_to_auto = false;
+                        speed_selected = false;
+                    } else {
+                        merged.selected_node_id = target.selected_node_id.clone();
+                        merged.manual_pin = target.manual_pin;
+                    }
+                    target = merged;
+                }
+            }
             self.store
                 .save_group(target.clone())
                 .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -627,8 +687,9 @@ impl ApiServer {
             if orch.status().running {
                 {
                     let _op = self.op_mu.lock().await;
-                    if (strat == "selector"
-                        || ((strat == "urltest" || strat == "failover") && speed_selected))
+                    if !user_changed_selection
+                        && (strat == "selector"
+                            || ((strat == "urltest" || strat == "failover") && speed_selected))
                         && !target.selected_node_id.is_empty()
                     {
                         let mut member_tag = node_tag(&target.selected_node_id);
@@ -641,21 +702,31 @@ impl ApiServer {
                             }
                         }
                         let _ = orch.hot_switch(&group_tag(&target.id), &member_tag).await;
-                    } else if (strat == "urltest" || strat == "failover") && reverted_to_auto {
+                    } else if !user_changed_selection
+                        && (strat == "urltest" || strat == "failover")
+                        && reverted_to_auto
+                    {
                         let _ = orch
                             .hot_switch(&group_tag(&target.id), &group_auto_tag(&target.id))
                             .await;
                     } else if strat == "loadbalance" {
-                        let new_lb_shards = compute_lb_shards(&target.node_ids, &target);
-                        if new_lb_shards != prev_lb_shards {
-                            let rs = self.runtime_state();
-                            let _ = self
-                                .reconcile_runtime(
-                                    &rs.active_node_id,
-                                    &rs.active_group_id,
-                                    rs.tun_enabled,
-                                )
-                                .await;
+                        let native_lb = group_uses_native_load_balance(
+                            &target,
+                            super::capabilities::detect_core_meta(&self.singbox_binary())
+                                .has_load_balance,
+                        );
+                        if !native_lb {
+                            let new_lb_shards = compute_lb_shards(&target.node_ids, &target);
+                            if new_lb_shards != prev_lb_shards || new_lb_shards != live_lb_shards {
+                                let rs = self.runtime_state();
+                                let _ = self
+                                    .reconcile_runtime(
+                                        &rs.active_node_id,
+                                        &rs.active_group_id,
+                                        rs.tun_enabled,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }

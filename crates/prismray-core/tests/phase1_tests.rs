@@ -293,7 +293,7 @@ fn ruleset_presets_migration_and_simulator() {
         vec!["https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/gfw.srs"]
     );
     assert_eq!(builtin_rule_sets(None).len(), 5);
-    assert_eq!(default_common_custom_rules().len(), 9);
+    assert_eq!(default_common_custom_rules().len(), 11);
 
     let mut ts = TailscaleConfig::default_config();
     ts.extra_domains = vec!["corp.internal".into()];

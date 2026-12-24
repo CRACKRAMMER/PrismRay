@@ -711,6 +711,7 @@ pub async fn handle_tailscale_exit_node(
     } else if stable_id.is_empty() {
         cfg.exit_node.clear();
     }
+    cfg.validate().map_err(ApiError::bad_request)?;
     let next_exit = cfg.exit_node.trim().to_string();
     let mut to_save = cfg.clone();
     to_save.auth_key.clear();

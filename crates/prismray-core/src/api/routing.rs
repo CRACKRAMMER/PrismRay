@@ -22,9 +22,12 @@ use crate::ruleset::{
     simulate_with_bypass_targets, ProxyNodeBypassTarget, RoutingProfile, RuleSetSpec,
     SimulationInput, SimulationResult,
 };
-use crate::singbox::compiler::effective_load_balance_shards;
-use crate::singbox::route::domain_hash_shard_index;
-use crate::storage::{canonical_group_strategy, RoutingProfileRecord, RuleSetRecord, StorageError};
+use crate::singbox::compiler::{effective_load_balance_shards, group_uses_native_load_balance};
+use crate::singbox::route::{domain_hash_shard_index, is_load_balance_affinity_domain};
+use crate::storage::{
+    canonical_group_strategy, canonical_load_balance_mode, RoutingProfileRecord, RuleSetRecord,
+    StorageError,
+};
 use crate::xray::preferences::Preferences;
 
 use super::ssrf::{is_ssrf_error_msg, validate_fetch_target_url_with_options};
@@ -1372,19 +1375,21 @@ pub async fn handle_put_routing(
             s.resync_transparent_firewall_on_routing_change().await;
         }
     }
+    if saved.effective_outage_policy() != "kill_switch" || saved.mode == "direct" {
+        let (tripped, _, intended) = s.kill_switch_snapshot();
+        if tripped {
+            let orch = s.ensure_orchestrator();
+            if !intended.is_empty() {
+                let _ = orch.hot_switch("proxy", &intended).await;
+            }
+            orch.restore_all_lb_shards().await;
+            s.clear_kill_switch();
+        }
+    }
     drop(_op_guard);
 
     if saved.mode == "rule" && saved.effective_rule_strategy() == "blacklist" {
         s.sync_missing_ruleset_by_tag_async(saved.effective_blacklist_ruleset_tag());
-    }
-    if saved.effective_outage_policy() != "kill_switch" || saved.mode == "direct" {
-        let (tripped, _, intended) = s.kill_switch_snapshot();
-        if tripped {
-            if !intended.is_empty() {
-                let _ = s.ensure_orchestrator().hot_switch("proxy", &intended).await;
-            }
-            s.clear_kill_switch();
-        }
     }
     Ok(Json(saved))
 }
@@ -1520,9 +1525,25 @@ pub async fn handle_routing_simulate(
                     if healthy.is_empty() {
                         healthy = g.node_ids.clone();
                     }
+                    if group_uses_native_load_balance(
+                        &g,
+                        super::capabilities::detect_core_meta(&s.singbox_binary()).has_load_balance,
+                    ) {
+                        let mode_name = canonical_load_balance_mode(&g.load_balance_mode);
+                        res.matched_rule = format!(
+                            "{} -> load-balance ({mode_name}, {} nodes)",
+                            res.matched_rule,
+                            healthy.len()
+                        );
+                        break;
+                    }
                     let limit = effective_load_balance_shards(&g) as usize;
                     if healthy.len() > limit {
                         healthy.truncate(limit);
+                    }
+                    if is_load_balance_affinity_domain(&input.domain) {
+                        res.matched_rule = format!("{} -> affinity ({})", res.matched_rule, g.name);
+                        break;
                     }
                     let idx = domain_hash_shard_index(&input.domain, healthy.len());
                     if idx >= 0 && (idx as usize) < healthy.len() {
@@ -2027,6 +2048,7 @@ pub async fn handle_put_preferences(
     Json(p): Json<Preferences>,
 ) -> Result<Json<Preferences>, ApiError> {
     p.validate().map_err(ApiError::bad_request)?;
+    let _op_guard = s.op_mu.lock().await;
     let old_prefs = s.preferences().ok();
     let old_profile = s
         .routing_profile()
@@ -2042,7 +2064,6 @@ pub async fn handle_put_preferences(
         return Err(ApiError::internal(e));
     }
 
-    let _op_guard = s.op_mu.lock().await;
     if s.ensure_orchestrator().status().running {
         let rs = s.runtime_state();
         if let Err(apply_err) = s

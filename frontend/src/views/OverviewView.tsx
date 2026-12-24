@@ -651,14 +651,27 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     {isLoadBalanceGroup(activeGroup.strategy) ? (
                       <span className="inline-flex items-center text-xs text-muted-foreground">
                         →{" "}
-                        {tr("overview.lbShardsSummary", {
-                          count: Math.min(
-                            activeGroup.load_balance_shards && activeGroup.load_balance_shards > 0
-                              ? activeGroup.load_balance_shards
-                              : 4,
-                            activeGroup.node_ids.length,
-                          ),
-                        })}
+                        {(() => {
+                          const healthyCount = activeGroup.node_ids.filter((id) => {
+                            const nd = nodes.find((item) => item.id === id);
+                            return nd && (nd.latency ?? 0) >= 0;
+                          }).length;
+                          const effCount = healthyCount > 0 ? healthyCount : activeGroup.node_ids.length;
+                          if (activeGroup.load_balance_mode === "random") {
+                            return tr("overview.lbRandomSummary", { count: effCount });
+                          }
+                          if (activeGroup.load_balance_mode === "round_robin") {
+                            return tr("overview.lbRoundRobinSummary", { count: effCount });
+                          }
+                          return tr("overview.lbShardsSummary", {
+                            count: Math.min(
+                              activeGroup.load_balance_shards && activeGroup.load_balance_shards > 0
+                                ? activeGroup.load_balance_shards
+                                : 4,
+                              effCount,
+                            ),
+                          });
+                        })()}
                       </span>
                     ) : status?.active_resolved_node_name || resolvedGroupMember ? (
                       <span className="inline-flex items-center text-xs text-muted-foreground">

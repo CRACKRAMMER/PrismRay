@@ -120,14 +120,35 @@ impl ApiServer {
         }));
         let weak_exit = Arc::downgrade(self);
         orch.set_unexpected_exit_handler(Arc::new(move |core| {
-            if core == "sing-box" {
-                if let Some(server) = weak_exit.upgrade() {
+            if let Some(server) = weak_exit.upgrade() {
+                if core == "sing-box" {
                     tokio::spawn(async move {
                         let _op = server.op_mu.lock().await;
                         if !server.shutting_down() && !server.ensure_orchestrator().status().running
                         {
                             server.detach_proxy_routes(true).await;
                             server.cleanup_stale_tun_routes();
+                        }
+                    });
+                } else if core == "xray" {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let _op = server.op_mu.lock().await;
+                        let st = server.ensure_orchestrator().status();
+                        if !server.shutting_down() && st.running && !st.xray_running {
+                            let rs = server.runtime_state();
+                            server.ensure_orchestrator().append_log(
+                                "xray",
+                                "warn",
+                                "Xray 协处理器意外退出，正在自动重建运行拓扑恢复节点",
+                            );
+                            let _ = server
+                                .reconcile_runtime(
+                                    &rs.active_node_id,
+                                    &rs.active_group_id,
+                                    rs.tun_enabled,
+                                )
+                                .await;
                         }
                     });
                 }
@@ -608,6 +629,10 @@ impl ApiServer {
             system_tailscale: sys_ts,
             system_zerotier: sys_zt,
             tun_exclude_interfaces: tun_exclude_ifaces,
+            supports_native_load_balance: super::capabilities::detect_core_meta(
+                &self.singbox_binary(),
+            )
+            .has_load_balance,
         };
 
         let was_running = orch.status().running;
@@ -1246,11 +1271,14 @@ pub async fn handle_compiled_config(
         xray_bridge_ports,
         include_naive: cronet_available(&s.singbox_binary()),
         high_latency_ms: hs.high_latency_ms,
+        health_priority_rule: hs.priority_rule,
         probe_url: hs.url,
         connect_timeout_seconds: hs.connect_timeout_seconds,
         resolved_node_ips,
         tailscale: ts_cfg_opt,
         tailscale_state_dir: ts_state_dir,
+        supports_native_load_balance: super::capabilities::detect_core_meta(&s.singbox_binary())
+            .has_load_balance,
         ..Default::default()
     })
     .map_err(ApiError::bad_request)?;

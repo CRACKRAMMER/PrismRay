@@ -638,8 +638,10 @@ class MainActivity : TauriActivity() {
             }
             val subtitle = reason?.takeIf { it.isNotBlank() } ?: "Confirm biometrics to protect PrismRay key"
             runOnUiThread {
+                var stagedAlias: String? = null
                 try {
-                    val cipher = AndroidBiometricCrypto.prepareEncryptCipher()
+                    val (alias, cipher) = AndroidBiometricCrypto.prepareStagedEncryptCipher()
+                    stagedAlias = alias
                     val executor = ContextCompat.getMainExecutor(this@MainActivity)
                     val prompt = BiometricPrompt(
                         this@MainActivity,
@@ -649,16 +651,21 @@ class MainActivity : TauriActivity() {
                                 try {
                                     val authCipher = result.cryptoObject?.cipher
                                         ?: throw IllegalStateException("Missing authenticated keystore cipher")
-                                    AndroidBiometricCrypto.persistEncryptedKek(this@MainActivity, authCipher, kek)
+                                    AndroidBiometricCrypto.commitStagedEncryptedKek(
+                                        this@MainActivity,
+                                        alias,
+                                        authCipher,
+                                        kek
+                                    )
                                     dispatchBiometricEnrollResult(true)
                                 } catch (err: Throwable) {
-                                    AndroidBiometricCrypto.clear(this@MainActivity)
+                                    AndroidBiometricCrypto.discardStagedKey(alias)
                                     dispatchBiometricEnrollResult(false, err.message ?: err.javaClass.simpleName)
                                 }
                             }
 
                             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                                AndroidBiometricCrypto.clear(this@MainActivity)
+                                AndroidBiometricCrypto.discardStagedKey(alias)
                                 dispatchBiometricEnrollResult(false, errString.toString())
                             }
 
@@ -675,7 +682,7 @@ class MainActivity : TauriActivity() {
                         .build()
                     prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
                 } catch (err: Throwable) {
-                    AndroidBiometricCrypto.clear(this@MainActivity)
+                    stagedAlias?.let { AndroidBiometricCrypto.discardStagedKey(it) }
                     dispatchBiometricEnrollResult(false, err.message ?: err.javaClass.simpleName)
                 }
             }
@@ -1007,13 +1014,16 @@ class MainActivity : TauriActivity() {
             }
         }
 
-        private fun isAllowedApkHost(host: String?): Boolean {
-            val h = host?.trim()?.lowercase()?.trimEnd('.') ?: return false
-            return h == "github.com" ||
-                h == "objects.githubusercontent.com" ||
+        private fun isAllowedApkUri(uri: Uri?): Boolean {
+            if (uri == null || uri.scheme?.lowercase() != "https") return false
+            val h = uri.host?.trim()?.lowercase()?.trimEnd('.') ?: return false
+            if (h == "github.com") {
+                val p = uri.path.orEmpty()
+                return p.startsWith("/CRACKRAMMER/PrismRay/releases/download/") && !p.contains("..")
+            }
+            return h == "objects.githubusercontent.com" ||
                 h == "release-assets.githubusercontent.com" ||
-                h == "github-releases.githubusercontent.com" ||
-                h.endsWith(".githubusercontent.com")
+                h == "github-releases.githubusercontent.com"
         }
 
         private fun isValidSha256Hex(sha: String): Boolean {
@@ -1028,8 +1038,8 @@ class MainActivity : TauriActivity() {
             } catch (_: Throwable) {
                 return false
             }
-            if (parsed.scheme?.lowercase() != "https" || !isAllowedApkHost(parsed.host)) {
-                dispatchApkUpdateEvent("error", 0, "Only HTTPS GitHub Releases APK downloads are permitted")
+            if (!isAllowedApkUri(parsed)) {
+                dispatchApkUpdateEvent("error", 0, "Only HTTPS PrismRay GitHub Releases APK downloads are permitted")
                 return false
             }
             val normalizedSha = expectedSha256?.trim()?.lowercase().orEmpty()
@@ -1049,7 +1059,8 @@ class MainActivity : TauriActivity() {
                     val targetFile = File(updatesDir, "prismray-update.apk")
                     if (tmpFile.exists()) tmpFile.delete()
 
-                    // Follow up to 5 HTTPS redirects restricted to GitHub release asset hosts.
+                    // Follow up to 5 HTTPS redirects restricted to PrismRay release / GitHub release CDN hosts.
+                    val maxApkBytes = 256L * 1024L * 1024L
                     var currentUrl = cleanUrl
                     var redirects = 0
                     while (true) {
@@ -1067,11 +1078,12 @@ class MainActivity : TauriActivity() {
                             if (loc.isEmpty() || ++redirects > 5) {
                                 throw IllegalStateException("Too many redirects downloading APK")
                             }
-                            val nextUri = Uri.parse(loc)
-                            if (nextUri.scheme?.lowercase() != "https" || !isAllowedApkHost(nextUri.host)) {
+                            val resolvedUrl = URL(URL(currentUrl), loc).toString()
+                            val nextUri = Uri.parse(resolvedUrl)
+                            if (!isAllowedApkUri(nextUri)) {
                                 throw SecurityException("Redirect to untrusted host blocked: ${nextUri.host}")
                             }
-                            currentUrl = loc
+                            currentUrl = resolvedUrl
                             continue
                         }
                         if (code !in 200..299) {
@@ -1083,6 +1095,9 @@ class MainActivity : TauriActivity() {
                     }
 
                     val totalBytes = conn!!.contentLengthLong
+                    if (totalBytes > maxApkBytes) {
+                        throw IllegalStateException("APK exceeds maximum permitted size (256 MiB)")
+                    }
                     val digest = MessageDigest.getInstance("SHA-256")
                     var downloadedBytes = 0L
                     var lastPct = -1
@@ -1092,9 +1107,12 @@ class MainActivity : TauriActivity() {
                             while (true) {
                                 val n = input.read(buf)
                                 if (n <= 0) break
+                                downloadedBytes += n
+                                if (downloadedBytes > maxApkBytes) {
+                                    throw IllegalStateException("APK download exceeded maximum permitted size (256 MiB)")
+                                }
                                 output.write(buf, 0, n)
                                 digest.update(buf, 0, n)
-                                downloadedBytes += n
                                 val pct = if (totalBytes > 0) {
                                     ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
                                 } else {
@@ -1113,6 +1131,11 @@ class MainActivity : TauriActivity() {
                     if (actualSha != normalizedSha) {
                         tmpFile.delete()
                         throw SecurityException("APK SHA-256 mismatch (expected $normalizedSha, got $actualSha)")
+                    }
+                    val archiveInfo = packageManager.getPackageArchiveInfo(tmpFile.absolutePath, 0)
+                    if (archiveInfo == null || archiveInfo.packageName != packageName) {
+                        tmpFile.delete()
+                        throw SecurityException("APK package mismatch (expected $packageName, got ${archiveInfo?.packageName})")
                     }
                     if (targetFile.exists()) targetFile.delete()
                     if (!tmpFile.renameTo(targetFile)) {

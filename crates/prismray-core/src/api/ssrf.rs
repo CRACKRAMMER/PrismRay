@@ -171,7 +171,11 @@ pub fn is_blocked_ssrf_host(host: &str, allow_private_lan: bool) -> bool {
     if h.is_empty() {
         return true;
     }
-    if h == "localhost" || h.ends_with(".localhost") {
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "localhost.localdomain"
+        || h.ends_with(".localhost.localdomain")
+    {
         return !allow_loopback_for_test();
     }
     if h == "metadata.google.internal"
@@ -390,12 +394,16 @@ pub async fn read_response_limited(
 
 #[derive(Deserialize)]
 struct DohJsonResp {
+    #[serde(rename = "Status", default)]
+    status: u16,
     #[serde(rename = "Answer", default)]
     answer: Vec<DohJsonAnswer>,
 }
 
 #[derive(Deserialize)]
 struct DohJsonAnswer {
+    #[serde(rename = "type", default)]
+    rr_type: u16,
     #[serde(default)]
     data: String,
 }
@@ -420,6 +428,8 @@ pub async fn verify_proxied_hostname_public(
         return Ok(());
     }
     let mut verified_count = 0usize;
+    let mut noerror_count = 0usize;
+    let mut resolved_ip_count = 0usize;
     let mut last_err = String::new();
     for rr_type in ["A", "AAAA"] {
         let encoded_host =
@@ -472,20 +482,40 @@ pub async fn verify_proxied_hostname_public(
             }
         };
         verified_count += 1;
+        if parsed.status == 0 {
+            noerror_count += 1;
+        } else {
+            last_err = format!("DoH status {}", parsed.status);
+        }
         for ans in parsed.answer {
-            if let Ok(addr) = ans.data.trim().parse::<IpAddr>() {
+            let data = ans.data.trim();
+            if ans.rr_type == 5 {
+                let target = data.trim_end_matches('.');
+                if is_blocked_ssrf_host(target, allow_private_lan) {
+                    return Err(SsrfError(format!(
+                        "proxied DNS CNAME target {target} is blocked for host {host}"
+                    )));
+                }
+                continue;
+            }
+            if let Ok(addr) = data.parse::<IpAddr>() {
                 if is_blocked_ssrf_ip_with_policy(addr, allow_private_lan) {
                     return Err(SsrfError(format!(
                         "proxied DNS resolved blocked address {} for host {host}",
                         unmap_ip(addr)
                     )));
                 }
+                resolved_ip_count += 1;
             }
         }
     }
-    if verified_count < 2 {
+    if verified_count < 2 || noerror_count == 0 || resolved_ip_count == 0 {
         if last_err.is_empty() {
-            last_err = "incomplete DoH A/AAAA verification".into();
+            last_err = if resolved_ip_count == 0 {
+                "DoH returned no routable public A/AAAA records".into()
+            } else {
+                "incomplete DoH A/AAAA verification".into()
+            };
         }
         return Err(SsrfError(format!(
             "proxied DNS verification failed for {host}: {last_err}"

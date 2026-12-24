@@ -11,7 +11,7 @@ use crate::ruleset::{RoutingProfile, RuleSetSpec, TailscaleConfig, TAILSCALE_END
 use crate::singbox::dns::build_dns;
 use crate::singbox::inbounds::{build_inbounds, build_rule_sets};
 use crate::singbox::outbounds::{
-    build_direct_outbound, build_secondary_direct_outbounds, compile_outbound,
+    build_direct_outbound, build_secondary_direct_outbounds, compile_outbound_with_tls_timeout,
     compile_wireguard_endpoint, group_auto_tag, group_tag, lb_shard_selector_tag, node_tag,
     normalize_group_timing, validate_detour_target, validate_group_detour_target,
     BLOCK_OUTBOUND_TAG,
@@ -22,8 +22,8 @@ use crate::singbox::system_mesh::{
     SystemTailscaleInfo, SystemZeroTierInfo,
 };
 use crate::storage::{
-    canonical_failover_trigger, canonical_group_strategy, effective_group_load_balance_shards,
-    Group,
+    canonical_failover_trigger, canonical_group_strategy, canonical_load_balance_mode,
+    effective_group_load_balance_shards, Group,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -128,6 +128,10 @@ pub struct CompileInput {
         deserialize_with = "deserialize_null_default"
     )]
     pub xray_bridge_ports: HashMap<String, i32>,
+    #[serde(default, alias = "XrayBridgeUsername")]
+    pub xray_bridge_username: String,
+    #[serde(default, alias = "XrayBridgePassword")]
+    pub xray_bridge_password: String,
     #[serde(default, alias = "IncludeNaive")]
     pub include_naive: bool,
     #[serde(default, alias = "ForceRemoteRules")]
@@ -158,6 +162,8 @@ pub struct CompileInput {
     pub system_zerotier: Option<SystemZeroTierInfo>,
     #[serde(default, alias = "TUNExcludeInterfaces")]
     pub tun_exclude_interfaces: Option<Vec<String>>,
+    #[serde(default, alias = "SupportsNativeLoadBalance")]
+    pub supports_native_load_balance: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +179,15 @@ pub fn effective_load_balance_shards(g: &Group) -> i32 {
     effective_group_load_balance_shards(g.load_balance_shards)
 }
 
+pub fn group_uses_native_load_balance(g: &Group, supports_native_load_balance: bool) -> bool {
+    supports_native_load_balance
+        && canonical_group_strategy(&g.strategy) == "loadbalance"
+        && matches!(
+            canonical_load_balance_mode(&g.load_balance_mode),
+            "random" | "round_robin"
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_group_outbound(
     g: &Group,
@@ -183,6 +198,8 @@ fn build_group_outbound(
     default_auto_interval: &str,
     global_high_latency_ms: i32,
     android_mode: bool,
+    connect_timeout_str: &str,
+    supports_native_load_balance: bool,
 ) -> Map<String, Value> {
     let strategy = canonical_group_strategy(&g.strategy);
     match strategy.as_str() {
@@ -222,8 +239,10 @@ fn build_group_outbound(
                 raw_tol = 0;
             }
             if trigger == "unavailable_only" {
-                raw_tol = 65535;
-                default_tol = 65535;
+                // Keep well below u16::MAX so uint16(delay + tolerance) in sing-box urltest
+                // never wraps around and causes spurious failovers on small latency jitter.
+                raw_tol = 30000;
+                default_tol = 30000;
             }
             let (interval, idle_timeout, tol) = normalize_group_timing(
                 &g.interval,
@@ -246,6 +265,24 @@ fn build_group_outbound(
             ob
         }
         "loadbalance" => {
+            if group_uses_native_load_balance(g, supports_native_load_balance) {
+                let (interval, _, _) =
+                    normalize_group_timing(&g.interval, "3m", g.tolerance_ms, 150, android_mode);
+                let lb_strategy = canonical_load_balance_mode(&g.load_balance_mode);
+                let mut ob = Map::new();
+                ob.insert("type".into(), json!("load-balance"));
+                ob.insert("tag".into(), json!(tag));
+                ob.insert("outbounds".into(), json!(members));
+                ob.insert("strategy".into(), json!(lb_strategy));
+                ob.insert("url".into(), json!(probe_url));
+                ob.insert("interval".into(), json!(interval));
+                if !connect_timeout_str.is_empty() {
+                    ob.insert("connect_timeout".into(), json!(connect_timeout_str));
+                }
+                ob.insert("failure_cooldown".into(), json!("30s"));
+                ob.insert("max_retries".into(), json!(2));
+                return ob;
+            }
             let (interval, idle_timeout, tol) =
                 normalize_group_timing(&g.interval, "10m", g.tolerance_ms, 150, android_mode);
             let mut ob = Map::new();
@@ -322,6 +359,13 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         5
     };
     let connect_timeout_str = format!("{connect_timeout_sec}s");
+    // Only emit TLS handshake_timeout when connect_timeout_seconds was explicitly provided
+    // (runtime sets it from HealthSettings; legacy golden fixtures leave it at 0).
+    let tls_handshake_timeout_str = if (2..=30).contains(&input.connect_timeout_seconds) {
+        connect_timeout_str.as_str()
+    } else {
+        ""
+    };
     let probe_url = if input.probe_url.trim().is_empty() {
         "https://www.gstatic.com/generate_204".to_string()
     } else {
@@ -352,6 +396,10 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             ob.insert("server".into(), json!("127.0.0.1"));
             ob.insert("server_port".into(), json!(bridge_port));
             ob.insert("version".into(), json!("5"));
+            if !input.xray_bridge_username.is_empty() && !input.xray_bridge_password.is_empty() {
+                ob.insert("username".into(), json!(input.xray_bridge_username));
+                ob.insert("password".into(), json!(input.xray_bridge_password));
+            }
             ob.insert("connect_timeout".into(), json!(connect_timeout_str));
             ob.insert("inet4_bind_address".into(), json!("127.0.0.1"));
             outbounds.push(ob);
@@ -367,12 +415,13 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             selectable_tags.push(tag);
             continue;
         }
-        let ob = compile_outbound(
+        let ob = compile_outbound_with_tls_timeout(
             n,
             &tag,
             &input.protect_path,
             input.android_mode,
             &connect_timeout_str,
+            tls_handshake_timeout_str,
         )?;
         outbounds.push(ob);
         included_tags.insert(tag.clone());
@@ -423,6 +472,8 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 default_auto_interval,
                 input.high_latency_ms,
                 input.android_mode,
+                &connect_timeout_str,
+                input.supports_native_load_balance,
             );
             let a_idx = outbounds.len();
             outbounds.push(auto_ob);
@@ -467,6 +518,8 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             default_auto_interval,
             input.high_latency_ms,
             input.android_mode,
+            &connect_timeout_str,
+            input.supports_native_load_balance,
         );
         let g_idx = outbounds.len();
         outbounds.push(gob);
@@ -474,7 +527,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         included_tags.insert(gtag.clone());
         group_tag_map.insert(gtag.clone());
 
-        if strat == "loadbalance" {
+        if strat == "loadbalance"
+            && !group_uses_native_load_balance(g, input.supports_native_load_balance)
+        {
             let mut healthy: Vec<String> = Vec::new();
             for id in &g.node_ids {
                 let tag = node_tag(id);
@@ -555,9 +610,30 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         high_latency_ms: i32,
         android_mode: bool,
         connect_timeout_str: &'a str,
+        tls_handshake_timeout_str: &'a str,
     }
 
     impl<'a> ScopedCtx<'a> {
+        fn unique_scoped_tag(&self, base_candidate: String, terminal_detour_tag: &str) -> String {
+            if !self.included_tags.contains(&base_candidate) {
+                return base_candidate;
+            }
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(base_candidate.as_bytes());
+            h.update(b"|");
+            h.update(terminal_detour_tag.as_bytes());
+            let sum = h.finalize();
+            let suffix = hex::encode(&sum[..4]);
+            let mut cand = format!("{base_candidate}-{suffix}");
+            let mut n = 1usize;
+            while self.included_tags.contains(&cand) {
+                cand = format!("{base_candidate}-{suffix}-{n}");
+                n += 1;
+            }
+            cand
+        }
+
         fn ensure_scoped_target(
             &mut self,
             target_id: &str,
@@ -576,7 +652,10 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             }
 
             if let Some(sub_g) = self.group_map.get(target_id).cloned() {
-                let scoped_group_tag = format!("{}{scope}", group_tag(&sub_g.id));
+                let scoped_group_tag = self.unique_scoped_tag(
+                    format!("{}{scope}", group_tag(&sub_g.id)),
+                    terminal_detour_tag,
+                );
                 self.scoped_cache
                     .insert(cache_key.clone(), scoped_group_tag.clone());
                 let mut eff_terminal = terminal_detour_tag.to_string();
@@ -607,17 +686,57 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                     self.scoped_cache.remove(&cache_key);
                     return String::new();
                 }
-                let sub_ob = build_group_outbound(
-                    &sub_g,
-                    &scoped_group_tag,
-                    &scoped_members,
-                    &scoped_default,
-                    self.probe_url,
-                    self.default_auto_interval,
-                    self.high_latency_ms,
-                    self.android_mode,
-                );
-                self.outbounds.push(sub_ob);
+                let sub_strat = canonical_group_strategy(&sub_g.strategy);
+                if sub_strat == "urltest" || sub_strat == "failover" {
+                    let auto_tag = self
+                        .unique_scoped_tag(format!("{scoped_group_tag}-auto"), terminal_detour_tag);
+                    let auto_ob = build_group_outbound(
+                        &sub_g,
+                        &auto_tag,
+                        &scoped_members,
+                        "",
+                        self.probe_url,
+                        self.default_auto_interval,
+                        self.high_latency_ms,
+                        self.android_mode,
+                        self.connect_timeout_str,
+                        false,
+                    );
+                    self.outbounds.push(auto_ob);
+                    self.included_tags.insert(auto_tag.clone());
+                    let mut sel_members = Vec::with_capacity(scoped_members.len() + 1);
+                    sel_members.push(auto_tag.clone());
+                    sel_members.extend(scoped_members.iter().cloned());
+                    let sel_def = if sub_g.manual_pin
+                        && !scoped_default.is_empty()
+                        && scoped_members.iter().any(|m| m == &scoped_default)
+                    {
+                        scoped_default
+                    } else {
+                        auto_tag
+                    };
+                    let mut sel_ob = Map::new();
+                    sel_ob.insert("type".into(), json!("selector"));
+                    sel_ob.insert("tag".into(), json!(scoped_group_tag));
+                    sel_ob.insert("outbounds".into(), json!(sel_members));
+                    sel_ob.insert("default".into(), json!(sel_def));
+                    sel_ob.insert("interrupt_exist_connections".into(), json!(true));
+                    self.outbounds.push(sel_ob);
+                } else {
+                    let sub_ob = build_group_outbound(
+                        &sub_g,
+                        &scoped_group_tag,
+                        &scoped_members,
+                        &scoped_default,
+                        self.probe_url,
+                        self.default_auto_interval,
+                        self.high_latency_ms,
+                        self.android_mode,
+                        self.connect_timeout_str,
+                        false,
+                    );
+                    self.outbounds.push(sub_ob);
+                }
                 self.included_tags.insert(scoped_group_tag.clone());
                 return scoped_group_tag;
             }
@@ -632,7 +751,8 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             if n.requires_xray() {
                 return base_tag;
             }
-            let scoped_tag = format!("{base_tag}{scope}");
+            let scoped_tag =
+                self.unique_scoped_tag(format!("{base_tag}{scope}"), terminal_detour_tag);
             self.scoped_cache
                 .insert(cache_key.clone(), scoped_tag.clone());
 
@@ -660,12 +780,13 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 return scoped_tag;
             }
 
-            let Ok(mut ob) = compile_outbound(
+            let Ok(mut ob) = compile_outbound_with_tls_timeout(
                 &n,
                 &scoped_tag,
                 "",
                 self.android_mode,
                 self.connect_timeout_str,
+                self.tls_handshake_timeout_str,
             ) else {
                 self.scoped_cache.remove(&cache_key);
                 return base_tag;
@@ -691,6 +812,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             high_latency_ms: input.high_latency_ms,
             android_mode: input.android_mode,
             connect_timeout_str: &connect_timeout_str,
+            tls_handshake_timeout_str,
         };
 
         for g in &input.groups {
@@ -771,6 +893,8 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 }
                 if remapped.len() > 1 {
                     e.insert(remapped);
+                } else {
+                    e.remove();
                 }
             }
         }
@@ -1214,5 +1338,113 @@ mod tests {
             .find(|o| o["tag"] == "group-gu")
             .expect("missing group-gu");
         assert_eq!(grp["default"], "node-n2");
+    }
+
+    #[test]
+    fn failover_unavailable_only_tolerance_avoids_u16_wraparound() {
+        let out = compile(CompileInput {
+            nodes: vec![
+                dummy_trojan("n1", "198.51.100.1"),
+                dummy_trojan("n2", "198.51.100.2"),
+            ],
+            groups: vec![Group {
+                id: "gf".into(),
+                name: "Failover".into(),
+                strategy: "failover".into(),
+                failover_trigger: "unavailable_only".into(),
+                node_ids: vec!["n1".into(), "n2".into()],
+                ..Default::default()
+            }],
+            active_group_id: "gf".into(),
+            routing: RoutingProfile::default_profile(),
+            mixed_listen: "127.0.0.1".into(),
+            mixed_port: 10808,
+            clash_api_port: 9090,
+            clash_api_secret: "sec".into(),
+            connect_timeout_seconds: 5,
+            force_remote_rules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let doc: Value = serde_json::from_slice(&out.raw).unwrap();
+        let auto = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "group-gf-auto")
+            .expect("missing group-gf-auto");
+        let tol = auto["tolerance"].as_u64().unwrap();
+        assert!(tol <= 30000, "tolerance {tol} risks u16 overflow");
+        // Runtime connect_timeout_seconds also populates tls.handshake_timeout.
+        let n1 = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "node-n1")
+            .unwrap();
+        assert_eq!(n1["tls"]["handshake_timeout"], "5s");
+    }
+
+    #[test]
+    fn native_load_balance_compiles_and_falls_back_when_unsupported() {
+        let mk = |supports_native: bool, mode: &str| {
+            compile(CompileInput {
+                nodes: vec![
+                    dummy_trojan("n1", "198.51.100.1"),
+                    dummy_trojan("n2", "198.51.100.2"),
+                ],
+                groups: vec![Group {
+                    id: "glb".into(),
+                    name: "LB".into(),
+                    strategy: "loadbalance".into(),
+                    load_balance_mode: mode.into(),
+                    node_ids: vec!["n1".into(), "n2".into()],
+                    ..Default::default()
+                }],
+                active_group_id: "glb".into(),
+                routing: RoutingProfile::default_profile(),
+                mixed_listen: "127.0.0.1".into(),
+                mixed_port: 10808,
+                clash_api_port: 9090,
+                clash_api_secret: "sec".into(),
+                connect_timeout_seconds: 5,
+                supports_native_load_balance: supports_native,
+                force_remote_rules: true,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let native = mk(true, "random");
+        assert!(native.lb_shard_targets.is_empty());
+        let doc: Value = serde_json::from_slice(&native.raw).unwrap();
+        let grp = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "group-glb")
+            .expect("missing group-glb");
+        assert_eq!(grp["type"], "load-balance");
+        assert_eq!(grp["strategy"], "random");
+        assert_eq!(grp["max_retries"], 2);
+        assert!(doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["tag"] != "lb-shard-glb-0"));
+
+        let fallback = mk(false, "random");
+        assert_eq!(
+            fallback.lb_shard_targets.get("glb"),
+            Some(&vec!["node-n1".to_string(), "node-n2".to_string()])
+        );
+        let fb_doc: Value = serde_json::from_slice(&fallback.raw).unwrap();
+        let fb_grp = fb_doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "group-glb")
+            .unwrap();
+        assert_eq!(fb_grp["type"], "urltest");
     }
 }

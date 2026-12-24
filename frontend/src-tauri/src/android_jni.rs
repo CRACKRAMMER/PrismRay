@@ -76,24 +76,8 @@ pub fn ensure_android_core(
     }
 
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data_dir: {e}"))?;
-    let _ = std::env::set_current_dir(&data_dir);
-    std::env::set_var("HOME", &data_dir);
     if let Some(ref tmp) = cache_dir {
         let _ = std::fs::create_dir_all(tmp);
-        std::env::set_var("TMPDIR", tmp);
-    }
-    if let Some(ref lib_dir) = native_lib_dir {
-        std::env::set_var("PRISMRAY_NATIVE_LIB_DIR", lib_dir);
-    }
-    if let Some(ref tz) = tz_name {
-        let trimmed = tz.trim();
-        if !trimmed.is_empty() {
-            std::env::set_var("TZ", trimmed);
-            std::env::set_var("PRISMRAY_TZ_NAME", trimmed);
-        }
-    }
-    if let Some(off) = tz_offset_sec {
-        std::env::set_var("PRISMRAY_TZ_OFFSET_SEC", off.to_string());
     }
 
     let opts = EmbeddedOptions {
@@ -106,6 +90,10 @@ pub fn ensure_android_core(
         native_lib_dir,
         extra_core_search_dirs: Vec::new(),
         emit_stdout_ipc: false,
+        cache_dir,
+        tz_name,
+        tz_offset_sec,
+        ..Default::default()
     };
 
     let outcome = runtime().block_on(start_embedded(opts))?;

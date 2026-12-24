@@ -284,11 +284,29 @@ impl AutostartManager {
     }
 }
 
+static DESKTOP_EXE_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn set_desktop_executable_override(path: Option<String>) {
+    if let Ok(mut guard) = DESKTOP_EXE_OVERRIDE.write() {
+        *guard = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+}
+
 pub fn default_resolve_executable() -> Result<String, String> {
     if let Ok(appimage) = std::env::var("APPIMAGE") {
         let trimmed = appimage.trim();
         if !trimmed.is_empty() {
             return Ok(trimmed.to_string());
+        }
+    }
+    if let Ok(guard) = DESKTOP_EXE_OVERRIDE.read() {
+        if let Some(ref desktop_exe) = *guard {
+            if is_ephemeral_appimage_mount(desktop_exe) {
+                return Err(format!(
+                    "检测到临时 AppImage 挂载路径 ({desktop_exe})，请设置或保留 APPIMAGE 环境变量后再启用开机自启动"
+                ));
+            }
+            return Ok(desktop_exe.clone());
         }
     }
     if let Ok(desktop_exe) = std::env::var("PRISMRAY_DESKTOP_EXECUTABLE") {

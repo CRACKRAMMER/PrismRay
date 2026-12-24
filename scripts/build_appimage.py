@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +29,55 @@ APPIMAGE_RUNTIME_ARCH: dict[str, str] = {
 APPIMAGE_RUNTIME_URL = (
     "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-{arch}"
 )
+APPIMAGE_RUNTIME_RELEASE_API = (
+    "https://api.github.com/repos/AppImage/type2-runtime/releases/tags/continuous"
+)
+
+
+def _resolve_appimage_runtime_sha256(arch: str, *, allow_network: bool = True) -> str | None:
+    override = os.environ.get("PRISMRAY_APPIMAGE_RUNTIME_SHA256", "").strip().lower()
+    if override:
+        if override.startswith("sha256:"):
+            override = override[len("sha256:"):]
+        if len(override) != 64 or any(c not in "0123456789abcdef" for c in override):
+            raise ValueError(f"Invalid PRISMRAY_APPIMAGE_RUNTIME_SHA256: {override!r}")
+        return override
+    if not allow_network:
+        return None
+
+    headers = {
+        "User-Agent": "PrismRay-AppImage-Builder/1.0",
+        "Accept": "application/vnd.github+json",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        req = urllib.request.Request(APPIMAGE_RUNTIME_RELEASE_API, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        asset_name = f"runtime-{arch}"
+        for asset in payload.get("assets", []):
+            if asset.get("name") == asset_name:
+                digest = str(asset.get("digest") or "").strip().lower()
+                if digest.startswith("sha256:"):
+                    digest = digest[len("sha256:"):]
+                if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                    return digest
+    except Exception as exc:  # noqa: BLE001
+        print(f"Warning: could not fetch AppImage runtime digest metadata: {exc}", file=sys.stderr)
+    return None
+
+
+def _verify_runtime_payload(data: bytes, expected_sha256: str | None) -> None:
+    if len(data) <= 100_000 or data[:4] != b"\x7fELF":
+        raise RuntimeError(f"Invalid AppImage runtime payload ({len(data)} bytes)")
+    if expected_sha256:
+        actual = hashlib.sha256(data).hexdigest().lower()
+        if actual != expected_sha256:
+            raise RuntimeError(
+                f"AppImage runtime SHA-256 mismatch: expected {expected_sha256}, got {actual}"
+            )
 
 
 def ensure_appimage_runtime(rust_target: str, *, cache_dir: Path | None = None) -> Path | None:
@@ -46,29 +96,39 @@ def ensure_appimage_runtime(rust_target: str, *, cache_dir: Path | None = None) 
         xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
         cache_dir = (Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")) / "tauri"
 
+    pinned_sha256 = _resolve_appimage_runtime_sha256(arch, allow_network=False)
     dest = cache_dir / f"runtime-{arch}"
     if dest.is_file() and dest.stat().st_size > 100_000:
         try:
-            if dest.read_bytes()[:4] == b"\x7fELF":
-                return dest
-        except OSError:
+            _verify_runtime_payload(dest.read_bytes(), pinned_sha256)
+            return dest
+        except Exception:  # noqa: BLE001
             pass
+
+    expected_sha256 = pinned_sha256 or _resolve_appimage_runtime_sha256(arch, allow_network=True)
 
     url = APPIMAGE_RUNTIME_URL.format(arch=arch)
     dest.parent.mkdir(parents=True, exist_ok=True)
     last_err: Exception | None = None
     for attempt in range(1, 4):
+        tmp_path: Path | None = None
         try:
             print(f"==> Caching AppImage runtime ({arch}, attempt {attempt}/3)...", flush=True)
             req = urllib.request.Request(url, headers={"User-Agent": "PrismRay-AppImage-Builder/1.0"})
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = resp.read()
-            if len(data) <= 100_000 or data[:4] != b"\x7fELF":
-                raise RuntimeError(f"Invalid AppImage runtime payload ({len(data)} bytes)")
-            tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-            tmp.write_bytes(data)
-            tmp.chmod(0o755)
-            os.replace(tmp, dest)
+            _verify_runtime_payload(data, expected_sha256)
+            fd, raw_tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+            tmp_path = Path(raw_tmp)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.chmod(tmp_path, 0o755)
+                os.replace(tmp_path, dest)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
             return dest
         except Exception as exc:  # noqa: BLE001
             last_err = exc

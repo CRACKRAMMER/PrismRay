@@ -12,6 +12,7 @@ from release import (
     extract_changelog_section,
     render_release_notes,
     validate_version,
+    versioned_asset_name,
 )
 
 
@@ -27,18 +28,25 @@ class ReleaseTests(unittest.TestCase):
                     folder.mkdir()
                     for suffix in suffixes:
                         (folder / f'prismray-{platform}{suffix}').write_bytes(str(attempt).encode())
-            assets = collect(downloads, root / 'out', 'abc')
+            assets = collect(downloads, root / 'out', 'abc', 'v2.1.0')
             expected_count = sum(len(suffixes) for suffixes in PLATFORMS.values()) + 1
             self.assertEqual(len(assets), expected_count)
+            self.assertEqual(assets[0].name, versioned_asset_name('v2.1.0', 'linux-x64', '-full.deb'))
             self.assertEqual(assets[0].read_bytes(), b'2')
-            self.assertIn(hashlib.sha256(b'2').hexdigest(), assets[-1].read_text())
+            self.assertEqual(assets[-1].name, 'SHA256SUMS.txt')
+            checksum_text = assets[-1].read_text(encoding='utf-8')
+            self.assertIn(f'{hashlib.sha256(b"2").hexdigest()}  prismray-v2.1.0-linux-x64-full.AppImage', checksum_text)
+            self.assertIn(f'{hashlib.sha256(b"2").hexdigest()}  prismray-v2.1.0-headless-linux-arm64.tar.gz', checksum_text)
+            self.assertIn(f'{hashlib.sha256(b"2").hexdigest()}  prismray-v2.1.0-android-arm64.apk', checksum_text)
 
     def test_incomplete_build_cannot_release(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with self.assertRaises(ValueError):
-                collect(root, root / 'out', 'abc')
+                collect(root, root / 'out', 'abc', 'v2.1.0')
             self.assertFalse((root / 'out').exists())
+            with self.assertRaises(ValueError):
+                collect(root, root / 'out', 'abc', 'main')
 
     def test_android_signing_note_matches_selected_attempt(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -108,6 +116,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('安装包选型指南', notes)
         self.assertIn('Package Selection Guide', notes)
         self.assertIn('SHA256SUMS.txt', notes)
+        self.assertIn(f'prismray-{tag}-linux-x64-full.{{deb,rpm,AppImage}}', notes)
+        self.assertIn(f'prismray-{tag}-macos-arm64-full.dmg', notes)
+        self.assertIn(f'prismray-{tag}-headless-linux-arm64.tar.gz', notes)
+        self.assertIn(f'prismray-{tag}-android-arm64.apk', notes)
         self.assertIn('0123456789ab', notes)
         self.assertNotIn('版本亮点', notes)
         self.assertNotIn('### Highlights', notes)

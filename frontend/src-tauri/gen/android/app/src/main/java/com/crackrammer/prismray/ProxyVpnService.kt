@@ -97,6 +97,7 @@ class ProxyVpnService : VpnService() {
     private val ownerSocketPool: ExecutorService = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "prismray-vpn-owner").apply { isDaemon = true }
     }
+    private val activeOwnerClients = java.util.Collections.newSetFromMap(ConcurrentHashMap<LocalSocket, Boolean>())
 
     // Dedicated coalescing scheduler for ConnectivityManager updates so HTTP IPC never stalls protect.sock workers.
     private val networkSyncExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -477,6 +478,7 @@ class ProxyVpnService : VpnService() {
                     continue
                 }
                 try {
+                    activeOwnerClients.add(client)
                     ownerSocketPool.execute {
                         try {
                             client.soTimeout = 30_000
@@ -493,6 +495,7 @@ class ProxyVpnService : VpnService() {
                             }
                         } catch (_: Throwable) {
                         } finally {
+                            activeOwnerClients.remove(client)
                             try {
                                 client.close()
                             } catch (_: Throwable) {
@@ -500,6 +503,7 @@ class ProxyVpnService : VpnService() {
                         }
                     }
                 } catch (_: RejectedExecutionException) {
+                    activeOwnerClients.remove(client)
                     try {
                         client.close()
                     } catch (_: Throwable) {
@@ -1384,6 +1388,13 @@ class ProxyVpnService : VpnService() {
 
         ownerServerActive?.set(false)
         ownerServerActive = null
+        for (client in activeOwnerClients.toList()) {
+            activeOwnerClients.remove(client)
+            try {
+                client.close()
+            } catch (_: Throwable) {
+            }
+        }
         try {
             ownerServerSocket?.close()
         } catch (_: Throwable) {

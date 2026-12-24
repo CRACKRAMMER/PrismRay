@@ -750,7 +750,11 @@ function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: Rout
 
     if (preset === "steam") {
       return {
-        replaceIds: ["preset-steam-download-direct", "preset-steam-store-proxy"],
+        replaceIds: [
+          "preset-steam-download-direct",
+          "preset-steam-game-ports-direct",
+          "preset-steam-store-proxy",
+        ],
         rules: [
           {
             id: "preset-steam-download-direct",
@@ -764,6 +768,12 @@ function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: Rout
               "st.dl.bscstorage.net",
               "steampipe.akamaized.net",
             ],
+            outbound: "direct",
+          },
+          {
+            id: "preset-steam-game-ports-direct",
+            name: locale === "zh-CN" ? "Steam 游戏联机端口（直连）" : "Steam Game Ports (Direct)",
+            enabled: true,
             port_range: ["27015:27050"],
             outbound: "direct",
           },
@@ -788,7 +798,7 @@ function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: Rout
 
     if (preset === "social") {
       return {
-        replaceIds: ["preset-social-streaming"],
+        replaceIds: ["preset-social-streaming", "preset-telegram-ip-proxy"],
         rules: [
           {
             id: "preset-social-streaming",
@@ -821,6 +831,12 @@ function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: Rout
               "twimg.com",
               "t.co",
             ],
+            outbound: "proxy",
+          },
+          {
+            id: "preset-telegram-ip-proxy",
+            name: locale === "zh-CN" ? "Telegram 直连 IP 段（代理）" : "Telegram Direct IP Ranges (Proxy)",
+            enabled: true,
             ip_cidr: [
               "91.108.4.0/22",
               "91.108.8.0/22",

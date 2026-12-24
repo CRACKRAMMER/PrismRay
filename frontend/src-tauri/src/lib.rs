@@ -224,7 +224,17 @@ fn sync_linux_desktop_entries(
         .any(|(filename, _, _)| sys_dirs.iter().any(|dir| dir.join(filename).exists()));
     let is_ephemeral_dev_binary =
         exec_cmd.contains("/target/debug/") || exec_cmd.starts_with("/tmp/");
-    let escaped_exec = exec_cmd.replace('"', "\\\"");
+    let mut escaped_exec = String::with_capacity(exec_cmd.len());
+    for c in exec_cmd.chars() {
+        match c {
+            '\\' => escaped_exec.push_str("\\\\"),
+            '"' => escaped_exec.push_str("\\\""),
+            '`' => escaped_exec.push_str("\\`"),
+            '$' => escaped_exec.push_str("\\$"),
+            '%' => escaped_exec.push_str("%%"),
+            _ => escaped_exec.push(c),
+        }
+    }
     let mut changed = false;
 
     for (filename, wm_class, is_primary) in DESKTOP_VARIANTS {

@@ -40,6 +40,20 @@ const LOAD_BALANCE_AFFINITY_DOMAINS: &[&str] = &[
     "ippure.com",
 ];
 
+pub fn is_load_balance_affinity_domain(domain: &str) -> bool {
+    let clean = domain.trim().to_ascii_lowercase();
+    let clean = clean.trim_end_matches('.');
+    if clean.is_empty() {
+        return false;
+    }
+    LOAD_BALANCE_AFFINITY_DOMAINS.iter().any(|suffix| {
+        clean == *suffix
+            || (clean.len() > suffix.len()
+                && clean.ends_with(suffix)
+                && clean.as_bytes()[clean.len() - suffix.len() - 1] == b'.')
+    })
+}
+
 pub fn build_domain_hash_bucket_regexes(mut shard_count: usize) -> Vec<String> {
     if shard_count <= 1 {
         return Vec::new();
@@ -1282,11 +1296,18 @@ pub fn build_route(
             let Some(mut rule) = compile_custom_rule_match(cr, input, rule_set_tags, true) else {
                 continue;
             };
-            if cr.outbound == "block" || cr.outbound == "reject" {
+            let raw_out = cr.outbound.trim();
+            if raw_out.eq_ignore_ascii_case("block") || raw_out.eq_ignore_ascii_case("reject") {
                 rule.insert("action".into(), json!("reject"));
                 rules.push(rule);
             } else {
-                let mut out_tag = cr.outbound.clone();
+                let mut out_tag = if raw_out.eq_ignore_ascii_case("direct") {
+                    "direct".to_string()
+                } else if raw_out.eq_ignore_ascii_case("proxy") || raw_out.is_empty() {
+                    "proxy".to_string()
+                } else {
+                    raw_out.to_string()
+                };
                 if !included_tags.contains(&out_tag) {
                     let ntag = node_tag(&out_tag);
                     let gtag = group_tag(&out_tag);
@@ -1294,9 +1315,7 @@ pub fn build_route(
                         out_tag = ntag;
                     } else if included_tags.contains(&gtag) {
                         out_tag = gtag;
-                    } else if let Some(mapped) =
-                        name_to_tag.get(&out_tag.trim().to_ascii_lowercase())
-                    {
+                    } else if let Some(mapped) = name_to_tag.get(&out_tag.to_ascii_lowercase()) {
                         if included_tags.contains(mapped) {
                             out_tag = mapped.clone();
                         } else {

@@ -72,9 +72,16 @@ export function RoutingQrModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const scanRafRef = useRef<number>(0);
+  const scanTimerRef = useRef<number>(0);
   const scanBusyRef = useRef<boolean>(false);
+  const cameraGenRef = useRef<number>(0);
 
   const stopCamera = useCallback(() => {
+    cameraGenRef.current += 1;
+    if (scanTimerRef.current) {
+      window.clearTimeout(scanTimerRef.current);
+      scanTimerRef.current = 0;
+    }
     if (scanRafRef.current) {
       window.cancelAnimationFrame(scanRafRef.current);
       scanRafRef.current = 0;
@@ -219,26 +226,41 @@ export function RoutingQrModal({
       return;
     }
     try {
+      stopCamera();
+      const gen = cameraGenRef.current;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "environment" },
         audio: false,
       });
+      if (cameraGenRef.current !== gen) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       streamRef.current = stream;
       setCameraActive(true);
-      window.setTimeout(() => {
+      scanTimerRef.current = window.setTimeout(() => {
+        scanTimerRef.current = 0;
+        if (cameraGenRef.current !== gen) {
+          return;
+        }
         const video = videoRef.current;
-        if (!video) return;
+        if (!video) {
+          stopCamera();
+          return;
+        }
         video.srcObject = stream;
-        void video.play();
+        void video.play().catch(() => {});
         let lastScan = 0;
         const tick = (now: number) => {
-          if (!streamRef.current) return;
+          if (cameraGenRef.current !== gen || !streamRef.current) return;
           if (!scanBusyRef.current && now - lastScan >= 250 && video.readyState >= 2 && video.videoWidth > 0) {
             lastScan = now;
             scanBusyRef.current = true;
             void decodeImageElementQr(video, video.videoWidth, video.videoHeight)
               .then((found) => {
-                if (found && streamRef.current) {
+                if (found && cameraGenRef.current === gen && streamRef.current) {
                   stopCamera();
                   setImportText(found);
                   void applyDecodedString(found);
@@ -248,7 +270,9 @@ export function RoutingQrModal({
                 scanBusyRef.current = false;
               });
           }
-          scanRafRef.current = window.requestAnimationFrame(tick);
+          if (cameraGenRef.current === gen) {
+            scanRafRef.current = window.requestAnimationFrame(tick);
+          }
         };
         scanRafRef.current = window.requestAnimationFrame(tick);
       }, 60);

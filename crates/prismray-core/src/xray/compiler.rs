@@ -14,6 +14,10 @@ pub struct BridgeSpec {
     pub node: Node,
     #[serde(alias = "ListenPort")]
     pub listen_port: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_password: String,
 }
 
 pub fn bypass_rules() -> Vec<RoutingRule> {
@@ -101,6 +105,7 @@ fn build_proxy_outbound(node: &Node, tag: &str) -> Result<OutboundConfig, String
         security = "none".into();
     }
 
+    let mux_compatible = !node.flow.to_ascii_lowercase().contains("vision") && network != "xhttp";
     let mut outbound = OutboundConfig {
         tag: tag.to_string(),
         protocol: node.protocol.as_str().to_string(),
@@ -111,7 +116,7 @@ fn build_proxy_outbound(node: &Node, tag: &str) -> Result<OutboundConfig, String
             ..Default::default()
         }),
         mux: Some(MuxConfig {
-            enabled: node.mux_enabled,
+            enabled: node.mux_enabled && mux_compatible,
             concurrency: 8,
         }),
     };
@@ -167,7 +172,9 @@ fn build_proxy_outbound(node: &Node, tag: &str) -> Result<OutboundConfig, String
                     "password": node.password
                 }]
             }));
-            outbound.stream_settings = None;
+            if network == "tcp" && security == "none" {
+                outbound.stream_settings = None;
+            }
         }
         Protocol::Trojan => {
             outbound.settings = Some(json!({
@@ -203,15 +210,27 @@ fn build_proxy_outbound(node: &Node, tag: &str) -> Result<OutboundConfig, String
 
     if let Some(ss) = outbound.stream_settings.as_mut() {
         if security == "tls" {
+            let sni = if !node.sni.trim().is_empty() {
+                node.sni.clone()
+            } else if !node.host.trim().is_empty() {
+                node.host.clone()
+            } else {
+                node.address.clone()
+            };
             ss.tls_settings = Some(TLSConfig {
-                server_name: node.sni.clone(),
+                server_name: sni,
                 fingerprint: node.fingerprint.clone(),
                 allow_insecure: node.allow_insecure,
                 alpn: node.alpn.clone(),
             });
         } else if security == "reality" {
+            let fp = if node.fingerprint.trim().is_empty() {
+                "chrome".to_string()
+            } else {
+                node.fingerprint.clone()
+            };
             ss.reality_settings = Some(RealityConfig {
-                fingerprint: node.fingerprint.clone(),
+                fingerprint: fp,
                 server_name: node.sni.clone(),
                 public_key: node.public_key.clone(),
                 short_id: node.short_id.clone(),
@@ -502,12 +521,24 @@ pub fn generate_sidecar_config_with_interface(
         }
         let in_tag = format!("bridge-in-{}", spec.node.id);
         let out_tag = format!("bridge-out-{}", spec.node.id);
+        let socks_settings = if !spec.auth_username.is_empty() && !spec.auth_password.is_empty() {
+            json!({
+                "auth": "password",
+                "accounts": [{
+                    "user": spec.auth_username,
+                    "pass": spec.auth_password,
+                }],
+                "udp": true,
+            })
+        } else {
+            json!({"auth": "noauth", "udp": true})
+        };
         cfg.inbounds.push(InboundConfig {
             tag: in_tag.clone(),
             port: spec.listen_port,
             listen: "127.0.0.1".into(),
             protocol: "socks".into(),
-            settings: Some(json!({"auth": "noauth", "udp": true})),
+            settings: Some(socks_settings),
             sniffing: None,
         });
         let mut ob = build_proxy_outbound(&spec.node, &out_tag)?;

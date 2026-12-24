@@ -351,7 +351,9 @@ pub fn authorize_binaries_with_pkexec(
                 "do shell script {:?} with administrator privileges",
                 shell_cmd
             );
-            let out = Command::new("osascript")
+            let osascript = find_admin_tool("osascript")
+                .ok_or_else(|| "osascript not found in trusted system directories".to_string())?;
+            let out = Command::new(&osascript)
                 .args(["-e", &apple])
                 .output()
                 .map_err(|e| format!("failed to revoke legacy setuid bit: {e}"))?;
@@ -367,7 +369,7 @@ pub fn authorize_binaries_with_pkexec(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = singbox_binary;
+        let _ = (singbox_binary, xray_binary);
         if is_windows_admin() {
             Ok(())
         } else {
@@ -376,7 +378,7 @@ pub fn authorize_binaries_with_pkexec(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = singbox_binary;
+        let _ = (singbox_binary, xray_binary);
         Err("TUN authorization unsupported on this platform".into())
     }
 }

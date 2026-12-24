@@ -229,6 +229,10 @@ pub struct EmbeddedOptions {
     pub native_lib_dir: Option<PathBuf>,
     pub extra_core_search_dirs: Vec<PathBuf>,
     pub emit_stdout_ipc: bool,
+    pub desktop_executable: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub tz_name: Option<String>,
+    pub tz_offset_sec: Option<i32>,
 }
 
 impl Default for EmbeddedOptions {
@@ -243,6 +247,10 @@ impl Default for EmbeddedOptions {
             native_lib_dir: None,
             extra_core_search_dirs: Vec::new(),
             emit_stdout_ipc: false,
+            desktop_executable: None,
+            cache_dir: None,
+            tz_name: None,
+            tz_offset_sec: None,
         }
     }
 }
@@ -457,13 +465,20 @@ pub async fn start_embedded(opts: EmbeddedOptions) -> Result<StartOutcome, Strin
         appliance_key_path = Some(store_dir.join(".appliance.key"));
     }
 
+    let bootstrap_override = std::env::var("PRISMRAY_BOOTSTRAP_TOKEN").unwrap_or_default();
+    if let Some(ref desk_exe) = opts.desktop_executable {
+        crate::autostart::set_desktop_executable_override(Some(
+            desk_exe.to_string_lossy().into_owned(),
+        ));
+    }
+
     let auth_mgr = Arc::new(
         AuthManager::new(
             Arc::clone(&store),
             AuthOptions {
                 mode: mode.clone(),
                 keyring: kr,
-                bootstrap_override: std::env::var("PRISMRAY_BOOTSTRAP_TOKEN").unwrap_or_default(),
+                bootstrap_override,
                 runtime_singbox_config_path: Some(sb_cfg_path),
                 appliance_key_path,
                 low_memory: None,
@@ -562,6 +577,34 @@ pub async fn start_embedded(opts: EmbeddedOptions) -> Result<StartOutcome, Strin
     server.set_mode(&mode);
     server.set_xray_path(&xray_path);
     server.set_singbox_path(&singbox_path);
+    {
+        let mut child_env = Vec::new();
+        if let Some(ref cache_dir) = opts.cache_dir {
+            let s = cache_dir.to_string_lossy().into_owned();
+            if !s.trim().is_empty() {
+                child_env.push(("TMPDIR".to_string(), s));
+            }
+        }
+        if let Some(ref lib_dir) = opts.native_lib_dir {
+            let s = lib_dir.to_string_lossy().into_owned();
+            if !s.trim().is_empty() {
+                child_env.push(("PRISMRAY_NATIVE_LIB_DIR".to_string(), s));
+            }
+        }
+        if let Some(ref tz) = opts.tz_name {
+            let trimmed = tz.trim();
+            if !trimmed.is_empty() {
+                child_env.push(("TZ".to_string(), trimmed.to_string()));
+                child_env.push(("PRISMRAY_TZ_NAME".to_string(), trimmed.to_string()));
+            }
+        }
+        if let Some(off) = opts.tz_offset_sec {
+            child_env.push(("PRISMRAY_TZ_OFFSET_SEC".to_string(), off.to_string()));
+        }
+        if !child_env.is_empty() {
+            server.ensure_orchestrator().set_child_extra_env(child_env);
+        }
+    }
     if let Some(ref key) = opts.biometric_hmac_key {
         server.set_biometric_hmac_key(key);
     }

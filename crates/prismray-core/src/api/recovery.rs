@@ -641,6 +641,169 @@ impl ApiServer {
         (best_nid, best_tag, best_delay)
     }
 
+    /// Proactively evicts stale sing-box URLTest history and refreshes a strategy group by
+    /// probing members via per-node `GET /proxies/{tag}/delay`. Unlike `/group/{tag}/delay`
+    /// (which skips `DeleteURLTestHistory` when its outer timeout fires before sing-box's
+    /// 15s `C.TCPTimeout`), per-node delay probes unconditionally clear stale history on
+    /// timeout/error and invoke `PerformUpdateCheck()` on every containing `urltest` group.
+    pub async fn evict_and_refresh_auto_group(
+        &self,
+        g: &Group,
+        g_tag: &str,
+        failed_tag: Option<&str>,
+        test_url: &str,
+        mut timeout_ms: i32,
+        clash: Option<&ClashClient>,
+    ) -> (String, i32) {
+        let Some(client) = clash else {
+            return (String::new(), 0);
+        };
+        if timeout_ms <= 0 {
+            timeout_ms = compute_probe_timeout_ms(DEFAULT_CONNECT_TIMEOUT_SEC, 0);
+        }
+        let orch = self.ensure_orchestrator();
+        let failed_owned = failed_tag.map(|s| s.trim().to_string()).unwrap_or_default();
+
+        let mut cands: Vec<(String, String, i32, bool)> = Vec::with_capacity(g.node_ids.len());
+        for nid in &g.node_ids {
+            let mut tag = node_tag(nid);
+            if !g.detour_id.trim().is_empty() {
+                let scoped = group_scoped_node_tag(nid, &g.id);
+                if orch.has_loaded_tag(&scoped) {
+                    tag = scoped;
+                }
+            }
+            if orch.has_loaded_tag(&tag) {
+                let prev_lat = self.store.get_node(nid).map(|n| n.latency).unwrap_or(0);
+                let is_failed = !failed_owned.is_empty() && tag == failed_owned;
+                cands.push((nid.clone(), tag, prev_lat, is_failed));
+            }
+        }
+
+        if cands.is_empty() {
+            if !g_tag.is_empty() && orch.has_loaded_tag(g_tag) {
+                if let Ok(Ok(delays)) = tokio::time::timeout(
+                    Duration::from_millis((timeout_ms + 2500) as u64),
+                    client.probe_group_delay(g_tag, test_url, timeout_ms),
+                )
+                .await
+                {
+                    if !delays.is_empty() {
+                        let (bt, bd) = self.persist_group_delay_results(&delays);
+                        if bd > 0 {
+                            return (bt, bd);
+                        }
+                    }
+                }
+            }
+            return (String::new(), 0);
+        }
+
+        // Launch the reported failing node first (with a fast eviction deadline) alongside
+        // previously healthy peers so history deletion and failover finish within 2-5 seconds.
+        cands.sort_by_key(|(_, _, lat, is_failed)| {
+            if *is_failed {
+                (0u8, 0)
+            } else if *lat > 0 {
+                (1u8, *lat)
+            } else if *lat == 0 {
+                (2u8, 0)
+            } else {
+                (3u8, i32::MAX)
+            }
+        });
+
+        let evict_timeout_ms = timeout_ms.clamp(1200, 2500);
+        let waves = cands.len().div_ceil(8).max(1) as u64;
+        let wave_budget_ms = waves
+            .saturating_mul(timeout_ms.max(1000) as u64)
+            .saturating_add(3000)
+            .min(45_000);
+
+        let sem = Arc::new(Semaphore::new(8));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (nid, tag, _, is_failed) in cands {
+            let sem_c = Arc::clone(&sem);
+            let clash_c = client.clone();
+            let store_c = Arc::clone(&self.store);
+            let url_c = test_url.to_string();
+            let probe_ms = if is_failed {
+                evict_timeout_ms
+            } else {
+                timeout_ms
+            };
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await.ok();
+                let is_relayed_tag = tag.contains("--via-");
+                match clash_c.probe_delay(&tag, &url_c, probe_ms).await {
+                    Ok(d) if d > 0 => {
+                        if !is_relayed_tag {
+                            let _ = store_c.update_latency(&nid, d);
+                        }
+                        (nid, tag, Some(d))
+                    }
+                    _ => {
+                        if !is_relayed_tag {
+                            let _ = store_c.update_latency(&nid, -1);
+                        }
+                        (nid, tag, None)
+                    }
+                }
+            });
+        }
+
+        let mut healthy_delays: HashMap<String, i32> = HashMap::new();
+        let mut failed_tags: HashSet<String> = HashSet::new();
+        let collect_fut = async {
+            while let Some(res_join) = join_set.join_next().await {
+                if let Ok((_, tag, delay_opt)) = res_join {
+                    if let Some(d) = delay_opt {
+                        healthy_delays.insert(tag, d);
+                    } else {
+                        failed_tags.insert(tag);
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(wave_budget_ms), collect_fut).await;
+        join_set.abort_all();
+
+        let mut best_tag = String::new();
+        let mut best_delay = 0i32;
+        for (tag, &d) in &healthy_delays {
+            if best_delay == 0 || d < best_delay {
+                best_delay = d;
+                best_tag = tag.clone();
+            }
+        }
+        if best_delay <= 0 {
+            return (String::new(), 0);
+        }
+
+        // Verify sing-box's actual selected outbound for this group. If a concurrent loopCheck
+        // left a dead member selected, force one more short eviction probe + healthy refresh.
+        if !g_tag.is_empty() && orch.has_loaded_tag(g_tag) {
+            if let Ok(p_resp) = client.get_proxies(Duration::from_secs(2)).await {
+                if let Some(info) = p_resp.proxies.get(g_tag) {
+                    let mut live_now = info.now.trim().to_string();
+                    if !live_now.is_empty() && failed_tags.contains(&live_now) {
+                        let _ = client.probe_delay(&live_now, test_url, 1500).await;
+                        let _ = client.probe_delay(&best_tag, test_url, timeout_ms).await;
+                        if let Ok(p_resp2) = client.get_proxies(Duration::from_secs(2)).await {
+                            if let Some(info2) = p_resp2.proxies.get(g_tag) {
+                                live_now = info2.now.trim().to_string();
+                            }
+                        }
+                    }
+                    if let Some(&live_delay) = healthy_delays.get(&live_now) {
+                        return (live_now, live_delay);
+                    }
+                }
+            }
+        }
+        (best_tag, best_delay)
+    }
+
     pub async fn probe_group_with_fallback(
         &self,
         g: &Group,
@@ -649,54 +812,36 @@ impl ApiServer {
         timeout_ms: i32,
         clash: Option<&ClashClient>,
     ) -> (String, i32) {
-        let Some(client) = clash else {
-            return (String::new(), 0);
-        };
-        if !g_tag.is_empty() && self.ensure_orchestrator().has_loaded_tag(g_tag) {
-            if let Ok(Ok(delays)) = tokio::time::timeout(
-                Duration::from_millis((timeout_ms + 2500) as u64),
-                client.probe_group_delay(g_tag, test_url, timeout_ms),
-            )
+        self.evict_and_refresh_auto_group(g, g_tag, None, test_url, timeout_ms, clash)
             .await
-            {
-                if !delays.is_empty() {
-                    let (bt, bd) = self.persist_group_delay_results(&delays);
-                    if bd > 0 {
-                        return (bt, bd);
-                    }
-                }
-            }
-        }
-        if !g.node_ids.is_empty() {
-            let waves = g.node_ids.len().div_ceil(6).max(1) as u64;
-            let wave_budget_ms = waves
-                .saturating_mul(timeout_ms.max(1000) as u64)
-                .saturating_add(3000)
-                .min(60_000);
-            if let Ok((_, bt, bd)) = tokio::time::timeout(
-                Duration::from_millis(wave_budget_ms),
-                self.find_healthy_selector_peer_with_timeout(g, test_url, timeout_ms, client),
-            )
-            .await
-            {
-                if bd > 0 {
-                    return (bt, bd);
-                }
-            }
-        }
-        (String::new(), 0)
     }
 
     pub async fn revert_pinned_group_to_auto(&self, group_id: &str, reason: &str) -> bool {
+        self.revert_pinned_group_to_auto_if_selected(group_id, None, reason)
+            .await
+    }
+
+    pub async fn revert_pinned_group_to_auto_if_selected(
+        &self,
+        group_id: &str,
+        expected_selected_node_id: Option<&str>,
+        reason: &str,
+    ) -> bool {
         if group_id.trim().is_empty() {
             return false;
         }
+        let _op = self.op_mu.lock().await;
         let Ok(groups) = self.store.list_groups() else {
             return false;
         };
         for g in groups {
             if g.id != group_id {
                 continue;
+            }
+            if let Some(expected) = expected_selected_node_id {
+                if !expected.is_empty() && g.selected_node_id != expected {
+                    return false;
+                }
             }
             let strat = canonical_group_strategy(&g.strategy);
             if (strat != "urltest" && strat != "failover")
@@ -1314,7 +1459,11 @@ impl ApiServer {
                     self.record_outage_backoff(&probe_tag, &reason, false, all_group_timed_out);
                 if st.active_tag != "direct" {
                     let _ = orch.hot_switch("proxy", "direct").await;
-                    orch.direct_all_lb_shards().await;
+                    if let Some(gid) = probe_tag.strip_prefix("group-") {
+                        orch.set_lb_shards_direct(gid).await;
+                    } else {
+                        orch.direct_all_lb_shards().await;
+                    }
                 }
                 if !was_outage {
                     orch.append_log(
@@ -1510,28 +1659,148 @@ impl ApiServer {
             }
         }
 
-        if !rs.active_group_id.is_empty() {
+        // Collect the primary active group plus secondary groups referenced by active
+        // custom routing rules or enabled listeners so background health checks keep all
+        // active strategy groups fresh even under low traffic.
+        let mut watch_group_ids: Vec<String> = Vec::new();
+        let mut seen_gids: HashSet<String> = HashSet::new();
+        if !rs.active_group_id.is_empty() && seen_gids.insert(rs.active_group_id.clone()) {
+            watch_group_ids.push(rs.active_group_id.clone());
+        }
+        if let Ok(profile) = self.routing_profile() {
+            if profile.custom_rules_enabled_or_default() {
+                for r in &profile.custom_rules {
+                    if !r.enabled {
+                        continue;
+                    }
+                    let ob = r.outbound.trim();
+                    if let Some(gid) = ob.strip_prefix("group-") {
+                        if !gid.is_empty() && seen_gids.insert(gid.to_string()) {
+                            watch_group_ids.push(gid.to_string());
+                        }
+                    } else if !ob.is_empty()
+                        && !matches!(
+                            ob.to_ascii_lowercase().as_str(),
+                            "direct" | "proxy" | "block" | "block-out"
+                        )
+                        && seen_gids.insert(ob.to_string())
+                    {
+                        watch_group_ids.push(ob.to_string());
+                    }
+                }
+            }
+        }
+        for l in self.store.list_listeners() {
+            if l.enabled {
+                let gid = l.target_group_id.trim();
+                if !gid.is_empty() && seen_gids.insert(gid.to_string()) {
+                    watch_group_ids.push(gid.to_string());
+                }
+            }
+        }
+
+        if !watch_group_ids.is_empty() {
             if let Ok(groups) = self.store.list_groups() {
-                if let Some(g) = groups.into_iter().find(|g| g.id == rs.active_group_id) {
+                let all_nodes = self.store.list_nodes();
+                let orch = self.ensure_orchestrator();
+                let clash = orch.clash_client();
+                for gid in watch_group_ids {
+                    let Some(g) = groups.iter().find(|item| item.id == gid).cloned() else {
+                        continue;
+                    };
+                    let is_primary = g.id == rs.active_group_id;
                     let strat = canonical_group_strategy(&g.strategy);
                     if strat == "urltest" || strat == "failover" {
-                        if g.selected_node_id.trim().is_empty() {
-                            let snap = self.outage_snapshot();
-                            if snap.tripped || snap.outage_active {
-                                self.evaluate_outage_once().await;
-                            }
-                            return;
-                        }
-                        let Some(pinned) = self.store.get_node(&g.selected_node_id) else {
-                            let _ = self
-                                .revert_pinned_group_to_auto(&g.id, "当前选定节点已不存在")
-                                .await;
-                            return;
-                        };
                         let trigger = effective_group_failover_trigger(&g);
                         let high_lat_ms = effective_group_high_latency_ms(&g, &v);
+                        let hops = detour_chain_hops_for_group(&g, &all_nodes, &groups);
+                        let timeout_ms = compute_probe_timeout_ms(v.connect_timeout_seconds, hops);
+                        if g.selected_node_id.trim().is_empty() {
+                            if is_primary {
+                                let snap = self.outage_snapshot();
+                                if snap.tripped || snap.outage_active {
+                                    self.evaluate_outage_once().await;
+                                    continue;
+                                }
+                            }
+                            // Actively check the live member selected by urltest/failover and
+                            // immediately evict & refresh if it timed out or exceeded high latency.
+                            if let Some(ref client) = clash {
+                                let auto_tag = group_auto_tag(&g.id);
+                                if orch.has_loaded_tag(&auto_tag) {
+                                    let live_tag =
+                                        orch.resolve_live_group_selection(&auto_tag).await;
+                                    let need_refresh = if live_tag.is_empty() {
+                                        true
+                                    } else {
+                                        match client
+                                            .probe_delay(&live_tag, &v.url, timeout_ms)
+                                            .await
+                                        {
+                                            Ok(d) if d > 0 => {
+                                                let nid = base_node_id_from_tag(&live_tag);
+                                                if !live_tag.contains("--via-") && !nid.is_empty() {
+                                                    let _ = self.store.update_latency(&nid, d);
+                                                }
+                                                trigger != "unavailable_only"
+                                                    && (d as i64) >= high_lat_ms
+                                            }
+                                            _ => {
+                                                let nid = base_node_id_from_tag(&live_tag);
+                                                if !live_tag.contains("--via-") && !nid.is_empty() {
+                                                    let _ = self.store.update_latency(&nid, -1);
+                                                }
+                                                true
+                                            }
+                                        }
+                                    };
+                                    if need_refresh {
+                                        let failed_opt = if live_tag.is_empty() {
+                                            None
+                                        } else {
+                                            Some(live_tag.as_str())
+                                        };
+                                        let (_, best_delay) = self
+                                            .evict_and_refresh_auto_group(
+                                                &g,
+                                                &auto_tag,
+                                                failed_opt,
+                                                &v.url,
+                                                timeout_ms,
+                                                Some(client),
+                                            )
+                                            .await;
+                                        if best_delay <= 0 && is_primary {
+                                            self.try_evaluate_outage_once().await;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let Some(pinned) = self.store.get_node(&g.selected_node_id) else {
+                            if self
+                                .revert_pinned_group_to_auto_if_selected(
+                                    &g.id,
+                                    Some(&g.selected_node_id),
+                                    "当前选定节点已不存在",
+                                )
+                                .await
+                            {
+                                let _ = self
+                                    .evict_and_refresh_auto_group(
+                                        &g,
+                                        &group_auto_tag(&g.id),
+                                        None,
+                                        &v.url,
+                                        timeout_ms,
+                                        clash.as_ref(),
+                                    )
+                                    .await;
+                            }
+                            continue;
+                        };
                         if !g.detour_id.trim().is_empty() || !pinned.detour_id.trim().is_empty() {
-                            let clash = self.ensure_orchestrator().clash_client();
                             self.probe_upstream_detour_groups(
                                 &pinned.id,
                                 &g.id,
@@ -1544,30 +1813,65 @@ impl ApiServer {
                         match self.probe_group_member_smart(&g, &pinned, &v.url).await {
                             Ok(lat) if lat > 0 => {
                                 if trigger == "unavailable_only" || lat < high_lat_ms {
-                                    return;
+                                    continue;
                                 }
-                                let _ = self
-                                    .revert_pinned_group_to_auto(
+                                if self
+                                    .revert_pinned_group_to_auto_if_selected(
                                         &g.id,
+                                        Some(&pinned.id),
                                         &format!("延迟过高 ({lat}ms ≥ {high_lat_ms}ms)"),
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    let _ = self
+                                        .evict_and_refresh_auto_group(
+                                            &g,
+                                            &group_auto_tag(&g.id),
+                                            Some(&node_tag(&pinned.id)),
+                                            &v.url,
+                                            timeout_ms,
+                                            clash.as_ref(),
+                                        )
+                                        .await;
+                                }
                             }
                             _ => {
-                                let _ = self.revert_pinned_group_to_auto(&g.id, "不可达").await;
+                                if self
+                                    .revert_pinned_group_to_auto_if_selected(
+                                        &g.id,
+                                        Some(&pinned.id),
+                                        "不可达",
+                                    )
+                                    .await
+                                {
+                                    let (_, best_delay) = self
+                                        .evict_and_refresh_auto_group(
+                                            &g,
+                                            &group_auto_tag(&g.id),
+                                            Some(&node_tag(&pinned.id)),
+                                            &v.url,
+                                            timeout_ms,
+                                            clash.as_ref(),
+                                        )
+                                        .await;
+                                    if best_delay <= 0 && is_primary {
+                                        self.try_evaluate_outage_once().await;
+                                    }
+                                }
                             }
                         }
-                        return;
+                        continue;
                     }
-                    if !effective_group_auto_failover(&g, v.failover) {
-                        return;
+                    if strat == "loadbalance" || effective_group_auto_failover(&g, v.failover) {
+                        let _ = self
+                            .probe_and_reorder_group(&g.id, "urltest", "", &v, false)
+                            .await;
                     }
-                    let _ = self
-                        .probe_and_reorder_group(&rs.active_group_id, "urltest", "", &v, false)
-                        .await;
                 }
             }
-            return;
+            if !rs.active_group_id.is_empty() {
+                return;
+            }
         }
 
         if !v.failover || rs.active_node_id.is_empty() {
@@ -1668,18 +1972,40 @@ impl ApiServer {
         };
         let orch = self.ensure_orchestrator();
 
-        // Fast path 1: direct urltest group failure
-        if let Some(group_id) = raw_tag
-            .strip_prefix("group-")
-            .and_then(|s| s.strip_suffix("-auto"))
-        {
+        // Resolve lb-shard-<gid>-<i> to its underlying node tag so shard timeouts trigger
+        // normal node/LB eviction and failover.
+        let raw_tag = if let Some(rest) = raw_tag.strip_prefix("lb-shard-") {
+            if let Some((gid, idx_str)) = rest.rsplit_once('-') {
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    orch.live_lb_shard_targets(gid)
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or(raw_tag)
+                } else {
+                    raw_tag
+                }
+            } else {
+                raw_tag
+            }
+        } else {
+            raw_tag
+        };
+
+        // Fast path 1: direct urltest/group failure (`group-<id>-auto` or `group-<id>`)
+        if let Some(rest) = raw_tag.strip_prefix("group-") {
+            let base = rest.split("--via-").next().unwrap_or(rest);
+            let all_nodes = self.store.list_nodes();
+            let all_groups = self.store.list_groups().unwrap_or_default();
+            let group_id = if all_groups.iter().any(|g| g.id == base) {
+                base
+            } else {
+                base.strip_suffix("-auto").unwrap_or(base)
+            };
             if group_id.is_empty()
-                || !self.try_claim_group_fast_probe(group_id, Duration::from_secs(12))
+                || !self.try_claim_group_fast_probe(group_id, Duration::from_secs(8))
             {
                 return;
             }
-            let all_nodes = self.store.list_nodes();
-            let all_groups = self.store.list_groups().unwrap_or_default();
             let target_grp = all_groups.iter().find(|g| g.id == group_id).cloned();
             let hops = target_grp
                 .as_ref()
@@ -1688,20 +2014,48 @@ impl ApiServer {
             let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
             let clash = orch.clash_client();
             if let Some(ref g) = target_grp {
+                let strat = canonical_group_strategy(&g.strategy);
+                if strat == "loadbalance" {
+                    let _ = self
+                        .probe_and_reorder_group(&g.id, "urltest", "", &hs, false)
+                        .await;
+                    return;
+                }
+                if strat == "selector" && effective_group_auto_failover(g, hs.failover) {
+                    let _ = self
+                        .probe_and_reorder_group(&g.id, "urltest", "", &hs, false)
+                        .await;
+                    return;
+                }
                 let _ = tokio::time::timeout(
                     Duration::from_millis((timeout_ms + 5000) as u64),
                     self.probe_upstream_detour_groups("", &g.id, &test_url, &hs, clash.as_ref()),
                 )
                 .await;
+                let auto_tag = group_auto_tag(&g.id);
+                let live_tag = orch.resolve_live_group_selection(&auto_tag).await;
+                let failed_opt = if live_tag.is_empty() {
+                    None
+                } else {
+                    Some(live_tag.as_str())
+                };
                 let (best_tag, best_delay) = self
-                    .probe_group_with_fallback(g, &raw_tag, &test_url, timeout_ms, clash.as_ref())
+                    .evict_and_refresh_auto_group(
+                        g,
+                        &auto_tag,
+                        failed_opt,
+                        &test_url,
+                        timeout_ms,
+                        clash.as_ref(),
+                    )
                     .await;
                 if best_delay > 0 {
                     orch.append_log(
                         "system",
                         "info",
                         &format!(
-                            "检测到策略组超时，已立即并发快测切换至可用节点 {best_tag} ({best_delay}ms)"
+                            "检测到策略组「{}」超时，已立即刷新并切换至可用节点 {best_tag} ({best_delay}ms)",
+                            g.name
                         ),
                     );
                     return;
@@ -1734,9 +2088,7 @@ impl ApiServer {
         if node_id.is_empty() {
             return;
         }
-        let is_deadline_timeout = err_line
-            .to_ascii_lowercase()
-            .contains("context deadline exceeded");
+        let is_deadline_timeout = crate::orchestrator::is_explicit_timeout_line(&err_line);
 
         let now = Instant::now();
         {
@@ -1763,7 +2115,7 @@ impl ApiServer {
                 }
             }
             if let Some(last_probe) = fail.node_fast_probe_at.get(&raw_tag) {
-                if now.saturating_duration_since(*last_probe) < Duration::from_secs(12) {
+                if now.saturating_duration_since(*last_probe) < Duration::from_secs(8) {
                     return;
                 }
             }
@@ -1790,15 +2142,18 @@ impl ApiServer {
                 pinned_auto_groups.push(g.clone());
             } else if (strat == "urltest" || strat == "failover")
                 && !g.manual_pin
-                && g.selected_node_id.trim().is_empty()
                 && g.node_ids.iter().any(|mid| mid == &node_id)
             {
                 unpinned_auto_groups.push(g.clone());
-            } else if strat == "selector"
-                && g.selected_node_id == node_id
-                && effective_group_auto_failover(g, hs.failover)
-            {
-                failover_selector_groups.push(g.clone());
+            } else if strat == "selector" && effective_group_auto_failover(g, hs.failover) {
+                let effective_sel = if !g.selected_node_id.trim().is_empty() {
+                    g.selected_node_id.as_str()
+                } else {
+                    g.node_ids.first().map(String::as_str).unwrap_or("")
+                };
+                if effective_sel == node_id {
+                    failover_selector_groups.push(g.clone());
+                }
             } else if strat == "loadbalance" && g.node_ids.iter().any(|mid| mid == &node_id) {
                 loadbalance_groups.push(g.clone());
             }
@@ -1819,7 +2174,7 @@ impl ApiServer {
         let clash = orch.clash_client();
         let mut all_timed_out_triggered = false;
         for g in &unpinned_auto_groups {
-            if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(12)) {
+            if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(8)) {
                 continue;
             }
             let auto_tag = group_auto_tag(&g.id);
@@ -1832,7 +2187,14 @@ impl ApiServer {
                 )
                 .await;
                 let (best_tag, best_delay) = self
-                    .probe_group_with_fallback(g, &auto_tag, &test_url, timeout_ms, clash.as_ref())
+                    .evict_and_refresh_auto_group(
+                        g,
+                        &auto_tag,
+                        Some(&raw_tag),
+                        &test_url,
+                        timeout_ms,
+                        clash.as_ref(),
+                    )
                     .await;
                 if best_delay > 0 {
                     if best_tag == raw_tag {
@@ -1849,7 +2211,7 @@ impl ApiServer {
                             "system",
                             "info",
                             &format!(
-                                "节点 {raw_tag} 拨号超时，策略组「{}」已自动快测切换至 {best_tag} ({best_delay}ms)",
+                                "节点 {raw_tag} 拨号超时，策略组「{}」已立即驱逐失效记录并切换至 {best_tag} ({best_delay}ms)",
                                 g.name
                             ),
                         );
@@ -1862,43 +2224,63 @@ impl ApiServer {
                 }
             }
         }
-        if all_timed_out_triggered {
-            let _ = tokio::time::timeout(Duration::from_secs(22), self.try_evaluate_outage_once())
-                .await;
-            return;
-        }
 
         if pinned_auto_groups.is_empty()
             && failover_selector_groups.is_empty()
             && loadbalance_groups.is_empty()
             && !is_active_single_node
         {
+            if all_timed_out_triggered {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(22), self.try_evaluate_outage_once())
+                        .await;
+            }
             return;
         }
 
-        let node_hops =
-            detour_chain_hops_for_node(&node_id, &rs.active_group_id, &all_nodes, &groups);
-        let node_timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, node_hops);
-        if node_hops > 0 && clash.is_some() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis((node_timeout_ms + 4000) as u64),
-                self.probe_upstream_detour_groups(
-                    &node_id,
-                    &rs.active_group_id,
-                    &test_url,
-                    &hs,
-                    clash.as_ref(),
-                ),
-            )
-            .await;
+        let max_node_hops = pinned_auto_groups
+            .iter()
+            .chain(failover_selector_groups.iter())
+            .chain(loadbalance_groups.iter())
+            .map(|g| detour_chain_hops_for_node(&node_id, &g.id, &all_nodes, &groups))
+            .max()
+            .unwrap_or_else(|| {
+                detour_chain_hops_for_node(&node_id, &rs.active_group_id, &all_nodes, &groups)
+            });
+        let node_timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, max_node_hops);
+        if max_node_hops > 0 && clash.is_some() {
+            let mut visited_up = HashSet::new();
+            for g in pinned_auto_groups
+                .iter()
+                .chain(failover_selector_groups.iter())
+                .chain(loadbalance_groups.iter())
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis((node_timeout_ms + 4000) as u64),
+                    self.probe_upstream_detour_groups_dedup(
+                        &node_id,
+                        &g.id,
+                        &test_url,
+                        &hs,
+                        clash.as_ref(),
+                        &mut visited_up,
+                    ),
+                )
+                .await;
+            }
         }
 
         let mut unreachable = true;
         let mut measured_ms = 0i64;
         let is_relayed_raw_tag = raw_tag.contains("--via-");
         if orch.has_loaded_tag(&raw_tag) {
+            let fast_check_ms = if is_deadline_timeout {
+                node_timeout_ms.clamp(1200, 2500)
+            } else {
+                node_timeout_ms
+            };
             if let Ok(d) = orch
-                .probe_proxy_delay(&raw_tag, &test_url, node_timeout_ms)
+                .probe_proxy_delay(&raw_tag, &test_url, fast_check_ms)
                 .await
             {
                 if d > 0 {
@@ -1962,17 +2344,23 @@ impl ApiServer {
                 hs.connect_timeout_seconds,
                 detour_chain_hops_for_group(g, &all_nodes, &groups),
             );
-            if self.revert_pinned_group_to_auto(&g.id, &reason).await {
-                reverted = true;
-                let _ = self
-                    .probe_group_with_fallback(
+            if self
+                .revert_pinned_group_to_auto_if_selected(&g.id, Some(&node_id), &reason)
+                .await
+            {
+                let (_, best_delay) = self
+                    .evict_and_refresh_auto_group(
                         g,
                         &group_auto_tag(&g.id),
+                        Some(&raw_tag),
                         &test_url,
                         g_timeout_ms,
                         clash.as_ref(),
                     )
                     .await;
+                if best_delay > 0 {
+                    reverted = true;
+                }
             }
         }
         for g in &failover_selector_groups {
@@ -1990,7 +2378,7 @@ impl ApiServer {
         }
         if unreachable && !loadbalance_groups.is_empty() {
             for g in &loadbalance_groups {
-                if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(15)) {
+                if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(12)) {
                     continue;
                 }
                 if let Ok((_, lb_results, _)) = self
@@ -2006,7 +2394,7 @@ impl ApiServer {
                 }
             }
         }
-        if unreachable && !reverted {
+        if (unreachable && !reverted) || all_timed_out_triggered {
             let _ = tokio::time::timeout(Duration::from_secs(22), self.try_evaluate_outage_once())
                 .await;
         }
@@ -2069,7 +2457,8 @@ pub async fn handle_put_health_settings(
     if s.ensure_orchestrator().status().running
         && (prev.url != v.url
             || prev.connect_timeout_seconds != v.connect_timeout_seconds
-            || prev.high_latency_ms != v.high_latency_ms)
+            || prev.high_latency_ms != v.high_latency_ms
+            || prev.priority_rule != v.priority_rule)
     {
         let _op = s.op_mu.lock().await;
         if s.ensure_orchestrator().status().running {

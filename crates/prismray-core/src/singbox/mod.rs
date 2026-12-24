@@ -14,7 +14,8 @@ pub use clashapi::{
 };
 
 pub use compiler::{
-    compile, effective_load_balance_shards, CompileInput, CompileOutput, InterfaceDirectSubnet,
+    compile, effective_load_balance_shards, group_uses_native_load_balance, CompileInput,
+    CompileOutput, InterfaceDirectSubnet,
 };
 pub use outbounds::{
     cronet_available, format_go_duration, group_auto_tag, group_scoped_node_tag, group_tag,

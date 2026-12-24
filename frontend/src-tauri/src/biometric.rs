@@ -11,27 +11,45 @@ pub struct BiometricStatus {
 }
 
 #[cfg(target_os = "linux")]
-fn find_in_path(bin: &str) -> Option<std::path::PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let cand = dir.join(bin);
-            if cand.is_file() {
+fn find_trusted_system_bin(bin: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if bin.is_empty() || bin.contains('/') || bin.contains('\\') || bin.contains("..") {
+        return None;
+    }
+    for dir in ["/usr/bin", "/bin"] {
+        let cand = std::path::PathBuf::from(dir).join(bin);
+        if !cand.is_file() {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if let Ok(meta) = std::fs::metadata(&canon) {
+            let mode = meta.permissions().mode();
+            if meta.is_file() && meta.uid() == 0 && (mode & 0o022) == 0 && (mode & 0o111) != 0 {
                 return Some(cand);
             }
-        }
-    }
-    for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
-        let cand = std::path::PathBuf::from(dir).join(bin);
-        if cand.is_file() {
-            return Some(cand);
         }
     }
     None
 }
 
+#[cfg(target_os = "windows")]
+fn find_trusted_windows_powershell() -> Option<std::path::PathBuf> {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let ps = std::path::PathBuf::from(sys_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    ps.is_file().then_some(ps)
+}
+
 #[cfg(target_os = "linux")]
 fn current_linux_user() -> Option<String> {
-    let out = std::process::Command::new("id").arg("-un").output().ok()?;
+    let id_bin = find_trusted_system_bin("id")?;
+    let out = std::process::Command::new(id_bin)
+        .arg("-un")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -48,7 +66,7 @@ fn current_linux_user() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn has_enrolled_fprintd(user: &str) -> bool {
-    let Some(list_bin) = find_in_path("fprintd-list") else {
+    let Some(list_bin) = find_trusted_system_bin("fprintd-list") else {
         return false;
     };
     let Ok(out) = std::process::Command::new(list_bin).arg(user).output() else {
@@ -79,14 +97,14 @@ fn biometric_status_blocking() -> BiometricStatus {
     #[cfg(target_os = "linux")]
     {
         if let Some(user) = current_linux_user() {
-            if has_enrolled_fprintd(&user) && find_in_path("fprintd-verify").is_some() {
+            if has_enrolled_fprintd(&user) && find_trusted_system_bin("fprintd-verify").is_some() {
                 return BiometricStatus {
                     available: true,
                     kind: "fprintd".into(),
                     detail: "Linux Fingerprint (fprintd)".into(),
                 };
             }
-            if find_in_path("pkexec").is_some() {
+            if find_trusted_system_bin("pkexec").is_some() {
                 return BiometricStatus {
                     available: true,
                     kind: "polkit".into(),
@@ -118,18 +136,20 @@ $task = [System.WindowsRuntimeSystemExtensions]::AsTask($op)
 $task.Wait()
 Write-Output $task.Result.ToString()
 "#;
-        if let Ok(out) = std::process::Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .output()
-        {
-            let res = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if res == "Available" {
-                return BiometricStatus {
-                    available: true,
-                    kind: "windows_hello".into(),
-                    detail: "Windows Hello".into(),
-                };
+        if let Some(ps_bin) = find_trusted_windows_powershell() {
+            if let Ok(out) = std::process::Command::new(ps_bin)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+                .output()
+            {
+                let res = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if res == "Available" {
+                    return BiometricStatus {
+                        available: true,
+                        kind: "windows_hello".into(),
+                        detail: "Windows Hello".into(),
+                    };
+                }
             }
         }
         return BiometricStatus {
@@ -296,7 +316,7 @@ fn authenticate_blocking(reason: &str) -> Result<(), String> {
         let user = current_linux_user()
             .ok_or_else(|| "Unable to determine current Linux user".to_string())?;
         if has_enrolled_fprintd(&user) {
-            if let Some(verify_bin) = find_in_path("fprintd-verify") {
+            if let Some(verify_bin) = find_trusted_system_bin("fprintd-verify") {
                 let status = std::process::Command::new(verify_bin)
                     .arg(&user)
                     .status()
@@ -306,7 +326,7 @@ fn authenticate_blocking(reason: &str) -> Result<(), String> {
                 }
             }
         }
-        if let Some(pkexec_bin) = find_in_path("pkexec") {
+        if let Some(pkexec_bin) = find_trusted_system_bin("pkexec") {
             let status = std::process::Command::new(pkexec_bin)
                 .args(["--user", &user, "/bin/true"])
                 .status()
@@ -336,7 +356,9 @@ $task = [System.WindowsRuntimeSystemExtensions]::AsTask($op)
 $task.Wait()
 Write-Output $task.Result.ToString()
 "#;
-        let out = std::process::Command::new("powershell.exe")
+        let ps_bin = find_trusted_windows_powershell()
+            .ok_or_else(|| "Windows PowerShell not found in SystemRoot".to_string())?;
+        let out = std::process::Command::new(ps_bin)
             .creation_flags(CREATE_NO_WINDOW)
             .env("PRISMRAY_BIO_REASON", reason)
             .args(["-NoProfile", "-NonInteractive", "-Command", ps])

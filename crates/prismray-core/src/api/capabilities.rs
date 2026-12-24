@@ -27,6 +27,8 @@ pub struct RuntimeCapabilities {
     pub router_tproxy: FeatureCapability,
     pub single_core_mode: bool,
     pub openwrt: bool,
+    #[serde(default)]
+    pub native_load_balance: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub singbox_tags: Vec<String>,
 }
@@ -39,6 +41,7 @@ pub struct CoreMetaInfo {
     pub tags_known: bool,
     pub has_gvisor: bool,
     pub has_tailscale: bool,
+    pub has_load_balance: bool,
 }
 
 #[derive(Clone)]
@@ -110,6 +113,12 @@ pub fn parse_core_version_output(text: &str) -> CoreMetaInfo {
                         "with_tailscale" => info.has_tailscale = true,
                         _ => {}
                     }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Features:") {
+            for part in rest.trim().split(|c: char| c == ',' || c.is_whitespace()) {
+                if part.trim().eq_ignore_ascii_case("load-balance") {
+                    info.has_load_balance = true;
                 }
             }
         }
@@ -279,7 +288,31 @@ impl ApiServer {
             router_tproxy: self.router_tproxy_capability(),
             single_core_mode: single_core,
             openwrt,
+            native_load_balance: sb_meta.has_load_balance,
             singbox_tags: sb_meta.tags,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_core_version_detects_load_balance_feature() {
+        let meta = parse_core_version_output(
+            "sing-box version 1.14.4 (prismray-core)\n\
+             Environment: go1.25.5 linux/amd64\n\
+             Tags: with_gvisor,with_tailscale\n\
+             Features: load-balance\n",
+        );
+        assert!(meta.unified);
+        assert!(meta.has_gvisor);
+        assert!(meta.has_tailscale);
+        assert!(meta.has_load_balance);
+
+        let stock = parse_core_version_output("sing-box version 1.14.4\nTags: with_gvisor\n");
+        assert!(!stock.unified);
+        assert!(!stock.has_load_balance);
     }
 }

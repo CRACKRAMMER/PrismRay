@@ -35,7 +35,7 @@ def verify_full_linux_appimage(appimage_path: Path) -> None:
         env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
         run([str(appimage_path.resolve()), '--appimage-extract'], cwd=Path(tmp), env=env)
         squash = Path(tmp) / 'squashfs-root'
-        wayland_libs = list((squash / 'usr' / 'lib').glob('libwayland-client.so*')) if (squash / 'usr' / 'lib').is_dir() else []
+        wayland_libs = list((squash / 'usr' / 'lib').rglob('libwayland-client.so*')) if (squash / 'usr' / 'lib').is_dir() else []
         if wayland_libs:
             raise RuntimeError(f'AppImage still bundles host Wayland client library: {wayland_libs}')
         for bin_name in ('sing-box', 'xray'):

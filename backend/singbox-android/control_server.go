@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -170,7 +172,9 @@ func (c *coreControlServer) Close() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = c.srv.Shutdown(ctx)
+	if err := c.srv.Shutdown(ctx); err != nil {
+		_ = c.srv.Close()
+	}
 }
 
 func (c *coreControlServer) authorized(r *http.Request) bool {
@@ -276,7 +280,7 @@ func (c *coreControlServer) handlePing(w http.ResponseWriter, r *http.Request) {
 
 	var mu sync.Mutex
 	samples := make([]tailscalePingSample, 0, count)
-	_ = c.tsEp.StartTailscalePing(pingCtx, peerIP, func(res *adapter.TailscalePingResult) {
+	pingErr := c.tsEp.StartTailscalePing(pingCtx, peerIP, func(res *adapter.TailscalePingResult) {
 		if res == nil {
 			return
 		}
@@ -330,7 +334,11 @@ func (c *coreControlServer) handlePing(w http.ResponseWriter, r *http.Request) {
 		resp.AvgMs = sum / float64(okCount)
 		resp.Error = ""
 	} else if resp.Error == "" {
-		resp.Error = "ping timed out"
+		if pingErr != nil && !errors.Is(pingErr, context.Canceled) && !errors.Is(pingErr, context.DeadlineExceeded) {
+			resp.Error = pingErr.Error()
+		} else {
+			resp.Error = "ping timed out"
+		}
 	}
 	writeCtrlJSON(w, http.StatusOK, resp)
 }
@@ -391,9 +399,9 @@ func (c *coreControlServer) handleTaildropSend(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	var sentBytes int64
+	var sentBytes atomic.Int64
 	if err := c.tsEp.SendTaildropFile(r.Context(), peerStableID, cleanName, header.Size, file, func(n int64) {
-		sentBytes = n
+		sentBytes.Store(n)
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -403,7 +411,7 @@ func (c *coreControlServer) handleTaildropSend(w http.ResponseWriter, r *http.Re
 		"file_name":      cleanName,
 		"peer_stable_id": peerStableID,
 		"size":           header.Size,
-		"sent_bytes":     sentBytes,
+		"sent_bytes":     sentBytes.Load(),
 	})
 }
 

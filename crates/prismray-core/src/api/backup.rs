@@ -1010,6 +1010,43 @@ async fn handle_merge_backup(
             }
         }
     }
+    if !b.listeners.is_empty() {
+        let mut merged_listeners: HashMap<String, (String, i32)> = s
+            .store
+            .list_listeners()
+            .into_iter()
+            .map(|l| (l.id, (l.address.trim().to_ascii_lowercase(), l.port)))
+            .collect();
+        for l in &b.listeners {
+            merged_listeners.insert(
+                l.id.clone(),
+                (l.address.trim().to_ascii_lowercase(), l.port),
+            );
+        }
+        let cfg_snap = s.config_snapshot();
+        let mut used_ports: HashSet<(String, i32)> = HashSet::new();
+        for (addr, port) in merged_listeners.values() {
+            if !used_ports.insert((addr.clone(), *port)) {
+                return Err(ApiError::bad_request(format!(
+                    "duplicate listener bind {addr}:{port}"
+                )));
+            }
+            if let Some(ref c) = cfg_snap {
+                let reserved = [
+                    c.server.port as i32,
+                    c.sing_box.mixed_port as i32,
+                    c.sing_box.clash_api_port as i32,
+                    c.xray.socks_port as i32,
+                    c.xray.stats_port as i32,
+                ];
+                if reserved.contains(port) {
+                    return Err(ApiError::bad_request(format!(
+                        "listener port {port} conflicts with core service port"
+                    )));
+                }
+            }
+        }
+    }
     for g in &b.groups {
         if g.id.trim().is_empty() || g.name.trim().is_empty() {
             return Err(ApiError::bad_request("group ID and name are required"));

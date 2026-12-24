@@ -24,18 +24,24 @@ object AndroidBiometricCrypto {
     private const val PREFS_NAME = "prismray_biometric_hw"
     private const val PREF_IV = "kek_iv"
     private const val PREF_CT = "kek_ct"
+    private const val PREF_ALIAS = "kek_alias"
     private const val GCM_TAG_BITS = 128
 
     private fun loadKeyStore(): KeyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
 
-    private fun createFreshSecretKey(): SecretKey {
+    private fun activeKeyAlias(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(PREF_ALIAS, null)?.takeIf { it.isNotBlank() } ?: KEY_ALIAS
+    }
+
+    private fun createSecretKey(alias: String): SecretKey {
         val ks = loadKeyStore()
-        if (ks.containsAlias(KEY_ALIAS)) {
-            ks.deleteEntry(KEY_ALIAS)
+        if (ks.containsAlias(alias)) {
+            ks.deleteEntry(alias)
         }
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val specBuilder = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -47,34 +53,52 @@ object AndroidBiometricCrypto {
         return keyGen.generateKey()
     }
 
-    private fun getExistingSecretKey(): SecretKey? {
+    private fun getExistingSecretKey(alias: String): SecretKey? {
         val ks = loadKeyStore()
-        return ks.getKey(KEY_ALIAS, null) as? SecretKey
+        return ks.getKey(alias, null) as? SecretKey
     }
 
-    fun prepareEncryptCipher(): Cipher {
-        val key = createFreshSecretKey()
-        return Cipher.getInstance(TRANSFORMATION).apply {
+    fun prepareStagedEncryptCipher(): Pair<String, Cipher> {
+        val stagedAlias = "${KEY_ALIAS}_staged_${System.currentTimeMillis()}"
+        val key = createSecretKey(stagedAlias)
+        val cipher = Cipher.getInstance(TRANSFORMATION).apply {
             init(Cipher.ENCRYPT_MODE, key)
+        }
+        return stagedAlias to cipher
+    }
+
+    fun discardStagedKey(alias: String) {
+        try {
+            val ks = loadKeyStore()
+            if (ks.containsAlias(alias)) {
+                ks.deleteEntry(alias)
+            }
+        } catch (_: Throwable) {
         }
     }
 
-    fun persistEncryptedKek(context: Context, cipher: Cipher, kekBase64: String) {
+    fun commitStagedEncryptedKek(context: Context, stagedAlias: String, cipher: Cipher, kekBase64: String) {
+        val prevAlias = activeKeyAlias(context)
         val plain = kekBase64.toByteArray(Charsets.UTF_8)
         val ct = cipher.doFinal(plain)
         plain.fill(0)
         val iv = cipher.iv
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(PREF_ALIAS, stagedAlias)
             .putString(PREF_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
             .putString(PREF_CT, Base64.encodeToString(ct, Base64.NO_WRAP))
             .apply()
+        if (prevAlias != stagedAlias) {
+            discardStagedKey(prevAlias)
+        }
     }
 
     fun hasStoredKek(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val iv = prefs.getString(PREF_IV, null)
         val ct = prefs.getString(PREF_CT, null)
-        return !iv.isNullOrBlank() && !ct.isNullOrBlank() && getExistingSecretKey() != null
+        val alias = activeKeyAlias(context)
+        return !iv.isNullOrBlank() && !ct.isNullOrBlank() && getExistingSecretKey(alias) != null
     }
 
     fun prepareDecryptCipher(context: Context): Cipher {
@@ -82,7 +106,7 @@ object AndroidBiometricCrypto {
         val ivB64 = prefs.getString(PREF_IV, null)
             ?: throw IllegalStateException("未找到硬件生物解锁密钥，请使用主密码登录并在设置中重新开启")
         val iv = Base64.decode(ivB64, Base64.NO_WRAP)
-        val key = getExistingSecretKey()
+        val key = getExistingSecretKey(activeKeyAlias(context))
             ?: throw IllegalStateException("Android Keystore 生物密钥不存在，请使用主密码重新开启")
         return try {
             Cipher.getInstance(TRANSFORMATION).apply {
@@ -108,14 +132,17 @@ object AndroidBiometricCrypto {
     }
 
     fun clear(context: Context) {
+        val activeAlias = activeKeyAlias(context)
         try {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
         } catch (_: Throwable) {
         }
         try {
             val ks = loadKeyStore()
-            if (ks.containsAlias(KEY_ALIAS)) {
-                ks.deleteEntry(KEY_ALIAS)
+            for (alias in setOf(KEY_ALIAS, activeAlias)) {
+                if (ks.containsAlias(alias)) {
+                    ks.deleteEntry(alias)
+                }
             }
         } catch (_: Throwable) {
         }

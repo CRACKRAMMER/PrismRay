@@ -114,48 +114,259 @@ fn finish_node(mut n: Node) -> Result<Node, String> {
     Ok(n)
 }
 
+const MAX_YAML_DECODED_BYTES: usize = 16 << 20;
+const MAX_YAML_VALUE_NODES: usize = 200_000;
+const MAX_YAML_DEPTH: usize = 32;
+
+struct YamlBudget {
+    remaining_bytes: usize,
+    remaining_nodes: usize,
+}
+
+impl YamlBudget {
+    fn new() -> Self {
+        Self {
+            remaining_bytes: MAX_YAML_DECODED_BYTES,
+            remaining_nodes: MAX_YAML_VALUE_NODES,
+        }
+    }
+
+    fn charge_node<E: serde::de::Error>(&mut self) -> Result<(), E> {
+        if self.remaining_nodes == 0 {
+            return Err(E::custom("YAML subscription exceeds node budget"));
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+
+    fn charge_bytes<E: serde::de::Error>(&mut self, n: usize) -> Result<(), E> {
+        if n > self.remaining_bytes {
+            return Err(E::custom(
+                "YAML subscription exceeds memory expansion limit",
+            ));
+        }
+        self.remaining_bytes -= n;
+        Ok(())
+    }
+}
+
+struct BoundedYamlSeed<'a> {
+    budget: &'a std::cell::RefCell<YamlBudget>,
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedYamlSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.depth > MAX_YAML_DEPTH {
+            return Err(serde::de::Error::custom(
+                "YAML subscription nesting too deep",
+            ));
+        }
+        self.budget.borrow_mut().charge_node()?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BoundedYamlSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a bounded YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .unwrap_or(Value::Null))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.budget.borrow_mut().charge_bytes(v.len())?;
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.budget.borrow_mut().charge_bytes(v.len())?;
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        serde::de::DeserializeSeed::deserialize(
+            BoundedYamlSeed {
+                budget: self.budget,
+                depth: self.depth + 1,
+            },
+            deserializer,
+        )
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(BoundedYamlSeed {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })? {
+            out.push(elem);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some(k) = map.next_key_seed(BoundedYamlSeed {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })? {
+            let key_str = match k {
+                Value::String(s) => s,
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                other => other.to_string(),
+            };
+            let v = map.next_value_seed(BoundedYamlSeed {
+                budget: self.budget,
+                depth: self.depth + 1,
+            })?;
+            out.insert(key_str, v);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+fn is_yaml_anchor_or_alias_token(tok: &str, sigil: char) -> bool {
+    let Some(rest) = tok.strip_prefix(sigil) else {
+        return false;
+    };
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    !first.is_whitespace() && !matches!(first, ',' | '[' | ']' | '{' | '}' | ':' | '#' | '"' | '\'')
+}
+
+fn count_yaml_anchors_and_aliases(content: &str) -> (usize, usize, usize) {
+    let mut doc_count = 0usize;
+    let mut anchor_count = 0usize;
+    let mut alias_count = 0usize;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            doc_count += 1;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        // Walk characters skipping single/double quoted literals and comments.
+        let mut chars = trimmed.chars().peekable();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut token = String::new();
+        let mut flush_token = |tok: &mut String| {
+            if !tok.is_empty() {
+                if is_yaml_anchor_or_alias_token(tok, '&') {
+                    anchor_count += 1;
+                } else if is_yaml_anchor_or_alias_token(tok, '*') {
+                    alias_count += 1;
+                }
+                tok.clear();
+            }
+        };
+        while let Some(c) = chars.next() {
+            if in_single {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        let _ = chars.next();
+                    } else {
+                        in_single = false;
+                    }
+                }
+                continue;
+            }
+            if in_double {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == '"' {
+                    in_double = false;
+                }
+                continue;
+            }
+            match c {
+                '\'' => {
+                    flush_token(&mut token);
+                    in_single = true;
+                }
+                '"' => {
+                    flush_token(&mut token);
+                    in_double = true;
+                }
+                '#' if token.is_empty() => break,
+                ch if ch.is_whitespace() || matches!(ch, ',' | '[' | ']' | '{' | '}') => {
+                    flush_token(&mut token);
+                }
+                ch => token.push(ch),
+            }
+        }
+        flush_token(&mut token);
+    }
+    (doc_count, anchor_count, alias_count)
+}
+
 pub(crate) fn parse_structured_resilient(
     content: &str,
 ) -> Result<SubscriptionImportResult, String> {
     // Reject multiple YAML documents explicitly (matching Go yaml.NewDecoder extra check).
     let root: Value = serde_json::from_str(content).or_else(|_| {
-        // Check for multi-document separator line `\n---` and YAML anchor/alias bomb patterns
-        let mut doc_count = 0usize;
-        let mut anchor_count = 0usize;
-        let mut alias_count = 0usize;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed == "---" {
-                doc_count += 1;
-            }
-            if trimmed.starts_with('#') {
-                continue;
-            }
-            // Count YAML anchor (`&name`) and alias (`*name`) tokens outside simple quoted strings
-            for tok in trimmed
-                .split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '{' | '}'))
-            {
-                if tok.len() >= 2
-                    && tok.starts_with('&')
-                    && tok.as_bytes()[1].is_ascii_alphanumeric()
-                {
-                    anchor_count += 1;
-                } else if tok.len() >= 2
-                    && tok.starts_with('*')
-                    && tok.as_bytes()[1].is_ascii_alphanumeric()
-                {
-                    alias_count += 1;
-                }
-            }
-        }
+        let (doc_count, anchor_count, alias_count) = count_yaml_anchors_and_aliases(content);
         if doc_count > 1 {
             return Err("multiple YAML documents are not supported".to_string());
         }
         if anchor_count > 64 || alias_count > 256 {
             return Err("YAML subscription contains excessive anchors/aliases".to_string());
         }
-        serde_yaml_ng::from_str::<Value>(content)
-            .map_err(|_| "invalid JSON/YAML subscription".to_string())
+        use serde::de::DeserializeSeed;
+        let budget = std::cell::RefCell::new(YamlBudget::new());
+        let de = serde_yaml_ng::Deserializer::from_str(content);
+        BoundedYamlSeed {
+            budget: &budget,
+            depth: 0,
+        }
+        .deserialize(de)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("budget") || msg.contains("expansion limit") || msg.contains("too deep")
+            {
+                msg
+            } else {
+                "invalid JSON/YAML subscription".to_string()
+            }
+        })
     })?;
 
     let mut res = SubscriptionImportResult::default();
@@ -621,7 +832,10 @@ fn xray_node(m: &Map<String, Value>) -> Result<Option<Node>, String> {
 }
 
 pub fn parse_vmess_uri(uri: &str) -> Result<Node, String> {
-    let payload = if uri.len() >= 8 && uri[..8].eq_ignore_ascii_case("vmess://") {
+    let payload = if uri
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("vmess://"))
+    {
         &uri[8..]
     } else {
         uri

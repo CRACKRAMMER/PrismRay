@@ -96,6 +96,58 @@ export async function encodeRoutingShareString(profile: RoutingProfile): Promise
   return ROUTING_SHARE_PLAIN_PREFIX + bytesToBase64Url(rawBytes);
 }
 
+function sanitizeStringList(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val.filter((item): item is string => typeof item === "string").map((s) => s.trim()).filter(Boolean);
+}
+
+function sanitizeNumberList(val: unknown): number[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .map((item) => (typeof item === "number" ? item : typeof item === "string" ? Number.parseInt(item, 10) : NaN))
+    .filter((n) => Number.isFinite(n) && n > 0 && n <= 65535);
+}
+
+function sanitizeRoutingRule(raw: unknown, idx: number): RoutingProfile["custom_rules"][number] | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const rule: RoutingProfile["custom_rules"][number] = {
+    id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : `imported-rule-${idx + 1}`,
+    name: typeof r.name === "string" ? r.name.trim() : "",
+    enabled: typeof r.enabled === "boolean" ? r.enabled : true,
+    outbound: typeof r.outbound === "string" && r.outbound.trim() ? r.outbound.trim() : "proxy",
+  };
+  const strFields = [
+    "domains",
+    "domain_suffix",
+    "domain_keyword",
+    "domain_regex",
+    "ip_cidr",
+    "source_ip_cidr",
+    "rule_set",
+    "network",
+    "port_range",
+    "process_name",
+    "process_path",
+    "package_name",
+    "protocol",
+    "inbound",
+  ] as const;
+  for (const field of strFields) {
+    const cleaned = sanitizeStringList(r[field]);
+    if (cleaned.length > 0) {
+      rule[field] = cleaned;
+    }
+  }
+  const ports = sanitizeNumberList(r.port);
+  if (ports.length > 0) rule.port = ports;
+  const sourcePorts = sanitizeNumberList(r.source_port);
+  if (sourcePorts.length > 0) rule.source_port = sourcePorts;
+  if (typeof r.ip_is_private === "boolean" && r.ip_is_private) rule.ip_is_private = true;
+  if (typeof r.invert === "boolean" && r.invert) rule.invert = true;
+  return rule;
+}
+
 function extractRoutingProfile(parsed: unknown): RoutingProfile {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Invalid routing profile JSON object");
@@ -119,26 +171,84 @@ function extractRoutingProfile(parsed: unknown): RoutingProfile {
 
   const modeRaw = typeof candidate.mode === "string" ? candidate.mode.trim() : "rule";
   const mode = modeRaw === "global" || modeRaw === "direct" ? modeRaw : "rule";
-  const customRules = Array.isArray(candidate.custom_rules) ? candidate.custom_rules : [];
+  const customRules = Array.isArray(candidate.custom_rules)
+    ? candidate.custom_rules
+        .map((r, i) => sanitizeRoutingRule(r, i))
+        .filter((r): r is NonNullable<typeof r> => r !== null)
+    : [];
 
   const bypassLan = typeof candidate.bypass_lan === "boolean" ? candidate.bypass_lan : true;
+  const ruleStrategyRaw = typeof candidate.rule_strategy === "string" ? candidate.rule_strategy.trim() : "";
+  const rule_strategy =
+    ruleStrategyRaw === "whitelist" || ruleStrategyRaw === "blacklist" || ruleStrategyRaw === "custom"
+      ? ruleStrategyRaw
+      : undefined;
+  const blacklistRaw = typeof candidate.blacklist_rule_set === "string" ? candidate.blacklist_rule_set.trim() : "";
+  const blacklist_rule_set = blacklistRaw === "gfw" || blacklistRaw === "not_cn" ? blacklistRaw : undefined;
+  const customFinalRaw = typeof candidate.custom_final_outbound === "string" ? candidate.custom_final_outbound.trim() : "";
+  const custom_final_outbound = customFinalRaw === "direct" || customFinalRaw === "proxy" ? customFinalRaw : undefined;
+  const outageRaw = typeof candidate.outage_policy === "string" ? candidate.outage_policy.trim() : "";
+  const outage_policy =
+    outageRaw === "kill_switch" || outageRaw === "keep_retrying" || outageRaw === "direct_fallback"
+      ? outageRaw
+      : undefined;
+  const perAppRaw = typeof candidate.per_app_mode === "string" ? candidate.per_app_mode.trim() : "";
+  const per_app_mode =
+    perAppRaw === "all" || perAppRaw === "whitelist" || perAppRaw === "blacklist" ? perAppRaw : undefined;
+  const webrtcRaw = typeof candidate.webrtc_mode === "string" ? candidate.webrtc_mode.trim() : "";
+  const webrtc_mode =
+    webrtcRaw === "direct" || webrtcRaw === "block" || webrtcRaw === "proxy" ? webrtcRaw : undefined;
 
   return {
-    ...(candidate as unknown as RoutingProfile),
     mode,
+    ...(rule_strategy ? { rule_strategy } : {}),
+    ...(blacklist_rule_set ? { blacklist_rule_set } : {}),
+    ...(custom_final_outbound ? { custom_final_outbound } : {}),
     block_ads: typeof candidate.block_ads === "boolean" ? candidate.block_ads : true,
     bypass_lan: bypassLan,
     allow_lan_broadcast:
       bypassLan && typeof candidate.allow_lan_broadcast === "boolean" ? candidate.allow_lan_broadcast : false,
     bypass_cn: typeof candidate.bypass_cn === "boolean" ? candidate.bypass_cn : true,
+    ...(typeof candidate.bypass_proxy_nodes === "boolean" ? { bypass_proxy_nodes: candidate.bypass_proxy_nodes } : {}),
+    ...(typeof candidate.bypass_proxy_nodes_auto_reload === "boolean"
+      ? { bypass_proxy_nodes_auto_reload: candidate.bypass_proxy_nodes_auto_reload }
+      : {}),
+    ...(typeof candidate.bypass_system_tailscale === "boolean"
+      ? { bypass_system_tailscale: candidate.bypass_system_tailscale }
+      : {}),
+    ...(typeof candidate.disable_ipv6 === "boolean" ? { disable_ipv6: candidate.disable_ipv6 } : {}),
+    ...(typeof candidate.pre_resolve_ipv4 === "boolean" ? { pre_resolve_ipv4: candidate.pre_resolve_ipv4 } : {}),
     local_dns: typeof candidate.local_dns === "string" && candidate.local_dns.trim() ? candidate.local_dns.trim() : "223.5.5.5",
     remote_dns:
       typeof candidate.remote_dns === "string" && candidate.remote_dns.trim()
         ? candidate.remote_dns.trim()
         : "https://1.1.1.1/dns-query",
+    ...(typeof candidate.domain_strategy === "string" && candidate.domain_strategy.trim()
+      ? { domain_strategy: candidate.domain_strategy.trim() }
+      : {}),
+    ...(typeof candidate.hijack_dns === "boolean" ? { hijack_dns: candidate.hijack_dns } : {}),
+    ...(typeof candidate.fake_ip === "boolean" ? { fake_ip: candidate.fake_ip } : {}),
+    ...(typeof candidate.fake_ip_v4_range === "string" && candidate.fake_ip_v4_range.trim()
+      ? { fake_ip_v4_range: candidate.fake_ip_v4_range.trim() }
+      : {}),
+    ...(typeof candidate.fake_ip_v6_range === "string" && candidate.fake_ip_v6_range.trim()
+      ? { fake_ip_v6_range: candidate.fake_ip_v6_range.trim() }
+      : {}),
+    ...(Array.isArray(candidate.fake_ip_filter) ? { fake_ip_filter: sanitizeStringList(candidate.fake_ip_filter) } : {}),
+    ...(typeof candidate.kill_switch === "boolean" ? { kill_switch: candidate.kill_switch } : {}),
+    ...(outage_policy ? { outage_policy } : {}),
+    ...(webrtc_mode ? { webrtc_mode } : {}),
+    ...(typeof candidate.webrtc_exempt_p2p === "boolean" ? { webrtc_exempt_p2p: candidate.webrtc_exempt_p2p } : {}),
+    ...(typeof candidate.log_level === "string" && candidate.log_level.trim()
+      ? { log_level: candidate.log_level.trim() }
+      : {}),
+    ...(per_app_mode ? { per_app_mode } : {}),
+    ...(Array.isArray(candidate.per_app_packages)
+      ? { per_app_packages: sanitizeStringList(candidate.per_app_packages) }
+      : {}),
     custom_rules_enabled:
       typeof candidate.custom_rules_enabled === "boolean" ? candidate.custom_rules_enabled : true,
-    custom_rules: customRules as RoutingProfile["custom_rules"],
+    custom_rules: customRules,
   };
 }
 

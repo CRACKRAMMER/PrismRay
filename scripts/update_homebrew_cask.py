@@ -36,6 +36,19 @@ def parse_checksums_file(path: Path) -> dict[str, str]:
     return mapping
 
 
+def resolve_macos_dmg(sums: dict[str, str], version: str, variant: str) -> tuple[str, str]:
+    """Resolve SHA-256 and Cask URL asset template, preferring versioned release names."""
+    ver = normalize_version(version)
+    versioned_file = f'prismray-v{ver}-macos-arm64-{variant}.dmg'
+    versioned_template = f'prismray-v#{{version}}-macos-arm64-{variant}.dmg'
+    legacy_file = f'prismray-macos-arm64-{variant}.dmg'
+    if versioned_file in sums:
+        return sums[versioned_file], versioned_template
+    if legacy_file in sums:
+        return sums[legacy_file], legacy_file
+    return '', versioned_template
+
+
 def render_cask(
     *,
     token: str,
@@ -97,6 +110,8 @@ def update_tap_casks(
     version: str,
     sha256_full: str = '',
     sha256_lite: str = '',
+    asset_full: str = 'prismray-v#{version}-macos-arm64-full.dmg',
+    asset_lite: str = 'prismray-v#{version}-macos-arm64-lite.dmg',
     repo: str = DEFAULT_REPO,
 ) -> list[Path]:
     casks_dir = tap_dir / 'Casks'
@@ -110,7 +125,7 @@ def update_tap_casks(
                 token='prismray',
                 version=version,
                 sha256=sha256_full,
-                asset_name='prismray-macos-arm64-full.dmg',
+                asset_name=asset_full,
                 conflict_token='prismray-lite',
                 desc='Cross-platform dual-core proxy client (Full edition with bundled sing-box & Xray)',
                 repo=repo,
@@ -126,7 +141,7 @@ def update_tap_casks(
                 token='prismray-lite',
                 version=version,
                 sha256=sha256_lite,
-                asset_name='prismray-macos-arm64-lite.dmg',
+                asset_name=asset_lite,
                 conflict_token='prismray',
                 desc='Cross-platform dual-core proxy client (Lite edition, downloads cores on demand)',
                 repo=repo,
@@ -146,22 +161,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--version', required=True, help='Release version (e.g. 1.0.0 or v1.0.0)')
     parser.add_argument('--repo', default=DEFAULT_REPO, help='GitHub owner/repo hosting release DMGs')
     parser.add_argument('--checksums', type=Path, default=None, help='Path to SHA256SUMS.txt containing macOS DMGs')
-    parser.add_argument('--sha256-full', default='', help='Explicit SHA-256 for prismray-macos-arm64-full.dmg')
-    parser.add_argument('--sha256-lite', default='', help='Explicit SHA-256 for prismray-macos-arm64-lite.dmg')
+    parser.add_argument('--sha256-full', default='', help='Explicit SHA-256 for macOS Full DMG')
+    parser.add_argument('--sha256-lite', default='', help='Explicit SHA-256 for macOS Lite DMG')
     args = parser.parse_args(argv)
 
     sha_full = args.sha256_full.strip()
     sha_lite = args.sha256_lite.strip()
+    asset_full = 'prismray-v#{version}-macos-arm64-full.dmg'
+    asset_lite = 'prismray-v#{version}-macos-arm64-lite.dmg'
     if args.checksums is not None:
         sums = parse_checksums_file(args.checksums)
-        sha_full = sha_full or sums.get('prismray-macos-arm64-full.dmg', '')
-        sha_lite = sha_lite or sums.get('prismray-macos-arm64-lite.dmg', '')
+        found_full, asset_full = resolve_macos_dmg(sums, args.version, 'full')
+        found_lite, asset_lite = resolve_macos_dmg(sums, args.version, 'lite')
+        sha_full = sha_full or found_full
+        sha_lite = sha_lite or found_lite
 
     written = update_tap_casks(
         tap_dir=args.tap_dir,
         version=args.version,
         sha256_full=sha_full,
         sha256_lite=sha_lite,
+        asset_full=asset_full,
+        asset_lite=asset_lite,
         repo=args.repo,
     )
     for path in written:

@@ -6,6 +6,13 @@ PrismRay 的所有重要变更均记录于此文件。
 
 ## [未发布]
 
+## [2.1.0] - 2026-12-24
+
+- **原生按连接负载均衡（`random` / `round_robin`）**：在统一 `sing-box` 封装（`backend/singbox-android`，版本输出 `Features: load-balance`）中注册自定义 `load-balance` 出站，支持按连接随机与轮询调度、失败冷却、连接内重试及后台 URLTest 探测；补齐 `load_balance_mode` 数据库持久化、HTTP API、编译输出及中英文界面配置项，检测到旧版 `sing-box` 内核时自动回退至 `domain_hash`，不影响自定义分流规则。
+- **策略组超时驱逐与故障切换修复**：在 `evict_and_refresh_auto_group` 中新增逐节点 `/proxies/{tag}/delay` 探测以驱逐过期 URLTest 历史并持久化 `-1` 延迟；将出站 TLS `handshake_timeout` 与 `connect_timeout_seconds` 对齐；将 `failover` 的 `unavailable_only` 容差上限收敛至 `30000` 以消除 `uint16` 回绕；启动时对全部 `group-*` 与 `lb-shard-*` 执行 `cache.db` 校准；修复 ID 以 `-auto` 结尾的策略组选路跳过问题，并完善 `LB-1` 活分片对比驱逐与后台次级组巡检。
+- **控制面、原生外壳、前端与脚本安全及缺陷修复**：加固 `system-proxy.json` 恢复命令白名单、SSRF DoH/CNAME/本地 DNS 校验、订阅删除原子化与前缀隔离、YAML 锚点流式内存预算、Shadowsocks UTF-8 `%` 链接解码、锁态 fail-closed 拦截、Xray 运行时随机 SOCKS5 凭据与日志脱敏、Android/Tauri 生命周期与生物识别资源清理，以及打包脚本原子写入与 SHA-256 校验。
+- **分层端到端测试与版本化发布附件**：在 `tests/e2e/` 新增纯标准库分层 E2E 测试并接入 CI，覆盖控制面 API/WS、真实内核故障切换、按连接负载均衡与安全回归；将带版本号的发布附件命名（`prismray-v<VERSION>-...`）固化到发布脚本、发布说明、Homebrew Cask 识别与文档中，同时保留 `SHA256SUMS.txt`、`ARCH-SHA256SUMS.txt` 与无桌面压缩包内目录结构。
+
 ## [2.0.2] - 2026-12-20
 
 - 修复 Android 横屏时侧栏导航被挤压、系统栏遮挡标题的问题。系统栏图标随应用明暗主题切换。

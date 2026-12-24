@@ -107,6 +107,7 @@ pub struct ApplyInput {
     pub system_tailscale: Option<SystemTailscaleInfo>,
     pub system_zerotier: Option<SystemZeroTierInfo>,
     pub tun_exclude_interfaces: Option<Vec<String>>,
+    pub supports_native_load_balance: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -279,6 +280,7 @@ pub struct Orchestrator {
     last_fail_emit: Mutex<HashMap<String, Instant>>,
     ts_telemetry: RwLock<TsTelemetry>,
     android_sandbox_sem: Arc<Semaphore>,
+    child_extra_env: RwLock<Vec<(String, String)>>,
 }
 
 impl Orchestrator {
@@ -348,7 +350,12 @@ impl Orchestrator {
             last_fail_emit: Mutex::new(HashMap::new()),
             ts_telemetry: RwLock::new(TsTelemetry::default()),
             android_sandbox_sem: Arc::new(Semaphore::new(1)),
+            child_extra_env: RwLock::new(Vec::new()),
         })
+    }
+
+    pub fn set_child_extra_env(&self, extra: Vec<(String, String)>) {
+        *self.child_extra_env.write().unwrap() = extra;
     }
 
     pub fn set_binaries(&self, singbox_path: &str, xray_path: &str) {
@@ -545,35 +552,57 @@ impl Orchestrator {
         }
         let _ = self.log_tx.send(entry);
 
-        if core == "sing-box" {
-            self.inspect_tailscale_log(&eff_level, &msg);
+        if core == "sing-box" || core == "xray" {
+            if core == "sing-box" {
+                self.inspect_tailscale_log(&eff_level, &msg);
+            }
             if is_outbound_failure_line(&eff_level, &msg) {
-                if let Some(cap) = outbound_node_log_re().captures(&msg) {
-                    if let Some(m) = cap.get(1) {
-                        let tag = m.as_str().to_string();
-                        let allow = {
-                            let mut th = self.last_fail_emit.lock().unwrap();
-                            let now = Instant::now();
-                            if th.len() > 256 {
-                                th.retain(|_, ts| {
-                                    now.duration_since(*ts) < Duration::from_secs(300)
-                                });
-                            }
-                            let ok = th.get(&tag).is_none_or(|prev| {
-                                now.duration_since(*prev) >= Duration::from_millis(500)
+                let mut matched_tag = if core == "sing-box" {
+                    outbound_node_log_re()
+                        .captures(&msg)
+                        .and_then(|cap| cap.get(1))
+                        .map(|m| m.as_str().to_string())
+                } else {
+                    xray_bridge_out_re()
+                        .captures(&msg)
+                        .and_then(|cap| cap.get(1))
+                        .map(|m| format!("node-{}", m.as_str()))
+                };
+                // Remote DNS detour timeouts often omit the outbound[tag] prefix; attribute them
+                // to the active proxy outbound when running in non-direct mode.
+                if matched_tag.is_none()
+                    && core == "sing-box"
+                    && msg.to_ascii_lowercase().contains("dns: exchange failed")
+                {
+                    let active_tag = self.state.read().unwrap().active_tag.clone();
+                    if active_tag.starts_with("node-") || active_tag.starts_with("group-") {
+                        matched_tag = Some(active_tag);
+                    }
+                }
+                if let Some(tag) = matched_tag {
+                    let is_timeout = is_explicit_timeout_line(&msg);
+                    let throttle_key =
+                        format!("{tag}|{}", if is_timeout { "timeout" } else { "err" });
+                    let allow = {
+                        let mut th = self.last_fail_emit.lock().unwrap();
+                        let now = Instant::now();
+                        if th.len() > 256 {
+                            th.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
+                        }
+                        let ok = th.get(&throttle_key).is_none_or(|prev| {
+                            now.duration_since(*prev) >= Duration::from_millis(120)
+                        });
+                        if ok {
+                            th.insert(throttle_key, now);
+                        }
+                        ok
+                    };
+                    if allow {
+                        if let Some(cb) = self.on_outbound_failure.read().unwrap().clone() {
+                            let msg_cp = msg;
+                            tokio::spawn(async move {
+                                cb(tag, msg_cp);
                             });
-                            if ok {
-                                th.insert(tag.clone(), now);
-                            }
-                            ok
-                        };
-                        if allow {
-                            if let Some(cb) = self.on_outbound_failure.read().unwrap().clone() {
-                                let msg_cp = msg;
-                                tokio::spawn(async move {
-                                    cb(tag, msg_cp);
-                                });
-                            }
                         }
                     }
                 }
@@ -627,7 +656,24 @@ impl Orchestrator {
             }
         };
         let include_naive = cronet_available(&sb_bin);
-        let topo_hash = topology_fingerprint(&input, include_naive);
+        let supports_native_load_balance = input.supports_native_load_balance
+            || crate::api::capabilities::detect_core_meta(&sb_bin).has_load_balance;
+        if !supports_native_load_balance
+            && input.groups.iter().any(|g| {
+                canonical_group_strategy(&g.strategy) == "loadbalance"
+                    && matches!(
+                        crate::storage::canonical_load_balance_mode(&g.load_balance_mode),
+                        "random" | "round_robin"
+                    )
+            })
+        {
+            self.append_log(
+                "system",
+                "warn",
+                "当前 sing-box 核心不支持原生按连接负载均衡，已自动回退至域名分片模式 (domain_hash)",
+            );
+        }
+        let topo_hash = topology_fingerprint(&input, include_naive, supports_native_load_balance);
 
         if self.try_hot_switch(&input, &topo_hash).await {
             self.state.write().unwrap().last_apply_input = Some(input);
@@ -656,6 +702,8 @@ impl Orchestrator {
             }
         }
 
+        let xray_bridge_user = format!("prx-{}", random_hex_secret(8));
+        let xray_bridge_pass = random_hex_secret(16);
         let mut xray_specs: Vec<BridgeSpec> = Vec::new();
         let mut bridge_ports: HashMap<String, i32> = HashMap::new();
         for n in &input.nodes {
@@ -670,7 +718,12 @@ impl Orchestrator {
             xray_specs.push(BridgeSpec {
                 node: n.clone(),
                 listen_port: p,
+                auth_username: xray_bridge_user.clone(),
+                auth_password: xray_bridge_pass.clone(),
             });
+        }
+        if !xray_specs.is_empty() {
+            self.register_literal_secret(&xray_bridge_pass);
         }
 
         let _ = std::fs::create_dir_all(&self.work_dir);
@@ -773,6 +826,16 @@ impl Orchestrator {
             android_tun_mtu: input.android_tun_mtu,
             android_app_packages: app_packages.clone(),
             xray_bridge_ports: bridge_ports,
+            xray_bridge_username: if xray_specs.is_empty() {
+                String::new()
+            } else {
+                xray_bridge_user
+            },
+            xray_bridge_password: if xray_specs.is_empty() {
+                String::new()
+            } else {
+                xray_bridge_pass
+            },
             include_naive,
             cache_file_path: cache_db_path.to_string_lossy().into_owned(),
             high_latency_ms: input.high_latency_ms,
@@ -785,6 +848,7 @@ impl Orchestrator {
             system_tailscale: input.system_tailscale.clone(),
             system_zerotier: input.system_zerotier.clone(),
             tun_exclude_interfaces: input.tun_exclude_interfaces.clone(),
+            supports_native_load_balance,
             ..Default::default()
         })
         .map_err(|e| {
@@ -890,24 +954,28 @@ impl Orchestrator {
             };
             xp.cfg_path = xray_cfg_path.clone();
             x_guard = ManagedProcGuard::new(xp);
-            if let Err(e) = wait_port_or_exit(
-                xray_specs[0].listen_port,
-                Duration::from_secs(3),
-                &mut x_guard.as_mut().unwrap().exited_rx,
-            )
-            .await
-            {
-                x_guard.shutdown().await;
-                let msg =
-                    self.redact_string(&format!("xray coprocessor failed to become ready: {e}"));
-                self.append_log("xray", "error", &msg);
-                self.set_last_error(&msg);
-                if allow_rollback {
-                    if let Some(prev) = prev_apply {
-                        self.rollback_apply(prev).await;
+            for spec in &xray_specs {
+                if let Err(e) = wait_port_or_exit(
+                    spec.listen_port,
+                    Duration::from_secs(3),
+                    &mut x_guard.as_mut().unwrap().exited_rx,
+                )
+                .await
+                {
+                    x_guard.shutdown().await;
+                    let msg = self.redact_string(&format!(
+                        "xray coprocessor failed to become ready on port {}: {e}",
+                        spec.listen_port
+                    ));
+                    self.append_log("xray", "error", &msg);
+                    self.set_last_error(&msg);
+                    if allow_rollback {
+                        if let Some(prev) = prev_apply {
+                            self.rollback_apply(prev).await;
+                        }
                     }
+                    return Err(msg);
                 }
-                return Err(msg);
             }
             self.append_log(
                 "system",
@@ -1141,9 +1209,19 @@ impl Orchestrator {
         }
         drop(startup_files);
 
-        // Guard against stale cache.db resurrecting block-out or old selection
-        if !compiled.active_tag.is_empty() {
-            if let Ok(p_resp) = clash_client.get_proxies(Duration::from_secs(3)).await {
+        let mut sel_map = HashMap::new();
+        for g in &input.groups {
+            let target =
+                desired_group_target_tag(g, &compiled.included_tags, &input.health_priority_rule);
+            if !target.is_empty() {
+                sel_map.insert(g.id.clone(), target);
+            }
+        }
+
+        // Guard against stale cache.db resurrecting block-out or old selections across
+        // proxy, group-<id>, and lb-shard-<id>-<i> selectors.
+        if let Ok(p_resp) = clash_client.get_proxies(Duration::from_secs(3)).await {
+            if !compiled.active_tag.is_empty() {
                 if let Some(proxy_info) = p_resp.proxies.get("proxy") {
                     if !proxy_info.now.is_empty() && proxy_info.now != compiled.active_tag {
                         let _ = clash_client
@@ -1152,14 +1230,27 @@ impl Orchestrator {
                     }
                 }
             }
-        }
-
-        let mut sel_map = HashMap::new();
-        for g in &input.groups {
-            let target =
-                desired_group_target_tag(g, &compiled.included_tags, &input.health_priority_rule);
-            if !target.is_empty() {
-                sel_map.insert(g.id.clone(), target);
+            for (gid, desired_target) in &sel_map {
+                let gtag = group_tag(gid);
+                if let Some(g_info) = p_resp.proxies.get(&gtag) {
+                    if !g_info.now.is_empty() && g_info.now != *desired_target {
+                        let _ = clash_client
+                            .select_proxy(&gtag, desired_target, Duration::from_secs(3))
+                            .await;
+                    }
+                }
+            }
+            for (gid, targets) in &compiled.lb_shard_targets {
+                for (i, member_tag) in targets.iter().enumerate() {
+                    let sel_tag = lb_shard_selector_tag(gid, i);
+                    if let Some(s_info) = p_resp.proxies.get(&sel_tag) {
+                        if !s_info.now.is_empty() && s_info.now != *member_tag {
+                            let _ = clash_client
+                                .select_proxy(&sel_tag, member_tag, Duration::from_secs(3))
+                                .await;
+                        }
+                    }
+                }
             }
         }
 
@@ -1401,6 +1492,44 @@ impl Orchestrator {
         clash.probe_delay(tag, test_url, timeout_ms).await
     }
 
+    pub fn live_lb_shard_targets(&self, group_id: &str) -> Vec<String> {
+        let st = self.state.read().unwrap();
+        if !st.running {
+            return Vec::new();
+        }
+        st.lb_shard_targets
+            .get(group_id.trim())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub async fn set_lb_shards_direct(&self, group_id: &str) {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return;
+        }
+        let (clash, included, targets) = {
+            let st = self.state.read().unwrap();
+            if !st.running {
+                return;
+            }
+            (
+                st.clash.clone(),
+                st.included_tags.clone(),
+                st.lb_shard_targets.get(gid).cloned().unwrap_or_default(),
+            )
+        };
+        let Some(clash) = clash else { return };
+        for i in 0..targets.len() {
+            let sel_tag = lb_shard_selector_tag(gid, i);
+            if included.contains(&sel_tag) {
+                let _ = clash
+                    .select_proxy(&sel_tag, "direct", Duration::from_secs(3))
+                    .await;
+            }
+        }
+    }
+
     pub async fn set_lb_shards_blocked(&self, group_id: &str, blocked: bool) {
         let gid = group_id.trim();
         if gid.is_empty() {
@@ -1521,8 +1650,13 @@ impl Orchestrator {
             return out;
         };
         for tag in res.proxies.keys() {
-            if !tag.starts_with("group-") || tag.ends_with("-auto") || tag.contains("--via-") {
+            if !tag.starts_with("group-") || tag.contains("--via-") {
                 continue;
+            }
+            if let Some(parent) = tag.strip_suffix("-auto") {
+                if res.proxies.contains_key(parent) {
+                    continue;
+                }
             }
             let mut curr = tag.clone();
             let mut seen = HashSet::new();
@@ -2050,6 +2184,8 @@ impl Orchestrator {
             });
         }
 
+        let probe_xray_user = format!("prx-{}", random_hex_secret(8));
+        let probe_xray_pass = random_hex_secret(16);
         let mut xray_specs = Vec::new();
         let mut bridge_ports = HashMap::new();
         for n in &compile_nodes {
@@ -2060,11 +2196,16 @@ impl Orchestrator {
                         xray_specs.push(BridgeSpec {
                             node: n.clone(),
                             listen_port: p,
+                            auth_username: probe_xray_user.clone(),
+                            auth_password: probe_xray_pass.clone(),
                         });
                     }
                     Err(e) => return fail_all(e),
                 }
             }
+        }
+        if !xray_specs.is_empty() {
+            self.register_literal_secret(&probe_xray_pass);
         }
 
         let mut x_guard = ManagedProcGuard::none();
@@ -2112,15 +2253,17 @@ impl Orchestrator {
                 Err(e) => return fail_all(e),
             };
             x_guard = ManagedProcGuard::new(xp);
-            if let Err(e) = wait_port_or_exit(
-                xray_specs[0].listen_port,
-                Duration::from_secs(3),
-                &mut x_guard.as_mut().unwrap().exited_rx,
-            )
-            .await
-            {
-                x_guard.shutdown().await;
-                return fail_all(format!("probe xray failed: {e}"));
+            for spec in &xray_specs {
+                if let Err(e) = wait_port_or_exit(
+                    spec.listen_port,
+                    Duration::from_secs(3),
+                    &mut x_guard.as_mut().unwrap().exited_rx,
+                )
+                .await
+                {
+                    x_guard.shutdown().await;
+                    return fail_all(format!("probe xray failed: {e}"));
+                }
             }
         }
 
@@ -2169,6 +2312,16 @@ impl Orchestrator {
                 ..RoutingProfile::default_profile()
             },
             xray_bridge_ports: bridge_ports,
+            xray_bridge_username: if xray_specs.is_empty() {
+                String::new()
+            } else {
+                probe_xray_user
+            },
+            xray_bridge_password: if xray_specs.is_empty() {
+                String::new()
+            } else {
+                probe_xray_pass
+            },
             include_naive,
             ..Default::default()
         }) {
@@ -2370,6 +2523,8 @@ impl Orchestrator {
             })
             .map(|g| group_auto_tag(&g.id))
             .collect();
+        let speed_xray_user = format!("prx-{}", random_hex_secret(8));
+        let speed_xray_pass = random_hex_secret(16);
         let mut xray_specs = Vec::new();
         let mut bridge_ports = HashMap::new();
         for n in &compile_nodes {
@@ -2380,11 +2535,16 @@ impl Orchestrator {
                         xray_specs.push(BridgeSpec {
                             node: n.clone(),
                             listen_port: p,
+                            auth_username: speed_xray_user.clone(),
+                            auth_password: speed_xray_pass.clone(),
                         });
                     }
                     Err(e) => return fail_all(e),
                 }
             }
+        }
+        if !xray_specs.is_empty() {
+            self.register_literal_secret(&speed_xray_pass);
         }
 
         let mut x_guard = ManagedProcGuard::none();
@@ -2432,15 +2592,17 @@ impl Orchestrator {
                 Err(e) => return fail_all(e),
             };
             x_guard = ManagedProcGuard::new(xp);
-            if let Err(e) = wait_port_or_exit(
-                xray_specs[0].listen_port,
-                Duration::from_secs(3),
-                &mut x_guard.as_mut().unwrap().exited_rx,
-            )
-            .await
-            {
-                x_guard.shutdown().await;
-                return fail_all(format!("speed xray failed: {e}"));
+            for spec in &xray_specs {
+                if let Err(e) = wait_port_or_exit(
+                    spec.listen_port,
+                    Duration::from_secs(3),
+                    &mut x_guard.as_mut().unwrap().exited_rx,
+                )
+                .await
+                {
+                    x_guard.shutdown().await;
+                    return fail_all(format!("speed xray failed: {e}"));
+                }
             }
         }
 
@@ -2530,6 +2692,16 @@ impl Orchestrator {
                 ..RoutingProfile::default_profile()
             },
             xray_bridge_ports: bridge_ports,
+            xray_bridge_username: if xray_specs.is_empty() {
+                String::new()
+            } else {
+                speed_xray_user
+            },
+            xray_bridge_password: if xray_specs.is_empty() {
+                String::new()
+            } else {
+                speed_xray_pass
+            },
             include_naive,
             ..Default::default()
         }) {
@@ -2896,10 +3068,20 @@ impl Orchestrator {
         // Build clean environment
         cmd.env_clear();
         for (k, v) in std::env::vars() {
-            if k.starts_with("PRISMRAY_BIOMETRIC_") {
+            if k.starts_with("PRISMRAY_BIOMETRIC_")
+                || k == "PRISMRAY_BOOTSTRAP_TOKEN"
+                || k == "PRISMRAY_CORE_CTRL_TOKEN"
+                || k == "PRISMRAY_TAILSCALE_STATUS_TOKEN"
+            {
                 continue;
             }
             cmd.env(&k, &v);
+        }
+        {
+            let persistent_extra = self.child_extra_env.read().unwrap().clone();
+            for (k, v) in persistent_extra {
+                cmd.env(k, v);
+            }
         }
         if cfg!(target_os = "android") {
             cmd.env("GOGC", "200");
@@ -3148,8 +3330,14 @@ fn bare_sgr_re() -> &'static Regex {
 fn outbound_node_log_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:outbound|endpoint)/[a-zA-Z0-9_-]+\[((?:node-|group-)[^\]]+)\]").unwrap()
+        Regex::new(r"(?:outbound|endpoint)/[a-zA-Z0-9_-]+\[((?:node-|group-|lb-shard-)[^\]]+)\]")
+            .unwrap()
     })
+}
+
+fn xray_bridge_out_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"bridge-out-([a-zA-Z0-9_-]+)").unwrap())
 }
 
 fn tailscale_auth_url_re() -> &'static Regex {
@@ -3205,26 +3393,53 @@ fn infer_log_level(msg: &str) -> &'static str {
     }
 }
 
+pub(crate) fn is_explicit_timeout_line(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("context deadline exceeded")
+        || low.contains("i/o timeout")
+        || low.contains("tls handshake timeout")
+        || low.contains("handshake timeout")
+        || low.contains("timed out")
+        || low.contains("dial tcp") && low.contains("timeout")
+}
+
 fn is_outbound_failure_line(level: &str, msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
-    if low.contains("i/o timeout")
-        || low.contains("context deadline exceeded")
+    if low.contains("context canceled") || low.contains("operation was canceled") {
+        return false;
+    }
+    if is_explicit_timeout_line(&low)
         || low.contains("connection refused")
         || low.contains("network is unreachable")
         || low.contains("no route to host")
         || low.contains("handshake failure")
+        || low.contains("tls: ")
+        || low.contains("crypto_error")
+        || low.contains("application error")
+        || low.contains("bad record mac")
+        || low.contains("socks")
+            && (low.contains("error") || low.contains("refused") || low.contains("timeout"))
     {
         return true;
     }
-    if low.contains("dial ")
+    if (low.contains("dial ")
+        || low.contains("outbound/")
+        || low.contains("endpoint/")
+        || low.contains("bridge-out-")
+        || low.contains("dns: exchange failed"))
         && (low.contains("connection reset by peer")
             || low.contains("unexpected eof")
             || low.contains("broken pipe")
-            || low.contains("closed network connection"))
+            || low.contains("closed network connection")
+            || low.contains(" eof")
+            || low.ends_with("eof"))
     {
         return true;
     }
-    level == "error" && (low.contains("dial ") || low.contains("timeout"))
+    (level == "error" || level == "warn")
+        && (low.contains("dial ")
+            || low.contains("timeout")
+            || low.contains("dns: exchange failed"))
 }
 
 struct StartupFile(PathBuf);
@@ -4122,7 +4337,11 @@ fn map_xray_log_level(sb_level: &str) -> &'static str {
     }
 }
 
-fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
+fn topology_fingerprint(
+    input: &ApplyInput,
+    include_naive: bool,
+    supports_native_load_balance: bool,
+) -> String {
     #[derive(Serialize)]
     struct FpGroup<'a> {
         id: &'a str,
@@ -4132,7 +4351,9 @@ fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
         interval: &'a str,
         failover_trigger: String,
         high_latency_ms: i32,
+        priority_rule: &'a str,
         load_balance_shards: i32,
+        load_balance_mode: &'a str,
         detour_id: &'a str,
         sort_order: i32,
         node_ids: &'a [String],
@@ -4141,7 +4362,10 @@ fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
     let lb_member_ids: HashSet<&str> = input
         .groups
         .iter()
-        .filter(|g| canonical_group_strategy(&g.strategy) == "loadbalance")
+        .filter(|g| {
+            canonical_group_strategy(&g.strategy) == "loadbalance"
+                && !singbox::group_uses_native_load_balance(g, supports_native_load_balance)
+        })
         .flat_map(|g| g.node_ids.iter().map(String::as_str))
         .collect();
     let nodes: Vec<Node> = input
@@ -4186,7 +4410,9 @@ fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
                 interval: &g.interval,
                 failover_trigger: canonical_failover_trigger(&g.failover_trigger).to_string(),
                 high_latency_ms: g.high_latency_ms,
+                priority_rule: &g.priority_rule,
                 load_balance_shards: g.load_balance_shards,
+                load_balance_mode: &g.load_balance_mode,
                 detour_id: &g.detour_id,
                 sort_order: g.sort_order,
                 node_ids: &g.node_ids,
@@ -4208,6 +4434,7 @@ fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
         "rule_sets": input.rule_sets,
         "active_lb_group_id": active_lb_group_id,
         "high_latency_ms": input.high_latency_ms,
+        "health_priority_rule": input.health_priority_rule,
         "probe_url": input.probe_url,
         "connect_timeout_seconds": input.connect_timeout_seconds,
         "resolved_node_ips": sorted_resolved,
@@ -4231,6 +4458,7 @@ fn topology_fingerprint(input: &ApplyInput, include_naive: bool) -> String {
         "android_tun_mtu": input.android_tun_mtu,
         "android_tun_generation": input.android_tun_generation,
         "include_naive": include_naive,
+        "supports_native_load_balance": supports_native_load_balance,
         "tailscale": input.tailscale,
         "tailscale_state_dir": input.tailscale_state_dir,
         "system_tailscale": input.system_tailscale,
@@ -4361,7 +4589,7 @@ mod tests {
             android_tun_generation: 1,
             ..Default::default()
         };
-        let fp_base = topology_fingerprint(&base_input, false);
+        let fp_base = topology_fingerprint(&base_input, false, false);
 
         // Non-LB node probing timeout must NOT bust topology_fingerprint.
         n1.latency = -1;
@@ -4371,9 +4599,9 @@ mod tests {
             android_tun_generation: 1,
             ..Default::default()
         };
-        assert_eq!(fp_base, topology_fingerprint(&non_lb_input, false));
+        assert_eq!(fp_base, topology_fingerprint(&non_lb_input, false, false));
 
-        // LB member probing timeout DOES change compiled shard membership.
+        // Legacy domain_hash LB member probing timeout DOES change compiled shard membership.
         n2.latency = -1;
         let lb_input = ApplyInput {
             nodes: vec![n1.clone(), n2.clone()],
@@ -4381,7 +4609,7 @@ mod tests {
             android_tun_generation: 1,
             ..Default::default()
         };
-        assert_ne!(fp_base, topology_fingerprint(&lb_input, false));
+        assert_ne!(fp_base, topology_fingerprint(&lb_input, false, false));
 
         // Re-attaching a new Android TUN FD generation DOES force re-apply.
         let tun_gen_input = ApplyInput {
@@ -4391,8 +4619,8 @@ mod tests {
             ..Default::default()
         };
         assert_ne!(
-            topology_fingerprint(&lb_input, false),
-            topology_fingerprint(&tun_gen_input, false)
+            topology_fingerprint(&lb_input, false, false),
+            topology_fingerprint(&tun_gen_input, false, false)
         );
     }
 }

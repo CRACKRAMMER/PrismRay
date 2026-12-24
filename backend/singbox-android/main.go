@@ -80,7 +80,16 @@ func main() {
 }
 
 func parseSubcommand(args []string) (string, []string) {
+	skipNext := false
 	for i, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if a == "-c" || a == "--config" || a == "-D" || a == "--directory" {
+			skipNext = true
+			continue
+		}
 		if !strings.HasPrefix(a, "-") {
 			rest := make([]string, 0, len(args)-1)
 			rest = append(rest, args[:i]...)
@@ -116,6 +125,7 @@ func printVersion() {
 	fmt.Printf("sing-box version %s (prismray-core)\n", ver)
 	fmt.Printf("Environment: go%s %s/%s\n", runtime.Version()[2:], runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("Tags: %s\n", tags)
+	fmt.Printf("Features: load-balance\n")
 }
 
 func parseConfigFlags(args []string) (configPath string, workDir string, disableColor bool, err error) {
@@ -133,7 +143,17 @@ func parseConfigFlags(args []string) (configPath string, workDir string, disable
 }
 
 func baseContext(platform adapter.PlatformInterface) context.Context {
-	ctx := include.Context(context.Background())
+	outReg := include.OutboundRegistry()
+	registerLoadBalanceOutbound(outReg)
+	ctx := box.Context(
+		context.Background(),
+		include.InboundRegistry(),
+		outReg,
+		include.EndpointRegistry(),
+		include.DNSTransportRegistry(),
+		include.ServiceRegistry(),
+		include.CertificateProviderRegistry(),
+	)
 	if platform != nil {
 		ctx = service.ContextWith[adapter.PlatformInterface](ctx, platform)
 	}
@@ -283,6 +303,12 @@ func runService(args []string) error {
 	signal.Notify(osSignals, serviceSignals()...)
 	defer signal.Stop(osSignals)
 
+	closePlatform := func(p adapter.PlatformInterface) {
+		if c, ok := p.(io.Closer); ok && c != nil {
+			_ = c.Close()
+		}
+	}
+
 	for {
 		var platform adapter.PlatformInterface
 		if androidBridge {
@@ -292,6 +318,7 @@ func runService(args []string) error {
 		options, loadErr := loadOptions(ctx, cfgPath, disableColor, androidBridge)
 		if loadErr != nil {
 			cancel()
+			closePlatform(platform)
 			return loadErr
 		}
 		instance, newErr := box.New(box.Options{
@@ -300,30 +327,48 @@ func runService(args []string) error {
 		})
 		if newErr != nil {
 			cancel()
+			closePlatform(platform)
 			return E.Cause(newErr, "create service")
 		}
 
+		// Cancel startup context if a signal arrives during Start(), but let the main goroutine
+		// exclusively own instance.Close() so Start() and Close() never race on adapter.Scope.
 		startDone := make(chan struct{})
+		watcherDone := make(chan struct{})
+		var earlySig os.Signal
 		go func() {
+			defer close(watcherDone)
 			select {
 			case <-startDone:
 			case sig := <-osSignals:
+				earlySig = sig
 				cancel()
-				_ = instance.Close()
-				// Re-deliver signal so outer loop exits cleanly.
-				select {
-				case osSignals <- sig:
-				default:
-				}
 			}
 		}()
 
 		startErr := instance.Start()
 		close(startDone)
+		<-watcherDone
 		if startErr != nil {
 			cancel()
 			_ = instance.Close()
+			closePlatform(platform)
+			if earlySig != nil && isReloadSignal(earlySig) {
+				continue
+			}
+			if earlySig != nil {
+				return nil
+			}
 			return E.Cause(startErr, "start service")
+		}
+		if earlySig != nil {
+			cancel()
+			_ = instance.Close()
+			closePlatform(platform)
+			if isReloadSignal(earlySig) {
+				continue
+			}
+			return nil
 		}
 		stopTailscaleRuntime := startTailscaleRuntime(ctx, instance, tsStatusPath, tsStatusToken, ctrlAddr, ctrlToken)
 		if cacheDBPath != "" {
@@ -353,6 +398,7 @@ func runService(args []string) error {
 		}()
 		closeErr := instance.Close()
 		close(closeDone)
+		closePlatform(platform)
 		if tsStateDir != "" {
 			chownTreeToSudoInvoker(tsStateDir)
 		}

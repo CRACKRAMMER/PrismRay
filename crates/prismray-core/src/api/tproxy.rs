@@ -2152,6 +2152,7 @@ impl ApiServer {
         self.check_runtime_available()?;
 
         let prev_conf_raw = std::fs::read(&conf_path).ok();
+        let prev_tproxy_conf = parse_tproxy_conf_file(&conf_path).ok();
         let settings_path = self.settings_path();
         let prev_settings_raw = settings_path.as_ref().and_then(|p| std::fs::read(p).ok());
         let prev_cfg = self.config_snapshot();
@@ -2247,7 +2248,10 @@ impl ApiServer {
                 )
             })
             .unwrap_or_else(|| "tproxy".into());
-        if !next.enabled || prev_mode != next.mode {
+        let prev_fwmark_or_table_changed = prev_tproxy_conf.as_ref().is_some_and(|p| {
+            !p.fwmark.eq_ignore_ascii_case(&next.fwmark) || p.route_table != next.route_table
+        });
+        if !next.enabled || prev_mode != next.mode || prev_fwmark_or_table_changed {
             let _ = exec_router_tproxy(&script_path, "stop").await;
             self.router_tproxy_mounted.store(false, Ordering::SeqCst);
         }

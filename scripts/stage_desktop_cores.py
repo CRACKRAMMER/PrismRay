@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -56,6 +57,23 @@ TARGET_MAP = {
         'xray_asset': 'Xray-macos-arm64-v8a.zip',
     },
 }
+
+
+def _write_file_atomic(dest: Path, data: bytes, *, executable: bool) -> None:
+    if not data:
+        raise RuntimeError(f'Refusing to write empty binary to {dest}')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dest.name}.', dir=dest.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        if executable:
+            set_exec(tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def set_exec(path: Path) -> None:
@@ -166,19 +184,13 @@ def download_singbox(target: str, version: str, dest: Path, allow_unverified: bo
                     extracted = tf.extractfile(member)
                     if extracted is None:
                         continue
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(extracted.read())
-                    if not ext:
-                        set_exec(dest)
+                    _write_file_atomic(dest, extracted.read(), executable=not ext)
                     return
     else:
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             for name in zf.namelist():
                 if not name.endswith('/') and Path(name).name == want_name:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(zf.read(name))
-                    if not ext:
-                        set_exec(dest)
+                    _write_file_atomic(dest, zf.read(name), executable=not ext)
                     return
     raise RuntimeError(f'{want_name} not found in archive {asset}')
 
@@ -208,10 +220,7 @@ def download_xray(target: str, version: str, dest: Path, allow_unverified: bool 
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         for name in zf.namelist():
             if not name.endswith('/') and Path(name).name == want_name:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(zf.read(name))
-                if not ext:
-                    set_exec(dest)
+                _write_file_atomic(dest, zf.read(name), executable=not ext)
                 return
     raise RuntimeError(f'{want_name} not found in archive {asset}')
 

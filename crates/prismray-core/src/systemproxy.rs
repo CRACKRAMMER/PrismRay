@@ -260,6 +260,14 @@ impl SystemProxyManager {
                 }
             }
         }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+                if meta.file_type().is_symlink() {
+                    return Err("refusing to load system proxy snapshot through symlink".into());
+                }
+            }
+        }
         let raw = match std::fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -269,7 +277,7 @@ impl SystemProxyManager {
             serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         let active_mac_services: Option<std::collections::HashSet<String>> =
-            run_cmd(&["networksetup".into(), "-listallnetworkservices".into()])
+            run_restore_cmd(&["networksetup".into(), "-listallnetworkservices".into()])
                 .ok()
                 .map(|s| {
                     s.lines()
@@ -303,7 +311,7 @@ impl SystemProxyManager {
                     }
                 }
             }
-            if let Err(e) = run_cmd(&args) {
+            if let Err(e) = run_restore_cmd(&args) {
                 errors.push(e);
             }
         }
@@ -587,30 +595,108 @@ fn look_binary(name: &str) -> bool {
     Path::new(name).is_file()
 }
 
+fn is_ps_unicode_single_quote(c: char) -> bool {
+    matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+fn is_ps_disallowed_value_char(c: char) -> bool {
+    c.is_control() || is_ps_unicode_single_quote(c)
+}
+
+/// Resolves an allowlisted bare system proxy tool name strictly from trusted OS directories
+/// so a tampered `PATH` or snapshot can never execute user-controlled binaries.
+fn resolve_trusted_restore_tool(name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!("refusing untrusted tool path: {name:?}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            let p = Path::new(dir).join(name);
+            if !p.is_file() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if let Ok(meta) = std::fs::metadata(&canon) {
+                let mode = meta.permissions().mode();
+                if meta.is_file() && meta.uid() == 0 && (mode & 0o022) == 0 && (mode & 0o111) != 0 {
+                    return Ok(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        Err(format!("trusted system tool {name:?} not found"))
+    }
+    #[cfg(windows)]
+    {
+        if name.eq_ignore_ascii_case("powershell.exe") || name.eq_ignore_ascii_case("powershell") {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+            let ps = Path::new(&sys_root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if ps.is_file() {
+                return Ok(ps.to_string_lossy().into_owned());
+            }
+        }
+        Err(format!("trusted system tool {name:?} not found"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(format!("trusted system tool {name:?} not supported"))
+    }
+}
+
 /// Validates persisted restore commands against a strict per-platform allowlist so a tampered
 /// `system-proxy.json` can never execute arbitrary programs or scripts.
 fn validate_restore_command(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("empty proxy restore command".into());
     }
-    let bin = Path::new(&args[0])
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(args[0].as_str());
+    let bin = args[0].as_str();
+    if bin.is_empty() || bin.contains('/') || bin.contains('\\') || bin.contains("..") {
+        return Err(format!(
+            "refusing to execute path-qualified command from system-proxy.json: {:?}",
+            args[0]
+        ));
+    }
     match bin {
         "gsettings"
             if args.len() == 5
                 && args[1] == "set"
-                && args[2].starts_with("org.gnome.system.proxy") =>
+                && matches!(
+                    args[2].as_str(),
+                    "org.gnome.system.proxy"
+                        | "org.gnome.system.proxy.http"
+                        | "org.gnome.system.proxy.https"
+                        | "org.gnome.system.proxy.socks"
+                        | "org.gnome.system.proxy.ftp"
+                )
+                && matches!(
+                    args[3].as_str(),
+                    "mode" | "host" | "port" | "ignore-hosts" | "use-same-proxy"
+                ) =>
         {
             return Ok(());
         }
         "kwriteconfig5" | "kwriteconfig6"
             if args.len() == 8
                 && args[1] == "--file"
+                && args[2] == "kioslaverc"
                 && args[3] == "--group"
                 && args[4] == "Proxy Settings"
-                && args[5] == "--key" =>
+                && args[5] == "--key"
+                && matches!(
+                    args[6].as_str(),
+                    "httpProxy"
+                        | "httpsProxy"
+                        | "ftpProxy"
+                        | "socksProxy"
+                        | "NoProxyFor"
+                        | "ProxyType"
+                ) =>
         {
             return Ok(());
         }
@@ -661,6 +747,14 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
                         const EXPECTED_REFRESH: &str = r#";Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class PrismRayWinInet { [DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h,int option,IntPtr buffer,int length); }';[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0)|Out-Null;[PrismRayWinInet]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0)|Out-Null"#;
                         if let Some(rest) = script.strip_prefix(EXPECTED_PREFIX) {
                             let body = rest.strip_suffix(EXPECTED_REFRESH).unwrap_or(rest);
+                            // Reject PowerShell Unicode single-quote aliases and control/newline
+                            // statement separators across the entire command body.
+                            if body.chars().any(is_ps_disallowed_value_char) {
+                                return Err(format!(
+                                    "refusing to execute untrusted command from system-proxy.json: {:?}",
+                                    args[0]
+                                ));
+                            }
                             // Split on `;` only outside PowerShell single-quoted strings
                             // (where `''` represents an escaped literal single quote).
                             let mut stmts: Vec<&str> = Vec::new();
@@ -713,6 +807,7 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
                                                 && !v[1..v.len() - 1]
                                                     .replace("''", "")
                                                     .contains('\'')
+                                                && !v.chars().any(is_ps_disallowed_value_char)
                                         } else {
                                             false
                                         }
@@ -734,6 +829,25 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
         "refusing to execute untrusted command from system-proxy.json: {:?}",
         args[0]
     ))
+}
+
+fn run_restore_cmd(args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(String::new());
+    }
+    let resolved = resolve_trusted_restore_tool(&args[0])?;
+    let out = Command::new(&resolved)
+        .args(&args[1..])
+        .output()
+        .map_err(|e| format!("{} failed: {e}", args[0]))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn run_cmd(args: &[String]) -> Result<String, String> {
@@ -846,7 +960,20 @@ fn resolve_kde_tools() -> Result<(&'static str, &'static str, String), String> {
 }
 
 fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut cleaned = String::with_capacity(s.len() + 2);
+    cleaned.push('\'');
+    for c in s.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if c == '\'' || is_ps_unicode_single_quote(c) {
+            cleaned.push_str("''");
+        } else {
+            cleaned.push(c);
+        }
+    }
+    cleaned.push('\'');
+    cleaned
 }
 
 fn powershell_cmd(script: &str) -> Vec<String> {
@@ -1002,5 +1129,49 @@ mod tests {
             "1.1.1.1".into(),
         ])
         .is_err());
+
+        // Path-qualified allowlisted basename must be rejected.
+        assert!(validate_restore_command(&[
+            "/tmp/gsettings".into(),
+            "set".into(),
+            "org.gnome.system.proxy".into(),
+            "mode".into(),
+            "'none'".into(),
+        ])
+        .is_err());
+
+        // Arbitrary kwriteconfig file / key must be rejected.
+        assert!(validate_restore_command(&[
+            "kwriteconfig6".into(),
+            "--file".into(),
+            "/tmp/evilrc".into(),
+            "--group".into(),
+            "Proxy Settings".into(),
+            "--key".into(),
+            "ProxyType".into(),
+            "0".into(),
+        ])
+        .is_err());
+        assert!(validate_restore_command(&[
+            "kwriteconfig6".into(),
+            "--file".into(),
+            "kioslaverc".into(),
+            "--group".into(),
+            "Proxy Settings".into(),
+            "--key".into(),
+            "ArbitraryKey".into(),
+            "1".into(),
+        ])
+        .is_err());
+
+        // Unicode single-quote & newline PowerShell breakouts must be rejected.
+        let evil_ps_unicode = powershell_cmd(
+            "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';Set-ItemProperty -LiteralPath $p -Name ProxyServer -Value 'a\u{2019}\ncalc.exe\u{2018}'",
+        );
+        assert!(validate_restore_command(&evil_ps_unicode).is_err());
+        let evil_ps_newline = powershell_cmd(
+            "$ErrorActionPreference='Stop';$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';Set-ItemProperty -LiteralPath $p -Name ProxyServer -Value 'a'\ncalc.exe",
+        );
+        assert!(validate_restore_command(&evil_ps_newline).is_err());
     }
 }

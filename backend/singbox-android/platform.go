@@ -76,6 +76,14 @@ func newAndroidPlatformWithTun(protectPath, netIfPath, ownerPath string, tunFD i
 	}
 }
 
+func (p *androidPlatform) Close() error {
+	if p == nil || p.ownerClient == nil {
+		return nil
+	}
+	p.ownerClient.Close()
+	return nil
+}
+
 func (p *androidPlatform) Initialize(networkManager adapter.NetworkManager) error {
 	p.networkManager = networkManager
 	return nil

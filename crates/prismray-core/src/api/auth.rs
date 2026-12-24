@@ -444,7 +444,8 @@ pub async fn handle_auth_logout(State(s): State<Arc<ApiServer>>, headers: Header
     if let Some(auth) = s.auth() {
         if let Some(cookie) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
             auth.logout(cookie);
-        } else if s.desktop_trusted_headers(&headers) && auth.password_locked() {
+        }
+        if s.desktop_trusted_headers(&headers) && auth.password_locked() {
             let _ = auth.lock_session();
         }
     }

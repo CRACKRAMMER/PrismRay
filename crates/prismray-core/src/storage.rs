@@ -77,6 +77,8 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub load_balance_shards: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub load_balance_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detour_id: String,
     #[serde(default)]
     pub sort_order: i32,
@@ -640,6 +642,9 @@ impl Store {
 
     pub fn delete_node(&self, id: &str) -> Result<(), StorageError> {
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let key_slice = guard.key.as_deref().map(|k| &k[..]);
         {
             let mut stmt = guard
@@ -649,14 +654,13 @@ impl Store {
             while let Some(r) = rows.next()? {
                 let lid: String = r.get(0)?;
                 let body: Vec<u8> = r.get(1)?;
-                if let Ok((plain, _)) = open_document(key_slice, &body, &format!("inbound:{lid}")) {
-                    if let Ok(inbound) = serde_json::from_slice::<ListenConfig>(&plain) {
-                        if inbound.node_ids.iter().any(|nid| nid == id) {
-                            return Err(StorageError::Invalid(format!(
-                                "node is referenced by inbound {:?}",
-                                inbound.name
-                            )));
-                        }
+                let (plain, _) = open_document(key_slice, &body, &format!("inbound:{lid}"))?;
+                if let Ok(inbound) = serde_json::from_slice::<ListenConfig>(&plain) {
+                    if inbound.node_ids.iter().any(|nid| nid == id) {
+                        return Err(StorageError::Invalid(format!(
+                            "node is referenced by inbound {:?}",
+                            inbound.name
+                        )));
                     }
                 }
             }
@@ -755,17 +759,30 @@ impl Store {
             }
             n.validate().map_err(StorageError::Invalid)?;
         }
-        let mut referenced = HashSet::new();
-        for inbound in self.list_listeners() {
-            for id in inbound.node_ids {
-                referenced.insert(id);
-            }
-        }
         let mut guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let req_enc = guard.encryption_required;
         let key_copy = guard.key.clone();
         let key_slice = key_copy.as_deref().map(|k| &k[..]);
         let tx = guard.conn.transaction()?;
+
+        let mut referenced = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, document FROM inbounds ORDER BY rowid ASC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let lid: String = r.get(0)?;
+                let body: Vec<u8> = r.get(1)?;
+                let (plain, _) = open_document(key_slice, &body, &format!("inbound:{lid}"))?;
+                if let Ok(inbound) = serde_json::from_slice::<ListenConfig>(&plain) {
+                    for nid in inbound.node_ids {
+                        referenced.insert(nid);
+                    }
+                }
+            }
+        }
 
         let mut incoming_ids = HashSet::with_capacity(nodes.len());
         let mut incoming_nodes: Vec<Node> = nodes.to_vec();
@@ -776,14 +793,28 @@ impl Store {
             }
         }
 
+        // Only match legacy empty-sub_id rows by id_prefix when the prefix belongs to a concrete
+        // subscription ID (never bare "sub-" or manual "node-" prefixes).
+        let allow_legacy_prefix = !id_prefix.is_empty()
+            && id_prefix.starts_with("sub-")
+            && id_prefix.len() > "sub-".len();
+
         let mut existing: HashMap<String, Node> = HashMap::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT id, sealed_credentials FROM nodes WHERE sub_id=?1 OR id LIKE ?2 ESCAPE '\\'",
-            )?;
+            let mut stmt = if allow_legacy_prefix {
+                tx.prepare(
+                    "SELECT id, sealed_credentials FROM nodes WHERE sub_id=?1 OR (sub_id='' AND id LIKE ?2 ESCAPE '\\')",
+                )?
+            } else {
+                tx.prepare("SELECT id, sealed_credentials FROM nodes WHERE sub_id=?1")?
+            };
             let escaped_prefix = escape_sql_like(id_prefix);
             let like_pat = format!("{escaped_prefix}%");
-            let mut rows = stmt.query(params![sub_id, like_pat])?;
+            let mut rows = if allow_legacy_prefix {
+                stmt.query(params![sub_id, like_pat])?
+            } else {
+                stmt.query(params![sub_id])?
+            };
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
                 let body: Vec<u8> = r.get(1)?;
@@ -925,6 +956,9 @@ impl Store {
 
     pub fn delete_listener(&self, id: &str) -> Result<(), StorageError> {
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let affected = guard
             .conn
             .execute("DELETE FROM inbounds WHERE id=?1", params![id])?;
@@ -937,6 +971,9 @@ impl Store {
     pub fn restore(&self, nodes: &[Node], listeners: &[ListenConfig]) -> Result<(), StorageError> {
         validate_restore(nodes, listeners)?;
         let mut guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let req_enc = guard.encryption_required;
         let key_copy = guard.key.clone();
         let key_slice = key_copy.as_deref().map(|k| &k[..]);
@@ -1031,7 +1068,7 @@ impl Store {
     pub fn list_groups(&self) -> Result<Vec<Group>, StorageError> {
         let guard = self.inner.lock().unwrap();
         let mut stmt = guard.conn.prepare(
-            "SELECT id, name, strategy, selected_node_id, manual_pin, filter, tolerance_ms, interval, priority_rule, auto_failover, failover_trigger, high_latency_ms, load_balance_shards, detour_id, sort_order FROM groups ORDER BY sort_order, name",
+            "SELECT id, name, strategy, selected_node_id, manual_pin, filter, tolerance_ms, interval, priority_rule, auto_failover, failover_trigger, high_latency_ms, load_balance_shards, load_balance_mode, detour_id, sort_order FROM groups ORDER BY sort_order, name",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -1042,6 +1079,7 @@ impl Store {
             let failover_trigger_raw: String = r.get(10)?;
             let high_lat_raw: i32 = r.get(11)?;
             let lb_shards_raw: i32 = r.get(12)?;
+            let lb_mode_raw: String = r.get(13)?;
             let g = Group {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -1056,8 +1094,9 @@ impl Store {
                 failover_trigger: canonical_failover_trigger(&failover_trigger_raw).into(),
                 high_latency_ms: normalize_group_high_latency_ms(high_lat_raw),
                 load_balance_shards: normalize_group_load_balance_shards(lb_shards_raw),
-                detour_id: r.get(13)?,
-                sort_order: r.get(14)?,
+                load_balance_mode: canonical_load_balance_mode(&lb_mode_raw).into(),
+                detour_id: r.get(14)?,
+                sort_order: r.get(15)?,
                 node_ids: vec![],
             };
             index_by_id.insert(g.id.clone(), out.len());
@@ -1088,6 +1127,7 @@ impl Store {
         g.failover_trigger = canonical_failover_trigger(&g.failover_trigger).into();
         g.high_latency_ms = normalize_group_high_latency_ms(g.high_latency_ms);
         g.load_balance_shards = normalize_group_load_balance_shards(g.load_balance_shards);
+        g.load_balance_mode = canonical_load_balance_mode(&g.load_balance_mode).into();
         if g.tolerance_ms <= 0 {
             g.tolerance_ms = 50;
         }
@@ -1097,14 +1137,15 @@ impl Store {
         let mut guard = self.inner.lock().unwrap();
         let tx = guard.conn.transaction()?;
         tx.execute(
-            "INSERT INTO groups(id, name, strategy, selected_node_id, manual_pin, filter, tolerance_ms, interval, priority_rule, auto_failover, failover_trigger, high_latency_ms, load_balance_shards, detour_id, sort_order)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+            "INSERT INTO groups(id, name, strategy, selected_node_id, manual_pin, filter, tolerance_ms, interval, priority_rule, auto_failover, failover_trigger, high_latency_ms, load_balance_shards, load_balance_mode, detour_id, sort_order)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(id) DO UPDATE SET
                name=excluded.name, strategy=excluded.strategy, selected_node_id=excluded.selected_node_id,
                manual_pin=excluded.manual_pin, filter=excluded.filter, tolerance_ms=excluded.tolerance_ms,
                interval=excluded.interval, priority_rule=excluded.priority_rule, auto_failover=excluded.auto_failover,
                failover_trigger=excluded.failover_trigger, high_latency_ms=excluded.high_latency_ms,
-               load_balance_shards=excluded.load_balance_shards, detour_id=excluded.detour_id, sort_order=excluded.sort_order",
+               load_balance_shards=excluded.load_balance_shards, load_balance_mode=excluded.load_balance_mode,
+               detour_id=excluded.detour_id, sort_order=excluded.sort_order",
             params![
                 g.id,
                 g.name.trim(),
@@ -1119,6 +1160,7 @@ impl Store {
                 g.failover_trigger,
                 g.high_latency_ms,
                 g.load_balance_shards,
+                g.load_balance_mode,
                 g.detour_id.trim(),
                 g.sort_order
             ],
@@ -1200,6 +1242,9 @@ impl Store {
 
     pub fn delete_group(&self, id: &str) -> Result<(), StorageError> {
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let affected = guard
             .conn
             .execute("DELETE FROM groups WHERE id=?1", params![id])?;
@@ -1240,8 +1285,8 @@ impl Store {
             };
             let pin = bool_int(g.manual_pin && !g.selected_node_id.trim().is_empty());
             tx.execute(
-                "INSERT INTO groups(id, name, strategy, selected_node_id, manual_pin, filter, tolerance_ms, interval, priority_rule, auto_failover, failover_trigger, high_latency_ms, load_balance_shards, detour_id, sort_order)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                "INSERT INTO groups(id, name, strategy, selected_node_id, manual_pin, filter, tolerance_ms, interval, priority_rule, auto_failover, failover_trigger, high_latency_ms, load_balance_shards, load_balance_mode, detour_id, sort_order)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     g.id,
                     g.name.trim(),
@@ -1256,6 +1301,7 @@ impl Store {
                     canonical_failover_trigger(&g.failover_trigger),
                     normalize_group_high_latency_ms(g.high_latency_ms),
                     normalize_group_load_balance_shards(g.load_balance_shards),
+                    canonical_load_balance_mode(&g.load_balance_mode),
                     g.detour_id.trim(),
                     g.sort_order
                 ],
@@ -1317,7 +1363,7 @@ impl Store {
         let warnings_json = serde_json::to_string(&rec.warnings)?;
         let guard = self.inner.lock().unwrap();
         let url_sealed = match guard.key.as_deref() {
-            Some(k) => seal_document(&k[..], rec.url.as_bytes(), &format!("sub:{}", rec.id))?,
+            Some(k) => seal_document(&k[..], rec.url.as_bytes(), &format!("sub:{sub_id}"))?,
             None if guard.encryption_required => return Err(StorageError::Locked),
             None => rec.url.as_bytes().to_vec(),
         };
@@ -1332,7 +1378,7 @@ impl Store {
                imported_count=excluded.imported_count, skipped_count=excluded.skipped_count,
                warnings_json=excluded.warnings_json, last_updated_at=excluded.last_updated_at",
             params![
-                rec.id, rec.name, url_sealed, rec.include_regex, rec.exclude_regex,
+                sub_id, rec.name, url_sealed, rec.include_regex, rec.exclude_regex,
                 rec.upload_bytes, rec.download_bytes, rec.total_bytes, rec.expire_unix,
                 rec.auto_update_hours, rec.imported_count, rec.skipped_count, warnings_json,
                 rec.last_updated_at
@@ -1343,12 +1389,82 @@ impl Store {
 
     pub fn delete_subscription(&self, id: &str) -> Result<(), StorageError> {
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let affected = guard
             .conn
             .execute("DELETE FROM subscriptions WHERE id=?1", params![id])?;
         if affected == 0 {
             return Err(StorageError::NotFound);
         }
+        Ok(())
+    }
+
+    pub fn delete_subscription_with_nodes(&self, id: &str) -> Result<(), StorageError> {
+        let sub_id = id.trim();
+        let mut guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
+        let key_copy = guard.key.clone();
+        let key_slice = key_copy.as_deref().map(|k| &k[..]);
+        let tx = guard.conn.transaction()?;
+        let exists: Option<i32> = tx
+            .query_row(
+                "SELECT 1 FROM subscriptions WHERE id=?1",
+                params![sub_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::NotFound);
+        }
+        let mut referenced = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, document FROM inbounds ORDER BY rowid ASC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let lid: String = r.get(0)?;
+                let body: Vec<u8> = r.get(1)?;
+                let (plain, _) = open_document(key_slice, &body, &format!("inbound:{lid}"))?;
+                if let Ok(inbound) = serde_json::from_slice::<ListenConfig>(&plain) {
+                    for nid in inbound.node_ids {
+                        referenced.insert(nid);
+                    }
+                }
+            }
+        }
+        let id_prefix = format!("{sub_id}-");
+        let allow_legacy_prefix = id_prefix.starts_with("sub-") && id_prefix.len() > "sub-".len();
+        let mut to_delete = Vec::new();
+        {
+            let mut stmt = if allow_legacy_prefix {
+                tx.prepare(
+                    "SELECT id FROM nodes WHERE sub_id=?1 OR (sub_id='' AND id LIKE ?2 ESCAPE '\\')",
+                )?
+            } else {
+                tx.prepare("SELECT id FROM nodes WHERE sub_id=?1")?
+            };
+            let escaped_prefix = escape_sql_like(&id_prefix);
+            let like_pat = format!("{escaped_prefix}%");
+            let mut rows = if allow_legacy_prefix {
+                stmt.query(params![sub_id, like_pat])?
+            } else {
+                stmt.query(params![sub_id])?
+            };
+            while let Some(r) = rows.next()? {
+                let nid: String = r.get(0)?;
+                if !referenced.contains(&nid) {
+                    to_delete.push(nid);
+                }
+            }
+        }
+        for nid in to_delete {
+            tx.execute("DELETE FROM nodes WHERE id=?1", params![nid])?;
+        }
+        tx.execute("DELETE FROM subscriptions WHERE id=?1", params![sub_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1610,6 +1726,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), StorageError> {
             failover_trigger TEXT NOT NULL DEFAULT '',
             high_latency_ms INTEGER NOT NULL DEFAULT 0,
             load_balance_shards INTEGER NOT NULL DEFAULT 0,
+            load_balance_mode TEXT NOT NULL DEFAULT '',
             detour_id TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1676,6 +1793,12 @@ fn initialize_schema(conn: &Connection) -> Result<(), StorageError> {
         "groups",
         "load_balance_shards",
         "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "groups",
+        "load_balance_mode",
+        "TEXT NOT NULL DEFAULT ''",
     )?;
     ensure_column(
         conn,
@@ -1955,6 +2078,23 @@ pub fn effective_group_load_balance_shards(n: i32) -> i32 {
         DEFAULT_LOAD_BALANCE_SHARDS
     } else {
         norm
+    }
+}
+
+pub fn canonical_load_balance_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "random" => "random",
+        "round_robin" | "round-robin" | "rr" => "round_robin",
+        "domain_hash" | "domain-hash" => "domain_hash",
+        _ => "",
+    }
+}
+
+pub fn effective_group_load_balance_mode(raw: &str) -> &'static str {
+    match canonical_load_balance_mode(raw) {
+        "random" => "random",
+        "round_robin" => "round_robin",
+        _ => "domain_hash",
     }
 }
 

@@ -28,6 +28,7 @@ PLATFORMS = {
 }
 
 DEFAULT_REPO = 'CRACKRAMMER/PrismRay'
+TAG_RE = re.compile(r'^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')
 _RELATIVE_MD_LINK_RE = re.compile(r'\]\((?!https?://|mailto:|#)([^)\s]+)\)')
 CARGO_LOCK_PACKAGES = {
     'Cargo.lock': ('prismray-core', 'prismray-server'),
@@ -43,8 +44,15 @@ def local_package_version(name: str) -> re.Pattern:
     )
 
 
+def versioned_asset_name(tag: str, platform: str, suffix: str) -> str:
+    """Format a versioned GitHub Release asset name such as prismray-v2.1.0-linux-x64-full.AppImage."""
+    if not TAG_RE.fullmatch(tag):
+        raise ValueError(f'Expected a vMAJOR.MINOR.PATCH[-prerelease] tag, got {tag!r}')
+    return f'prismray-{tag}-{platform}{suffix}'
+
+
 def validate_version(root, tag):
-    if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', tag):
+    if not TAG_RE.fullmatch(tag):
         raise ValueError('Expected a vMAJOR.MINOR.PATCH[-prerelease] tag')
     expected = tag[1:]
     paths = ['frontend/package.json', 'frontend/src-tauri/tauri.conf.json']
@@ -103,7 +111,10 @@ def absolutize_repo_links(markdown: str, repo: str, ref: str) -> str:
         return markdown
 
     def _replace(match: re.Match) -> str:
-        target = match.group(1).lstrip('./')
+        target = match.group(1)
+        while target.startswith('./'):
+            target = target[2:]
+        target = target.lstrip('/')
         return f'](https://github.com/{repo}/blob/{ref}/{target})'
 
     return _RELATIVE_MD_LINK_RE.sub(_replace, markdown)
@@ -150,11 +161,11 @@ def render_release_notes(
         '### 安装包选型指南\n\n'
         '| 平台 | 推荐安装包 | 说明 |\n'
         '| :--- | :--- | :--- |\n'
-        '| **Linux x64（桌面端）** | `prismray-linux-x64-full.{deb,rpm,AppImage}`<br>`prismray-linux-x64-lite.{deb,rpm,AppImage}` | **Full 版**内置 `sing-box` + `Xray`，离线开箱即用；**Lite 版**为精简壳体，按需在线下载内核 |\n'
-        '| **Windows x64（桌面端）** | `prismray-windows-x64-full.{exe,msi}`<br>`prismray-windows-x64-lite.{exe,msi}` | 同上提供 Full（离线开箱）与 Lite（精简壳体）双版本 |\n'
-        '| **macOS ARM64（Apple Silicon）** | `prismray-macos-arm64-full.dmg`<br>`prismray-macos-arm64-lite.dmg` | 亦可通过 `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` 安装 |\n'
-        f'| **Linux 无桌面 Web / 路由器** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | 内置静态 Rust 控制面 (`prismray-server`)、`sing-box` 与 Web 控制台。ARM64 OpenWrt 路由器亦可直接使用 [`scripts/deploy-openwrt.sh`]({deploy_url}) 部署 |\n'
-        '| **Android ARM64** | `prismray-android-arm64.apk` | Rust 控制面内嵌于 `libfrontend_lib.so`（零后台子进程），内置 `libsingbox.so`、`libxray.so`、`libhev-socks5-tunnel.so` 与原生全流量 TUN VPN |\n\n'
+        f'| **Linux x64（桌面端）** | `prismray-{tag}-linux-x64-full.{{deb,rpm,AppImage}}`<br>`prismray-{tag}-linux-x64-lite.{{deb,rpm,AppImage}}` | **Full 版**内置 `sing-box` + `Xray`，离线开箱即用；**Lite 版**为精简壳体，按需在线下载内核 |\n'
+        f'| **Windows x64（桌面端）** | `prismray-{tag}-windows-x64-full.{{exe,msi}}`<br>`prismray-{tag}-windows-x64-lite.{{exe,msi}}` | 同上提供 Full（离线开箱）与 Lite（精简壳体）双版本 |\n'
+        f'| **macOS ARM64（Apple Silicon）** | `prismray-{tag}-macos-arm64-full.dmg`<br>`prismray-{tag}-macos-arm64-lite.dmg` | 亦可通过 `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` 安装 |\n'
+        f'| **Linux 无桌面 Web / 路由器** | `prismray-{tag}-headless-linux-x64.tar.gz`<br>`prismray-{tag}-headless-linux-arm64.tar.gz` | 内置静态 Rust 控制面 (`prismray-server`)、`sing-box` 与 Web 控制台。ARM64 OpenWrt 路由器亦可直接使用 [`scripts/deploy-openwrt.sh`]({deploy_url}) 部署 |\n'
+        f'| **Android ARM64** | `prismray-{tag}-android-arm64.apk` | Rust 控制面内嵌于 `libfrontend_lib.so`（零后台子进程），内置 `libsingbox.so`、`libxray.so`、`libhev-socks5-tunnel.so` 与原生全流量 TUN VPN |\n\n'
         '### 完整性校验\n\n'
         '将上表中的安装包和 `SHA256SUMS.txt` 下载到同一目录后执行以下命令。\n\n'
         '```sh\n'
@@ -172,11 +183,11 @@ def render_release_notes(
         '### Package Selection Guide\n\n'
         '| Platform | Packages | Notes |\n'
         '| :--- | :--- | :--- |\n'
-        '| **Linux x64 (Desktop)** | `prismray-linux-x64-full.{deb,rpm,AppImage}`<br>`prismray-linux-x64-lite.{deb,rpm,AppImage}` | **Full** bundles `sing-box` + `Xray` (offline ready); **Lite** is shell-only and downloads cores on demand |\n'
-        '| **Windows x64 (Desktop)** | `prismray-windows-x64-full.{exe,msi}`<br>`prismray-windows-x64-lite.{exe,msi}` | Available in both **Full** (offline ready) and **Lite** (shell only) editions |\n'
-        '| **macOS ARM64 (Apple Silicon)** | `prismray-macos-arm64-full.dmg`<br>`prismray-macos-arm64-lite.dmg` | Also available via `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` |\n'
-        f'| **Headless Linux / Routers** | `prismray-headless-linux-x64.tar.gz`<br>`prismray-headless-linux-arm64.tar.gz` | Embeds static Rust control plane (`prismray-server`), `sing-box`, and Web UI. OpenWrt ARM64 routers can also deploy directly via [`scripts/deploy-openwrt.sh`]({deploy_url}) |\n'
-        '| **Android ARM64** | `prismray-android-arm64.apk` | In-process Rust control plane in `libfrontend_lib.so` (zero control-plane subprocess) + `libsingbox.so`, `libxray.so`, `libhev-socks5-tunnel.so`, and full-device TUN VPN |\n\n'
+        f'| **Linux x64 (Desktop)** | `prismray-{tag}-linux-x64-full.{{deb,rpm,AppImage}}`<br>`prismray-{tag}-linux-x64-lite.{{deb,rpm,AppImage}}` | **Full** bundles `sing-box` + `Xray` (offline ready); **Lite** is shell-only and downloads cores on demand |\n'
+        f'| **Windows x64 (Desktop)** | `prismray-{tag}-windows-x64-full.{{exe,msi}}`<br>`prismray-{tag}-windows-x64-lite.{{exe,msi}}` | Available in both **Full** (offline ready) and **Lite** (shell only) editions |\n'
+        f'| **macOS ARM64 (Apple Silicon)** | `prismray-{tag}-macos-arm64-full.dmg`<br>`prismray-{tag}-macos-arm64-lite.dmg` | Also available via `brew install --cask --no-quarantine CRACKRAMMER/tap/prismray` |\n'
+        f'| **Headless Linux / Routers** | `prismray-{tag}-headless-linux-x64.tar.gz`<br>`prismray-{tag}-headless-linux-arm64.tar.gz` | Embeds static Rust control plane (`prismray-server`), `sing-box`, and Web UI. OpenWrt ARM64 routers can also deploy directly via [`scripts/deploy-openwrt.sh`]({deploy_url}) |\n'
+        f'| **Android ARM64** | `prismray-{tag}-android-arm64.apk` | In-process Rust control plane in `libfrontend_lib.so` (zero control-plane subprocess) + `libsingbox.so`, `libxray.so`, `libhev-socks5-tunnel.so`, and full-device TUN VPN |\n\n'
         '### Checksum Verification\n\n'
         'Download `SHA256SUMS.txt` alongside the packages in the table, then run the following command.\n\n'
         '```sh\n'
@@ -211,7 +222,9 @@ def android_variant(downloads: Path, sha: str) -> str:
     return variant
 
 
-def collect(downloads, output, sha):
+def collect(downloads, output, sha, tag):
+    if not TAG_RE.fullmatch(tag):
+        raise ValueError(f'Expected a vMAJOR.MINOR.PATCH[-prerelease] tag, got {tag!r}')
     selected = []
     for platform, suffixes in PLATFORMS.items():
         folder = latest_artifact(downloads, platform, sha)
@@ -219,11 +232,11 @@ def collect(downloads, output, sha):
             asset = folder / f'prismray-{platform}{suffix}'
             if not asset.is_file() or asset.is_symlink() or asset.stat().st_size == 0:
                 raise ValueError(f'Missing or invalid package: {asset}')
-            selected.append(asset)
+            selected.append((asset, versioned_asset_name(tag, platform, suffix)))
     output.mkdir(parents=True, exist_ok=True)
     result = []
-    for asset in selected:
-        dest = output / asset.name
+    for asset, dest_name in selected:
+        dest = output / dest_name
         shutil.copyfile(asset, dest)
         if dest.suffix == '.AppImage':
             dest.chmod(0o755)
@@ -252,7 +265,7 @@ def main():
     subprocess.run(['gh', 'run', 'download', os.environ['GITHUB_RUN_ID'], '--repo', repo,
                     '--pattern', f'prismray-*-{sha}-*', '--dir', str(downloaded)], check=True)
     rendered_notes = render_release_notes(root, tag, sha, repo, android_build_type=android_variant(downloaded, sha))
-    assets = collect(downloaded, output, sha)
+    assets = collect(downloaded, output, sha, tag)
     notes = output / 'RELEASE_NOTES.md'
     notes.write_text(rendered_notes, encoding='utf-8')
     existing = subprocess.run(['gh', 'release', 'view', tag, '--repo', repo, '--json', 'isDraft'], capture_output=True, text=True)

@@ -46,8 +46,10 @@ export function QrLinkImportModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number>(0);
+  const cameraGenRef = useRef<number>(0);
 
   const stopCamera = useCallback(() => {
+    cameraGenRef.current += 1;
     if (rafRef.current) {
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
@@ -153,25 +155,38 @@ export function QrLinkImportModal({
     }
     try {
       stopCamera();
+      const gen = cameraGenRef.current;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" } },
         audio: false,
       });
+      if (cameraGenRef.current !== gen) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       streamRef.current = stream;
       setCameraActive(true);
-      requestAnimationFrame(() => {
+      rafRef.current = window.requestAnimationFrame(() => {
+        if (cameraGenRef.current !== gen) {
+          return;
+        }
         const video = videoRef.current;
-        if (!video) return;
+        if (!video) {
+          stopCamera();
+          return;
+        }
         video.srcObject = stream;
         void video.play().catch(() => {});
         let busy = false;
         const tick = () => {
-          if (!streamRef.current || !videoRef.current) return;
+          if (cameraGenRef.current !== gen || !streamRef.current || !videoRef.current) return;
           if (!busy && video.readyState >= 2 && video.videoWidth > 0) {
             busy = true;
             void decodeCanvasQr(video, video.videoWidth, video.videoHeight)
               .then((decoded) => {
-                if (decoded) {
+                if (decoded && cameraGenRef.current === gen) {
                   applyScannedPayload(decoded);
                 }
               })
@@ -179,7 +194,9 @@ export function QrLinkImportModal({
                 busy = false;
               });
           }
-          rafRef.current = window.requestAnimationFrame(tick);
+          if (cameraGenRef.current === gen) {
+            rafRef.current = window.requestAnimationFrame(tick);
+          }
         };
         rafRef.current = window.requestAnimationFrame(tick);
       });
@@ -244,8 +261,9 @@ export function QrLinkImportModal({
         await refreshAll();
         notify(tr("qr.subAdded", { name }));
       } else {
-        const isUrl = /^https?:\/\//i.test(trimmed) && !trimmed.includes("\n");
-        const res = await api.importSubscription(isUrl ? { url: trimmed } : { content: trimmed });
+      const isNodeUri = classifyQrPayload(trimmed).kind === "nodes";
+      const isUrl = !isNodeUri && /^https?:\/\//i.test(trimmed) && !trimmed.includes("\n");
+      const res = await api.importSubscription(isUrl ? { url: trimmed } : { content: trimmed });
         setLastImportDiagnostic(res);
         await refreshAll();
         notify(tr("subs.importedCount", { count: res.imported || 0 }));

@@ -53,11 +53,14 @@ jobs:
           PRISMRAY_SINGBOX_BINARY: /tmp/prismray-singbox-check
           SINGBOX_TEST_BINARY: /tmp/prismray-singbox-check
         run: cargo test --workspace --locked
-      - name: Build release prismray-server and run Desktop & Subscription E2E
+      - name: Build release prismray-server and run layered E2E suite
+        env:
+          PRISMRAY_TEST_BINARY: target/release/prismray-server
+          PRISMRAY_SINGBOX_BINARY: /tmp/prismray-singbox-check
+          SINGBOX_TEST_BINARY: /tmp/prismray-singbox-check
         run: |
           cargo build --release --locked -p prismray-server
-          PRISMRAY_TEST_BINARY=target/release/prismray-server python3 scripts/test_desktop_backend.py
-          PRISMRAY_TEST_BINARY=target/release/prismray-server python3 scripts/test_subscription_backend.py
+          python3 tests/e2e/run_e2e.py --skip-headless
 
   frontend:
     name: Frontend & Headless Web integration

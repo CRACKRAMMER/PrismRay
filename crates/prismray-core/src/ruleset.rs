@@ -346,14 +346,22 @@ impl RoutingProfile {
     }
 
     pub fn effective_custom_final_outbound(&self) -> &'static str {
-        if self
+        match self
             .custom_final_outbound
             .trim()
-            .eq_ignore_ascii_case("direct")
+            .to_ascii_lowercase()
+            .as_str()
         {
-            "direct"
-        } else {
-            "proxy"
+            "direct" => "direct",
+            "proxy" => "proxy",
+            "" => {
+                if self.rule_strategy.trim().is_empty() && !self.bypass_cn {
+                    "proxy"
+                } else {
+                    "direct"
+                }
+            }
+            _ => "direct",
         }
     }
 
@@ -1061,6 +1069,21 @@ pub fn simulate_with_bypass_targets(
     let parsed_ip: Option<IpAddr> = input.ip.trim().parse().ok();
     let source_ip: Option<IpAddr> = input.source_ip.trim().parse().ok();
 
+    if profile.mode != "direct" {
+        if let Some(ip) = parsed_ip {
+            if ip == "169.254.169.254".parse::<IpAddr>().unwrap()
+                || ip == "100.100.100.200".parse::<IpAddr>().unwrap()
+                || ip == "fd00:ec2::254".parse::<IpAddr>().unwrap()
+            {
+                return SimulationResult {
+                    outbound: "block".into(),
+                    matched_rule: "builtin:cloud_metadata".into(),
+                    action: "reject".into(),
+                };
+            }
+        }
+    }
+
     if profile.bypass_system_tailscale_enabled() {
         let ts_cgnat: IpNet = "100.64.0.0/10".parse().unwrap();
         let ts_ula: IpNet = "fd7a:115c:a1e0::/48".parse().unwrap();
@@ -1079,21 +1102,6 @@ pub fn simulate_with_bypass_targets(
                 matched_rule: "builtin:system_tailscale".into(),
                 action: "route".into(),
             };
-        }
-    }
-
-    if profile.mode != "direct" {
-        if let Some(ip) = parsed_ip {
-            if ip == "169.254.169.254".parse::<IpAddr>().unwrap()
-                || ip == "100.100.100.200".parse::<IpAddr>().unwrap()
-                || ip == "fd00:ec2::254".parse::<IpAddr>().unwrap()
-            {
-                return SimulationResult {
-                    outbound: "block".into(),
-                    matched_rule: "builtin:cloud_metadata".into(),
-                    action: "reject".into(),
-                };
-            }
         }
     }
 
@@ -1647,6 +1655,96 @@ fn eval_rule_conditions(
             return (false, has_cond);
         }
     }
+    if !rule.rule_set.is_empty() {
+        has_cond = true;
+        let ok = rule.rule_set.iter().any(|raw_tag| {
+            let tag = raw_tag.trim().to_ascii_lowercase();
+            let suffix_match = |suffixes: &[&str]| {
+                !domain.is_empty()
+                    && suffixes
+                        .iter()
+                        .any(|s| domain == *s || domain.ends_with(&format!(".{s}")))
+            };
+            match tag.as_str() {
+                "geosite-cn" => {
+                    !domain.is_empty()
+                        && !is_google_play_allowlist_domain(domain)
+                        && (domain.ends_with(".cn")
+                            || suffix_match(&[
+                                "baidu.com",
+                                "qq.com",
+                                "taobao.com",
+                                "jd.com",
+                                "bilibili.com",
+                                "163.com",
+                                "zhihu.com",
+                            ]))
+                }
+                "geosite-geolocation-!cn" | "geosite-gfw" => {
+                    !domain.is_empty()
+                        && !domain.ends_with(".cn")
+                        && !suffix_match(&[
+                            "baidu.com",
+                            "qq.com",
+                            "taobao.com",
+                            "jd.com",
+                            "bilibili.com",
+                        ])
+                }
+                "geosite-category-ads-all" => {
+                    !domain.is_empty()
+                        && (domain.contains("doubleclick")
+                            || domain.contains("googlesyndication")
+                            || domain.starts_with("ad.")
+                            || domain.starts_with("ads."))
+                }
+                "geosite-openai" => suffix_match(&[
+                    "openai.com",
+                    "chatgpt.com",
+                    "oaistatic.com",
+                    "oaiusercontent.com",
+                ]),
+                "geosite-anthropic" => suffix_match(&["anthropic.com", "claude.ai", "claude.com"]),
+                "geosite-google" => suffix_match(&[
+                    "google.com",
+                    "googleapis.com",
+                    "gstatic.com",
+                    "googleusercontent.com",
+                    "gmail.com",
+                ]),
+                "geosite-youtube" => {
+                    suffix_match(&["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com"])
+                }
+                "geosite-github" => suffix_match(&[
+                    "github.com",
+                    "githubusercontent.com",
+                    "githubassets.com",
+                    "github.io",
+                    "ghcr.io",
+                ]),
+                "geosite-telegram" => {
+                    suffix_match(&["t.me", "telegram.org", "telegram.me", "telegra.ph"])
+                }
+                "geoip-telegram" => ip.is_some_and(|addr| {
+                    [
+                        "91.108.4.0/22",
+                        "91.108.8.0/22",
+                        "91.108.12.0/22",
+                        "91.108.16.0/22",
+                        "91.108.20.0/22",
+                        "91.108.56.0/22",
+                        "149.154.160.0/20",
+                    ]
+                    .iter()
+                    .any(|cidr| cidr.parse::<IpNet>().is_ok_and(|n| n.contains(&addr)))
+                }),
+                _ => false,
+            }
+        });
+        if !ok {
+            return (false, has_cond);
+        }
+    }
     if !rule.inbound.is_empty() {
         has_cond = true;
         let ok = !input.inbound.is_empty()
@@ -1799,6 +1897,13 @@ pub fn default_common_custom_rules() -> Vec<RoutingRule> {
                 "st.dl.bscstorage.net",
                 "steampipe.akamaized.net",
             ]),
+            outbound: "direct".into(),
+            ..Default::default()
+        },
+        RoutingRule {
+            id: "preset-steam-game-ports-direct".into(),
+            name: "Steam 游戏联机端口（直连）".into(),
+            enabled: true,
             port_range: s(&["27015:27050"]),
             outbound: "direct".into(),
             ..Default::default()
@@ -1847,6 +1952,13 @@ pub fn default_common_custom_rules() -> Vec<RoutingRule> {
                 "twimg.com",
                 "t.co",
             ]),
+            outbound: "proxy".into(),
+            ..Default::default()
+        },
+        RoutingRule {
+            id: "preset-telegram-ip-proxy".into(),
+            name: "Telegram 直连 IP 段（代理）".into(),
+            enabled: true,
             ip_cidr: s(&[
                 "91.108.4.0/22",
                 "91.108.8.0/22",

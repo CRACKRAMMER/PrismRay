@@ -122,7 +122,7 @@ See [packaging/aur/README.md](packaging/aur/README.md) for GPG verification, dir
 ### Headless Linux Web Server
 
 ```sh
-tar -xzf prismray-headless-linux-x64.tar.gz
+tar -xzf prismray-v<VERSION>-headless-linux-x64.tar.gz
 cd prismray-headless-linux-x64
 ./prismray-server
 # Open http://127.0.0.1:2178 and enter the one-time bootstrap token printed to stderr

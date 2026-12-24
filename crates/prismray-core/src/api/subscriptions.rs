@@ -714,6 +714,10 @@ pub async fn handle_post_subscriptions(
     let mut id = req.id.trim().to_string();
     if id.is_empty() {
         id = new_random_id("sub-");
+    } else if matches!(id.as_str(), "node" | "sub") || id.starts_with("node-") {
+        return Err(ApiError::bad_request(
+            "invalid subscription id: reserved prefix",
+        ));
     }
     let sub = SubscriptionRecord {
         id,
@@ -803,10 +807,15 @@ pub async fn handle_delete_subscription(
     if id.is_empty() {
         return Err(ApiError::bad_request("subscription id required"));
     }
-    let _ = s.store.sync_subscription_nodes(id, &[]);
-    match s.store.delete_subscription(id) {
+    match s.store.delete_subscription_with_nodes(id) {
         Ok(()) => {}
         Err(StorageError::NotFound) => return Err(ApiError::not_found("subscription not found")),
+        Err(StorageError::Locked) => {
+            return Err(ApiError::new(
+                axum::http::StatusCode::LOCKED,
+                "storage is locked",
+            ))
+        }
         Err(e) => return Err(ApiError::internal(e.to_string())),
     }
     let list = s

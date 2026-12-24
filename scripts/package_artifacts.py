@@ -83,6 +83,9 @@ def _select_installer(candidates: list[Path], suffix: str) -> Path:
     matching = [p for p in candidates if p.suffix == suffix]
     if not matching:
         raise FileNotFoundError(f"No {suffix} installer found")
+    if len(matching) > 1:
+        names = ", ".join(p.name for p in matching)
+        raise ValueError(f"Ambiguous {suffix} installers found ({len(matching)}): {names}")
     return matching[0]
 
 

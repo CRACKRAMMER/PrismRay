@@ -238,8 +238,8 @@ pub fn normalize_group_timing(
     if tol <= 0 {
         tol = default_tol;
     }
-    if tol > 65535 {
-        tol = 65535;
+    if tol > 30000 {
+        tol = 30000;
     }
     (s, idle_timeout, tol)
 }
@@ -659,6 +659,14 @@ pub fn compile_wireguard_endpoint(
 }
 
 pub fn build_tls_block(n: &Node, force_tls: bool) -> Option<Map<String, Value>> {
+    build_tls_block_with_timeout(n, force_tls, "")
+}
+
+pub fn build_tls_block_with_timeout(
+    n: &Node,
+    force_tls: bool,
+    handshake_timeout: &str,
+) -> Option<Map<String, Value>> {
     let sec = n.security.trim().to_ascii_lowercase();
     if !force_tls && sec != "tls" && sec != "reality" {
         return None;
@@ -677,6 +685,13 @@ pub fn build_tls_block(n: &Node, force_tls: bool) -> Option<Map<String, Value>> 
     }
     if !n.alpn.is_empty() {
         tls.insert("alpn".into(), json!(n.alpn));
+    }
+    if !handshake_timeout.is_empty()
+        && n.protocol != Protocol::Hysteria2
+        && n.protocol != Protocol::TUIC
+        && n.protocol != Protocol::Naive
+    {
+        tls.insert("handshake_timeout".into(), json!(handshake_timeout));
     }
     let mut fp = n.fingerprint.trim().to_string();
     let disable_utls = fp.eq_ignore_ascii_case("none") || fp.eq_ignore_ascii_case("off");
@@ -766,6 +781,17 @@ pub fn compile_outbound(
     android_mode: bool,
     connect_timeout: &str,
 ) -> Result<Map<String, Value>, String> {
+    compile_outbound_with_tls_timeout(n, tag, protect_path, android_mode, connect_timeout, "")
+}
+
+pub fn compile_outbound_with_tls_timeout(
+    n: &Node,
+    tag: &str,
+    protect_path: &str,
+    android_mode: bool,
+    connect_timeout: &str,
+    tls_handshake_timeout: &str,
+) -> Result<Map<String, Value>, String> {
     let mut ob = Map::new();
     ob.insert("type".into(), json!(n.protocol.as_str()));
     ob.insert("tag".into(), json!(tag));
@@ -784,7 +810,7 @@ pub fn compile_outbound(
             if !n.flow.is_empty() {
                 ob.insert("flow".into(), json!(n.flow));
             }
-            if let Some(tls) = build_tls_block(n, false) {
+            if let Some(tls) = build_tls_block_with_timeout(n, false, tls_handshake_timeout) {
                 ob.insert("tls".into(), Value::Object(tls));
             }
             if let Some(tr) = build_transport_block(n) {
@@ -800,7 +826,7 @@ pub fn compile_outbound(
             };
             ob.insert("security".into(), json!(sec));
             ob.insert("alter_id".into(), json!(n.alter_id));
-            if let Some(tls) = build_tls_block(n, false) {
+            if let Some(tls) = build_tls_block_with_timeout(n, false, tls_handshake_timeout) {
                 ob.insert("tls".into(), Value::Object(tls));
             }
             if let Some(tr) = build_transport_block(n) {
@@ -809,7 +835,7 @@ pub fn compile_outbound(
         }
         Protocol::Trojan => {
             ob.insert("password".into(), json!(n.password));
-            if let Some(tls) = build_tls_block(n, true) {
+            if let Some(tls) = build_tls_block_with_timeout(n, true, tls_handshake_timeout) {
                 ob.insert("tls".into(), Value::Object(tls));
             }
             if let Some(tr) = build_transport_block(n) {
@@ -924,7 +950,7 @@ pub fn compile_outbound(
                     ob.insert("min_idle_session".into(), json!(n.min_idle_session));
                 }
             }
-            if let Some(tls) = build_tls_block(n, true) {
+            if let Some(tls) = build_tls_block_with_timeout(n, true, tls_handshake_timeout) {
                 ob.insert("tls".into(), Value::Object(tls));
             }
         }
@@ -963,7 +989,7 @@ pub fn compile_outbound(
             if !n.password.is_empty() {
                 ob.insert("password".into(), json!(n.password));
             }
-            if let Some(tls) = build_tls_block(n, false) {
+            if let Some(tls) = build_tls_block_with_timeout(n, false, tls_handshake_timeout) {
                 ob.insert("tls".into(), Value::Object(tls));
             }
         }

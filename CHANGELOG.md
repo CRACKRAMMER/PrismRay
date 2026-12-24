@@ -6,6 +6,13 @@ All notable changes to PrismRay are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-24
+
+- **Native per-connection load balancing (`random` / `round_robin`)**: Registered a custom `load-balance` outbound in the unified `sing-box` wrapper (`backend/singbox-android`, advertised via `Features: load-balance`) supporting per-connection random and round-robin scheduling, failure cooldowns, in-connection retry across healthy members, and background URLTest probing. Added `load_balance_mode` storage, API, compiler emission, bilingual UI controls, and automatic fallback to `domain_hash` when running against an older `sing-box` binary without `load-balance` support. Custom routing rules remain unaffected.
+- **Policy group timeout eviction and failover responsiveness**: Added per-node `/proxies/{tag}/delay` eviction probes in `evict_and_refresh_auto_group` that persist `-1` for timed-out nodes and re-verify live selections; added TLS `handshake_timeout` tied to `connect_timeout_seconds`; capped `failover` `unavailable_only` tolerance at `30000` to avoid `uint16` wraparound; reconciled all `group-*` and `lb-shard-*` entries against `cache.db` on startup; fixed selection resolution for groups whose ID ends with `-auto`; improved `LB-1` live shard comparison and background secondary-group health checks.
+- **Control-plane, native shell, frontend, and script fixes**: Hardened `system-proxy.json` restore command validation, SSRF DoH/CNAME/local-DNS checks, atomic subscription deletion with prefix isolation, bounded YAML anchor expansion, UTF-8 Shadowsocks URI decoding, fail-closed lock-state checks, per-run random Xray SOCKS5 credentials with log redaction, Android/Tauri lifecycle and biometric resource handling, and atomic writes with SHA-256 verification across packaging scripts.
+- **Layered E2E suite and versioned release assets**: Added a standard-library layered E2E suite under `tests/e2e/` covering control-plane API/WS, real-kernel failover, per-connection load balancing, and security regressions in CI. Codified versioned release asset filenames (`prismray-v<VERSION>-...`) across release packaging, release notes, Homebrew Cask lookup, and documentation while preserving `SHA256SUMS.txt`, `ARCH-SHA256SUMS.txt`, and headless archive directory layout.
+
 ## [2.0.2] - 2026-12-20
 
 - Keep navigation accessible on short Android landscape screens, respect system bar insets and match system icons to the app theme.

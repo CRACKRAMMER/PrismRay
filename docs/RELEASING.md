@@ -1,4 +1,4 @@
-# 使用 GitHub Actions 构建 Release (v2.0.2)
+# 使用 GitHub Actions 构建 Release (v2.1.0)
 
 工作流：
 - `.github/workflows/build.yml`（`Build desktop packages and draft release`）：跨平台原生安装包与草稿 Release
@@ -7,12 +7,12 @@
 
 ## 触发与产物矩阵
 
-- **手动触发（分支）**：先运行 `.github/workflows/ci.yml`（Rust workspace 测试 + Clippy + `backend/singbox-android` Go `-race`/`vet` + Frontend `npm test`/`npm run build` + Headless Web/Desktop/Subscription 集成测试 + Tauri `--locked` 测试），随后并行为以下目标构建并直出独立安装包（桌面端同时输出 **Full 内置 `sing-box` + `Xray` 版** 与 **Lite 精简壳体版**）：
-  - `linux-x64`：`prismray-linux-x64-{full,lite}.deb`、`prismray-linux-x64-{full,lite}.rpm`、`prismray-linux-x64-{full,lite}.AppImage`
-  - `windows-x64`：`prismray-windows-x64-{full,lite}.exe`（NSIS）、`prismray-windows-x64-{full,lite}.msi`（WiX）
-  - `macos-arm64`：`prismray-macos-arm64-{full,lite}.dmg`
-  - `headless-linux-x64` / `headless-linux-arm64`：`prismray-headless-linux-*.tar.gz`（静态 musl Rust `prismray-server` + `sing-box` + `web/` 静态前端 + `prismray-server.service`）
-  - `android-arm64`：`prismray-android-arm64.apk`（包名 `com.crackrammer.prismray`，Rust 控制面进程内嵌于 `libfrontend_lib.so` + `libsingbox.so` / `libxray.so` / `libhev-socks5-tunnel.so` + 全流量 TUN + 原生扫码）
+- **手动触发（分支）**：先运行 `.github/workflows/ci.yml`（Rust workspace 测试 + Clippy + `backend/singbox-android` Go `-race`/`vet` + Frontend `npm test`/`npm run build` + Headless Web/Desktop/Subscription 集成测试 + Tauri `--locked` 测试 + `tests/e2e/` 分层端到端测试），随后并行为以下目标构建并直出独立安装包（桌面端同时输出 **Full 内置 `sing-box` + `Xray` 版** 与 **Lite 精简壳体版**；生成 Release 附件时统一加上 `v<VERSION>` 前缀）：
+  - `linux-x64`：`prismray-v<VERSION>-linux-x64-{full,lite}.deb`、`prismray-v<VERSION>-linux-x64-{full,lite}.rpm`、`prismray-v<VERSION>-linux-x64-{full,lite}.AppImage`
+  - `windows-x64`：`prismray-v<VERSION>-windows-x64-{full,lite}.exe`（NSIS）、`prismray-v<VERSION>-windows-x64-{full,lite}.msi`（WiX）
+  - `macos-arm64`：`prismray-v<VERSION>-macos-arm64-{full,lite}.dmg`
+  - `headless-linux-x64` / `headless-linux-arm64`：`prismray-v<VERSION>-headless-linux-*.tar.gz`（压缩包内顶层目录保持 `prismray-headless-linux-{x64,arm64}/`，内置静态 musl Rust `prismray-server` + `sing-box` + `web/` 静态前端 + `prismray-server.service`）
+  - `android-arm64`：`prismray-v<VERSION>-android-arm64.apk`（包名 `com.crackrammer.prismray`，Rust 控制面进程内嵌于 `libfrontend_lib.so` + `libsingbox.so` / `libxray.so` / `libhev-socks5-tunnel.so` + 全流量 TUN + 原生扫码）
 - **Arch Linux Pacman 统一源（`.github/workflows/arch-repo.yml`）**：
   - 在 `archlinux:base-devel` 容器内原生构建 `prismray` 与 `prismray-server` 的 `.pkg.tar.zst`
   - 配置仓库 Secret `ARCH_REPO_TOKEN`（对 `CRACKRAMMER/arch-repo` 具备 `Contents: Read and write` 的 Fine-grained PAT）时，自动拉取 `CRACKRAMMER/arch-repo` 现有 `gh-pages` 进行**多项目增量合并**（仅替换 `prismray` / `prismray-server` 旧版本，完整保留其他项目的 `.pkg.tar.zst`、`.sig`、其他架构目录及 `CNAME`），并发布至 `[crackrammer]`（`https://crackrammer.github.io/arch-repo/arch/$arch`）；可通过仓库变量 `ARCH_REPO_SLUG` / `ARCH_REPO_NAME` / `ARCH_PAGES_URL` 覆盖默认值
@@ -22,9 +22,9 @@
   - 如对应 `v<VERSION>` Release 已存在，上传两份 `.pkg.tar.zst`、独立清单 `ARCH-SHA256SUMS.txt` 和已启用的签名文件。标签构建已上传完整附件时，正式发布事件跳过重复构建。
 - **macOS Homebrew Tap（`.github/workflows/homebrew-tap.yml`）**：
   - 仅在 GitHub Release **正式发布（`published`）** 或手动 `workflow_dispatch` 时运行，确保 Cask 下载地址不会指向尚未公开的草稿 Release
-  - 配置仓库 Secret `HOMEBREW_TAP_TOKEN`（对 `CRACKRAMMER/homebrew-tap` 具备 `Contents: Read and write` 的 Fine-grained PAT）时，自动下载 Release 的 `SHA256SUMS.txt`，调用 `scripts/update_homebrew_cask.py` 更新 `Casks/prismray.rb`（Full）与 `Casks/prismray-lite.rb`（Lite）并推送至 `CRACKRAMMER/homebrew-tap`（可通过变量 `HOMEBREW_TAP_REPO` 覆盖目标仓库）
+  - 配置仓库 Secret `HOMEBREW_TAP_TOKEN`（对 `CRACKRAMMER/homebrew-tap` 具备 `Contents: Read and write` 的 Fine-grained PAT）时，自动下载 Release 的 `SHA256SUMS.txt`，识别带版本号的 `prismray-v<VERSION>-macos-arm64-{full,lite}.dmg`（兼容旧版无版本号文件名），调用 `scripts/update_homebrew_cask.py` 更新 `Casks/prismray.rb`（Full）与 `Casks/prismray-lite.rb`（Lite）并推送至 `CRACKRAMMER/homebrew-tap`（可通过变量 `HOMEBREW_TAP_REPO` 覆盖目标仓库）
   - 未配置 `HOMEBREW_TAP_TOKEN` 时跳过，不阻断社区 Fork 构建
-- **推送 `v*` 标签（例如 `v2.0.2`）**：校验 tag 与所有清单版本严格一致，全部任务通过后自动创建或更新 **draft + prerelease**，附带所有平台独立安装包与 `SHA256SUMS.txt`（绝不覆盖已公开发布的 Release）。
+- **推送 `v*` 标签（例如 `v2.1.0`）**：校验 tag 与所有清单版本严格一致，全部任务通过后自动创建或更新 **draft + prerelease**，附带所有平台带版本号的独立安装包与 `SHA256SUMS.txt`（绝不覆盖已公开发布的 Release）。
 
 ## 版本一致性要求
 
@@ -40,7 +40,7 @@
 两份 Cargo 锁文件都包含本地 `prismray-core`。根锁文件另含 `prismray-server`，Tauri 锁文件另含 `prismray`。预检会逐项核对这四个条目。仅执行预检可在仓库根目录运行以下命令，示例采用当前已发布版本。
 
 ```sh
-GITHUB_REF_NAME=v2.0.2 GITHUB_SHA=$(git rev-parse HEAD) RELEASE_VALIDATE_ONLY=1 python3 scripts/release.py
+GITHUB_REF_NAME=v2.1.0 GITHUB_SHA=$(git rev-parse HEAD) RELEASE_VALIDATE_ONLY=1 python3 scripts/release.py
 ```
 
 生成草稿后先下载待测文件和对应清单。桌面端、无桌面端和 Android 共 15 个安装包使用 `SHA256SUMS.txt`。两个 Arch 软件包使用 `ARCH-SHA256SUMS.txt`。在同一目录运行对应命令，确认每个待测文件均显示 `OK`。随后在目标真机上测试，再从 GitHub Releases 页面发布。

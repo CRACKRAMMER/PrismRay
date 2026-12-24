@@ -122,7 +122,7 @@ GPG 签名配置、`pacman -U` 单包安装与本地 `makepkg -si` 见 [packagin
 ### 无桌面 Linux Web 服务
 
 ```sh
-tar -xzf prismray-headless-linux-x64.tar.gz
+tar -xzf prismray-v<VERSION>-headless-linux-x64.tar.gz
 cd prismray-headless-linux-x64
 ./prismray-server
 # 浏览器打开 http://127.0.0.1:2178 并输入终端 stderr 打印的一次性初始化令牌
