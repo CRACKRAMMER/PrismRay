@@ -64,17 +64,7 @@ jobs:
             --pattern "SHA256SUMS.txt" \
             --dir release-meta \
             --clobber
-          if python3 -c '
-from pathlib import Path
-import sys
-sys.path.insert(0, "scripts")
-import update_homebrew_cask as hb
-sums = hb.parse_checksums_file(Path("release-meta/SHA256SUMS.txt"))
-tag = sys.argv[1]
-full_sha, _ = hb.resolve_macos_dmg(sums, tag, "full")
-lite_sha, _ = hb.resolve_macos_dmg(sums, tag, "lite")
-sys.exit(0 if (full_sha or lite_sha) else 1)
-' "$TAG"; then
+          if python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "scripts"); import update_homebrew_cask as hb; sums = hb.parse_checksums_file(Path("release-meta/SHA256SUMS.txt")); sys.exit(0 if any(hb.resolve_macos_dmg(sums, sys.argv[1], v)[0] for v in ("full", "lite")) else 1)' "$TAG"; then
             echo "has_macos_dmg=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::No macOS DMG entries found in SHA256SUMS.txt for $TAG; skipping Homebrew tap update."
