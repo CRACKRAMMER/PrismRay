@@ -354,13 +354,7 @@ impl RoutingProfile {
         {
             "direct" => "direct",
             "proxy" => "proxy",
-            "" => {
-                if self.rule_strategy.trim().is_empty() && !self.bypass_cn {
-                    "proxy"
-                } else {
-                    "direct"
-                }
-            }
+            "" if self.rule_strategy.trim().is_empty() && !self.bypass_cn => "proxy",
             _ => "direct",
         }
     }
