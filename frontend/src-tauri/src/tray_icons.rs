@@ -315,7 +315,12 @@ mod tests {
                 "top-right corner must be transparent for {:?}",
                 s
             );
-            let opaque = buf.chunks_exact(4).filter(|px| px[3] >= 200).count();
+            let opaque = buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] >= 200)
+                .count();
             assert!(
                 opaque > 250,
                 "emblem for {:?} has too few opaque pixels: {}",

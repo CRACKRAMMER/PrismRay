@@ -471,10 +471,8 @@ fn configure_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Buil
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
-                    } => {
-                        if is_double_click_trigger(&click_tracker, Instant::now()) {
-                            show_main_window(tray.app_handle());
-                        }
+                    } if is_double_click_trigger(&click_tracker, Instant::now()) => {
+                        show_main_window(tray.app_handle());
                     }
                     _ => {}
                 })
