@@ -76,7 +76,7 @@ import {
   splitMilliseconds,
   splitSeconds,
 } from "../lib/duration.ts";
-import { computeIPv4RangeCIDRs, formatBytes } from "../lib/helpers.ts";
+import { buildDisableIpv6Patch, computeIPv4RangeCIDRs, formatBytes, resolveDisableIpv6 } from "../lib/helpers.ts";
 import { type TranslationKey } from "../lib/i18n.ts";
 import { RULE_SET_CATALOG, type RuleSetCatalogEntry } from "../lib/ruleSetCatalog.ts";
 import { ALL_CONNECTION_COLUMNS, type ConnectionColumnId, useAppStore } from "../store/appStore.ts";
@@ -226,6 +226,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
     payload: Record<string, unknown>;
   } | null>(null);
   const [importPassphrase, setImportPassphrase] = useState("");
+  const [importingEncrypted, setImportingEncrypted] = useState(false);
   const [rsTag, setRsTag] = useState("");
   const [rsUrl, setRsUrl] = useState("");
   const [rsFormat, setRsFormat] = useState<"binary" | "source">("binary");
@@ -271,7 +272,13 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   const [healthToleranceUnit, setHealthToleranceUnit] = useState<DurationUnit>("ms");
 
   useEffect(() => {
-    void loadWallpaperDataUrl().then(setWallpaperPreview);
+    let cancelled = false;
+    void loadWallpaperDataUrl().then((url) => {
+      if (!cancelled) setWallpaperPreview(url);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const updateAppearance = (patch: Partial<AppearanceConfig>) => {
@@ -966,9 +973,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
   };
 
   const handleToggleDisableIpv6 = async (checked: boolean) => {
-    const current = (routing?.domain_strategy || "").trim().toLowerCase();
-    const strategy = checked ? "ipv4_only" : current === "ipv4_only" || !current ? "prefer_ipv4" : routing?.domain_strategy;
-    await updateRoutingPatch({ disable_ipv6: checked, domain_strategy: strategy }, tr("action.save"));
+    await updateRoutingPatch(buildDisableIpv6Patch(checked, routing?.domain_strategy), tr("action.save"));
   };
 
   const handleToggleBypassSystemTailscale = async (checked: boolean) => {
@@ -1206,13 +1211,16 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
 
   const handleConfirmEncryptedImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingEncryptedImport || !importPassphrase) return;
+    if (importingEncrypted || !pendingEncryptedImport || !importPassphrase) return;
+    setImportingEncrypted(true);
     try {
       await executeBackupImport(pendingEncryptedImport.mode, pendingEncryptedImport.payload, importPassphrase);
       setPendingEncryptedImport(null);
       setImportPassphrase("");
     } catch (err) {
       notify(formatApiError(err), "error");
+    } finally {
+      setImportingEncrypted(false);
     }
   };
 
@@ -2714,7 +2722,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         checked={
                           tproxyDraft.block_ipv6 !== undefined
                             ? Boolean(tproxyDraft.block_ipv6)
-                            : routing?.disable_ipv6 !== false
+                            : resolveDisableIpv6(routing)
                         }
                         onCheckedChange={(checked) =>
                           setTproxyDraft((prev) => (prev ? { ...prev, block_ipv6: checked } : prev))
@@ -3650,13 +3658,14 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                         autoFocus
                         required
                       />
-                      <Button type="submit" size="sm">
+                      <Button type="submit" size="sm" disabled={importingEncrypted}>
                         {tr("action.import")}
                       </Button>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
+                        disabled={importingEncrypted}
                         onClick={() => {
                           setPendingEncryptedImport(null);
                           setImportPassphrase("");
@@ -4018,7 +4027,7 @@ export function SettingsLogsView({ isActive = true }: { isActive?: boolean } = {
                   </div>
                   <Switch
                     aria-label={tr("routing.disableIpv6")}
-                    checked={routing?.disable_ipv6 ?? true}
+                    checked={resolveDisableIpv6(routing)}
                     disabled={savingNetworkPolicy || routingWritePending || !routing}
                     onCheckedChange={(checked) => void handleToggleDisableIpv6(checked)}
                   />

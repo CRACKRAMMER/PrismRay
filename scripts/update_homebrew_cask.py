@@ -49,6 +49,36 @@ def resolve_macos_dmg(sums: dict[str, str], version: str, variant: str) -> tuple
     return '', versioned_template
 
 
+def _escape_ruby_str(value: str) -> str:
+    """Escape backslashes, double quotes, and Ruby string interpolation markers."""
+    return (
+        value.replace('\\', '\\\\')
+        .replace('"', '\\"')
+        .replace('#{', '\\#{')
+        .replace('\r', '')
+        .replace('\n', ' ')
+    )
+
+
+def _validate_slug(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+', cleaned):
+        raise ValueError(f'Invalid {label}: {value!r}')
+    return cleaned
+
+
+def _resolve_tap_slug(tap_repo: str | None, repo: str) -> str:
+    if tap_repo and tap_repo.strip():
+        owner, name = _validate_slug(tap_repo, 'tap repository').split('/', 1)
+        if name.startswith('homebrew-'):
+            name = name[len('homebrew-'):]
+        if not name:
+            raise ValueError(f'Invalid tap repository name: {tap_repo!r}')
+        return f'{owner}/{name}'
+    owner = _validate_slug(repo, 'repository').split('/', 1)[0]
+    return f'{owner}/tap'
+
+
 def render_cask(
     *,
     token: str,
@@ -58,21 +88,28 @@ def render_cask(
     conflict_token: str,
     desc: str,
     repo: str = DEFAULT_REPO,
+    tap_repo: str | None = None,
 ) -> str:
     ver = normalize_version(version)
     digest = sha256.strip().lower()
     if not SHA256_RE.fullmatch(digest):
         raise ValueError(f'Invalid SHA-256 for {token}: {sha256!r}')
+    safe_repo = _validate_slug(repo, 'repository')
+    safe_token = _escape_ruby_str(token)
+    safe_conflict = _escape_ruby_str(conflict_token)
+    safe_desc = _escape_ruby_str(desc)
+    if any(ch in asset_name for ch in ('"', '\\', '\r', '\n')) or '#{' in asset_name.replace('#{version}', ''):
+        raise ValueError(f'Invalid asset_name: {asset_name!r}')
 
-    tap_slug = f'{repo.split("/", 1)[0]}/tap' if '/' in repo else 'CRACKRAMMER/tap'
-    return f'''cask "{token}" do
+    tap_slug = _resolve_tap_slug(tap_repo, safe_repo)
+    return f'''cask "{safe_token}" do
   version "{ver}"
   sha256 "{digest}"
 
-  url "https://github.com/{repo}/releases/download/v#{{version}}/{asset_name}"
+  url "https://github.com/{safe_repo}/releases/download/v#{{version}}/{asset_name}"
   name "PrismRay"
-  desc "{desc}"
-  homepage "https://github.com/{repo}"
+  desc "{safe_desc}"
+  homepage "https://github.com/{safe_repo}"
 
   livecheck do
     url :url
@@ -81,7 +118,7 @@ def render_cask(
 
   depends_on arch: :arm64
   depends_on macos: ">= :monterey"
-  conflicts_with cask: "{conflict_token}"
+  conflicts_with cask: "{safe_conflict}"
 
   app "PrismRay.app"
 
@@ -98,7 +135,7 @@ def render_cask(
     If macOS Gatekeeper blocks the first launch, run:
       xattr -dr com.apple.quarantine "/Applications/PrismRay.app"
     Or install directly with:
-      brew install --cask --no-quarantine {tap_slug}/{token}
+      brew install --cask --no-quarantine {tap_slug}/{safe_token}
   EOS
 end
 '''
@@ -113,6 +150,7 @@ def update_tap_casks(
     asset_full: str = 'prismray-v#{version}-macos-arm64-full.dmg',
     asset_lite: str = 'prismray-v#{version}-macos-arm64-lite.dmg',
     repo: str = DEFAULT_REPO,
+    tap_repo: str | None = None,
 ) -> list[Path]:
     casks_dir = tap_dir / 'Casks'
     casks_dir.mkdir(parents=True, exist_ok=True)
@@ -129,6 +167,7 @@ def update_tap_casks(
                 conflict_token='prismray-lite',
                 desc='Cross-platform dual-core proxy client (Full edition with bundled sing-box & Xray)',
                 repo=repo,
+                tap_repo=tap_repo,
             ),
             encoding='utf-8',
         )
@@ -145,6 +184,7 @@ def update_tap_casks(
                 conflict_token='prismray',
                 desc='Cross-platform dual-core proxy client (Lite edition, downloads cores on demand)',
                 repo=repo,
+                tap_repo=tap_repo,
             ),
             encoding='utf-8',
         )
@@ -160,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--tap-dir', type=Path, required=True, help='Root directory of homebrew-tap checkout')
     parser.add_argument('--version', required=True, help='Release version (e.g. 1.0.0 or v1.0.0)')
     parser.add_argument('--repo', default=DEFAULT_REPO, help='GitHub owner/repo hosting release DMGs')
+    parser.add_argument('--tap-repo', default='', help='Optional tap GitHub owner/homebrew-<name> slug for caveats')
     parser.add_argument('--checksums', type=Path, default=None, help='Path to SHA256SUMS.txt containing macOS DMGs')
     parser.add_argument('--sha256-full', default='', help='Explicit SHA-256 for macOS Full DMG')
     parser.add_argument('--sha256-lite', default='', help='Explicit SHA-256 for macOS Lite DMG')
@@ -184,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         asset_full=asset_full,
         asset_lite=asset_lite,
         repo=args.repo,
+        tap_repo=args.tap_repo or None,
     )
     for path in written:
         print(path)

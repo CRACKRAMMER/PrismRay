@@ -6,12 +6,13 @@ PrismRay 的所有重要变更均记录于此文件。
 
 ## [未发布]
 
-## [2.1.0] - 2026-12-24
+## [2.1.0] - 2026-12-26
 
-- **原生按连接负载均衡（`random` / `round_robin`）**：在统一 `sing-box` 封装（`backend/singbox-android`，版本输出 `Features: load-balance`）中注册自定义 `load-balance` 出站，支持按连接随机与轮询调度、失败冷却、连接内重试及后台 URLTest 探测；补齐 `load_balance_mode` 数据库持久化、HTTP API、编译输出及中英文界面配置项，检测到旧版 `sing-box` 内核时自动回退至 `domain_hash`，不影响自定义分流规则。
-- **策略组超时驱逐与故障切换修复**：在 `evict_and_refresh_auto_group` 中新增逐节点 `/proxies/{tag}/delay` 探测以驱逐过期 URLTest 历史并持久化 `-1` 延迟；将出站 TLS `handshake_timeout` 与 `connect_timeout_seconds` 对齐；将 `failover` 的 `unavailable_only` 容差上限收敛至 `30000` 以消除 `uint16` 回绕；启动时对全部 `group-*` 与 `lb-shard-*` 执行 `cache.db` 校准；修复 ID 以 `-auto` 结尾的策略组选路跳过问题，并完善 `LB-1` 活分片对比驱逐与后台次级组巡检。
-- **控制面、原生外壳、前端与脚本安全及缺陷修复**：加固 `system-proxy.json` 恢复命令白名单、SSRF DoH/CNAME/本地 DNS 校验、订阅删除原子化与前缀隔离、YAML 锚点流式内存预算、Shadowsocks UTF-8 `%` 链接解码、锁态 fail-closed 拦截、Xray 运行时随机 SOCKS5 凭据与日志脱敏、Android/Tauri 生命周期与生物识别资源清理，以及打包脚本原子写入与 SHA-256 校验。
-- **分层端到端测试与版本化发布附件**：在 `tests/e2e/` 新增纯标准库分层 E2E 测试并接入 CI，覆盖控制面 API/WS、真实内核故障切换、按连接负载均衡与安全回归；将带版本号的发布附件命名（`prismray-v<VERSION>-...`）固化到发布脚本、发布说明、Homebrew Cask 识别与文档中，同时保留 `SHA256SUMS.txt`、`ARCH-SHA256SUMS.txt` 与无桌面压缩包内目录结构。
+- **原生负载均衡 v2（`round_robin` / `random` / `domain_hash`）与统一动态 Top-N 健康池**：在统一 `sing-box` 封装（`backend/singbox-android`，版本输出 `Features: load-balance,load-balance-v2`）中升级自定义 `load-balance` 出站，原生支持按连接轮询（默认）、按连接随机及基于 eTLD+1 根域名的 Rendezvous（HRW）一致性哈希；三种模式统一支持自定义启用节点数量（留空或 `0` 启用全部健康节点，`1..=256` 动态选取延迟最低的前 N 个健康节点，含启动探活、`tolerance` 滞回与被动冷却时无需重启内核的备选池即时回填）；内置 DNS 与亲和域名最快节点优先路径，避免将 SOCKS5 目标端拒绝码（`code=2`/`code=5`）误计为代理节点冷却，并通过外层薄 `selector` 包裹确保直接指向负载均衡组的自定义规则与监听端口同样服从 Kill Switch 与 `direct_fallback`。前端在「负载均衡」策略下提供二级路由模式菜单、客观场景说明与统一节点数配置，并在旧版内核上平滑降级。
+- **数据面延迟与前端渲染优化**：启用 `dns.optimistic: true`、按内存分级的 `dns.cache_capacity`（桌面 `4096` / 路由器与 Android `2048`）及持久化 `experimental.cache_file`（启动时同步校准 `clash_mode` 与选择器）；在未启用独立或定向监听器时将纯 IP 本地/组网直连规则（Tailscale、ZeroTier、`secondary_direct`、`bypass_lan` 与 `clash_mode: Direct`）前置至 `action: "sniff"` 之前，避免局域网与直连流量进入嗅探慢路径。前端隔离 `OverviewView` 每秒流量遥测订阅、消除 `ConnectionsView` 级联二次渲染、合并共享 `useIsMobile` 监听、按需挂载 `HoverPopover`、统一 IPv6 禁用状态读写并修复后端重启后日志 `seq` 回滚停滞。
+- **策略组超时驱逐与故障切换修复**：在 `evict_and_refresh_auto_group` 中新增逐节点 `/proxies/{tag}/delay` 探测以驱逐过期 URLTest 历史并持久化 `-1` 延迟；将出站 TLS `handshake_timeout` 与 `connect_timeout_seconds` 对齐；将 `failover` 的 `unavailable_only` 容差上限收敛至 `30000` 以消除 `uint16` 回绕；启动时校准 `proxy`、`group-*`、`lb-shard-*` 与 `clash_mode` 防止 `cache.db` 复活过期状态；修复 ID 以 `-auto` 结尾的策略组选路跳过问题，并完善 `LB-1` 活分片对比驱逐与后台次级组巡检。
+- **控制面、原生外壳、脚本与 CI 安全加固**：加固 `system-proxy.json` 恢复命令白名单、订阅/规则集/探活与测速 URL 的 SSRF 校验（含 DoH/CNAME/本地 DNS 及特殊 IPv4/IPv6 网段）、规则集符号链接与路径穿越拦截、`AuthManager` 状态与密钥环串行提交、订阅删除原子化与前缀隔离、YAML 锚点流式内存预算、Shadowsocks UTF-8 `%` 链接解码、锁态 fail-closed 拦截及 Xray 运行时随机 SOCKS5 凭据与日志脱敏。修复 macOS Objective-C 生物识别 RAII 与超时取消、Linux `.desktop` 换行注入与 GPU 检测、Android `ProxyVpnService` 静默前台通知通道、`Os.poll()` 自管道安全关闭、重叠停机代际保护与 `MainActivity` 异步图标读取。加固 `build_appimage.py` fail-closed SHA-256 校验、`deploy-openwrt.sh` Xray 端口 `10809` 与参数严格校验、CI 桌面 Clippy、`cargo-zigbuild` 固定 SHA-256、Windows Lite/Full 签名与 `.sig` 一致性、临时签名材料自动清理、Homebrew Tap 预发布过滤与凭据助手认证，以及 Arch `pkgrel` 动态匹配。
+- **分层端到端测试与版本化发布附件**：在 `tests/e2e/` 新增纯标准库分层 E2E 测试并接入 CI，覆盖控制面 API/WS、真实内核故障切换、原生 v2 负载均衡（轮询、分片随机下载、Rendezvous 域名哈希、动态 Top-N 与备选即时回填、直指负载均衡组自定义规则 Kill Switch）与安全回归；将带版本号的发布附件命名（`prismray-v<VERSION>-...`）固化到发布脚本、发布说明、Homebrew Cask 识别与文档中，同时保留 `SHA256SUMS.txt`、`ARCH-SHA256SUMS.txt` 与无桌面压缩包内目录结构。
 
 ## [2.0.2] - 2026-12-20
 

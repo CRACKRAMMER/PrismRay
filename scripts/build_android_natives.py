@@ -13,7 +13,6 @@ import re
 import shutil
 import stat
 import subprocess
-import tarfile
 import tempfile
 import urllib.error
 import urllib.request
@@ -114,32 +113,6 @@ def verify_sha256(raw: bytes, expected_sha: str | None, label: str, allow_unveri
     print(f"Warning: {label} installed without upstream SHA-256 digest (--allow-unverified)")
 
 
-def download_singbox(abi: str, version: str, dest: Path, allow_unverified: bool = False) -> None:
-    asset = ABI_MAP[abi]["singbox_asset"](version)
-    url = f"https://github.com/SagerNet/sing-box/releases/download/v{version}/{asset}"
-    print(f"Downloading sing-box for {abi}: {url}")
-    raw = download_bytes(url)
-    expected_sha = None
-    try:
-        expected_sha = fetch_github_asset_sha256("SagerNet/sing-box", f"v{version}", asset)
-    except urllib.error.URLError as exc:
-        if not allow_unverified:
-            raise RuntimeError(f"Failed to fetch sing-box release SHA-256 for {asset}: {exc}") from exc
-    verify_sha256(raw, expected_sha, asset, allow_unverified=allow_unverified)
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            if member.isfile() and Path(member.name).name == "sing-box":
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(extracted.read())
-                verify_elf(dest)
-                set_exec(dest)
-                return
-    raise RuntimeError(f"sing-box binary not found in archive {asset}")
-
-
 def download_xray(abi: str, version: str, dest: Path, allow_unverified: bool = False) -> None:
     asset = ABI_MAP[abi]["xray_asset"]
     base = f"https://github.com/XTLS/Xray-core/releases/download/v{version}"
@@ -148,15 +121,20 @@ def download_xray(abi: str, version: str, dest: Path, allow_unverified: bool = F
     print(f"Downloading Xray for {abi}: {zip_url}")
     raw = download_bytes(zip_url)
     expected_sha = None
+    dgst_err: Exception | None = None
     try:
         dgst_text = download_bytes(dgst_url).decode("utf-8", errors="replace")
         expected_sha = parse_dgst_sha256(dgst_text)
     except urllib.error.URLError as exc:
+        dgst_err = exc
+    if not expected_sha:
         try:
             expected_sha = fetch_github_asset_sha256("XTLS/Xray-core", f"v{version}", asset)
-        except urllib.error.URLError:
+        except urllib.error.URLError as exc:
             if not allow_unverified:
-                raise RuntimeError(f"Failed to fetch Xray SHA-256 digest ({dgst_url}): {exc}") from exc
+                raise RuntimeError(
+                    f"Failed to fetch Xray SHA-256 digest ({dgst_url}): {dgst_err or exc}"
+                ) from exc
     verify_sha256(raw, expected_sha, asset, allow_unverified=allow_unverified)
 
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:

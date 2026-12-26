@@ -58,7 +58,30 @@ object AndroidBiometricCrypto {
         return ks.getKey(alias, null) as? SecretKey
     }
 
-    fun prepareStagedEncryptCipher(): Pair<String, Cipher> {
+    private fun sweepOrphanedStagedKeys(keepAlias: String?) {
+        try {
+            val ks = loadKeyStore()
+            val stagedPrefix = "${KEY_ALIAS}_staged_"
+            val aliases = ks.aliases()
+            val toDelete = mutableListOf<String>()
+            while (aliases.hasMoreElements()) {
+                val alias = aliases.nextElement()
+                if (alias.startsWith(stagedPrefix) && alias != keepAlias) {
+                    toDelete.add(alias)
+                }
+            }
+            for (alias in toDelete) {
+                try {
+                    ks.deleteEntry(alias)
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun prepareStagedEncryptCipher(context: Context): Pair<String, Cipher> {
+        sweepOrphanedStagedKeys(activeKeyAlias(context))
         val stagedAlias = "${KEY_ALIAS}_staged_${System.currentTimeMillis()}"
         val key = createSecretKey(stagedAlias)
         val cipher = Cipher.getInstance(TRANSFORMATION).apply {
@@ -83,14 +106,19 @@ object AndroidBiometricCrypto {
         val ct = cipher.doFinal(plain)
         plain.fill(0)
         val iv = cipher.iv
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        val committed = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(PREF_ALIAS, stagedAlias)
             .putString(PREF_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
             .putString(PREF_CT, Base64.encodeToString(ct, Base64.NO_WRAP))
-            .apply()
+            .commit()
+        if (!committed) {
+            discardStagedKey(stagedAlias)
+            throw IllegalStateException("持久化硬件生物解锁密钥元数据失败")
+        }
         if (prevAlias != stagedAlias) {
             discardStagedKey(prevAlias)
         }
+        sweepOrphanedStagedKeys(stagedAlias)
     }
 
     fun hasStoredKek(context: Context): Boolean {
@@ -134,7 +162,7 @@ object AndroidBiometricCrypto {
     fun clear(context: Context) {
         val activeAlias = activeKeyAlias(context)
         try {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
         } catch (_: Throwable) {
         }
         try {
@@ -146,5 +174,6 @@ object AndroidBiometricCrypto {
             }
         } catch (_: Throwable) {
         }
+        sweepOrphanedStagedKeys(null)
     }
 }

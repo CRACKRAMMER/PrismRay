@@ -13,14 +13,14 @@ use tokio::sync::Semaphore;
 
 use crate::config::models::Node;
 use crate::orchestrator::ProbeResult;
-use crate::singbox::compiler::{effective_load_balance_shards, group_uses_native_load_balance};
+use crate::singbox::compiler::{effective_load_balance_shards, group_uses_any_native_load_balance};
 use crate::singbox::outbounds::{
     group_auto_tag, group_scoped_node_tag, group_tag, node_tag, validate_all_detours,
     validate_group_interval,
 };
 use crate::storage::{
     canonical_failover_trigger, canonical_group_strategy, canonical_load_balance_mode, Group,
-    StorageError, DEFAULT_LOAD_BALANCE_SHARDS, MAX_LOAD_BALANCE_SHARDS_LIMIT,
+    NodeProbeMetricUpdate, StorageError, MAX_LOAD_BALANCE_NODES_LIMIT,
 };
 
 use super::recovery::{
@@ -180,11 +180,10 @@ fn validate_and_normalize_group_fields(group: &mut Group) -> Result<(), String> 
         if !raw_mode.is_empty() && group.load_balance_mode.is_empty() {
             return Err("无效的负载均衡模式，仅支持 random、round_robin 或 domain_hash".into());
         }
-        if group.load_balance_shards < 0
-            || group.load_balance_shards > MAX_LOAD_BALANCE_SHARDS_LIMIT
+        if group.load_balance_shards < 0 || group.load_balance_shards > MAX_LOAD_BALANCE_NODES_LIMIT
         {
             return Err(format!(
-                "负载均衡并发节点数需为 0（默认 {DEFAULT_LOAD_BALANCE_SHARDS}）或 1~{MAX_LOAD_BALANCE_SHARDS_LIMIT}"
+                "负载均衡启用节点数需为 0（全部健康节点）或 1~{MAX_LOAD_BALANCE_NODES_LIMIT}"
             ));
         }
         group.selected_node_id.clear();
@@ -327,45 +326,48 @@ impl ApiServer {
                 }
             }
 
+            let all_nodes = self.store.list_nodes();
+            let all_node_map: HashMap<&str, &Node> =
+                all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
             let mut member_nodes = Vec::new();
             let mut node_by_id: HashMap<String, Node> = HashMap::new();
             for nid in &target.node_ids {
-                if let Some(n) = self.store.get_node(nid) {
+                if let Some(&n) = all_node_map.get(nid.as_str()) {
                     member_nodes.push(n.clone());
-                    node_by_id.insert(nid.clone(), n);
+                    node_by_id.insert(nid.clone(), n.clone());
                 }
             }
             if member_nodes.is_empty() {
                 return Ok((target, Vec::new(), false));
             }
 
-            let compute_lb_shards = |ids: &[String], grp: &Group| -> Vec<String> {
-                let mut healthy: Vec<String> = ids
-                    .iter()
-                    .filter(|id| {
-                        self.store
-                            .get_node(id)
-                            .map(|n| n.latency >= 0)
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect();
-                if healthy.is_empty() {
-                    healthy = ids.to_vec();
-                }
-                let limit = effective_load_balance_shards(grp) as usize;
-                if healthy.len() > limit {
-                    healthy.truncate(limit);
-                }
-                if healthy.len() <= 1 {
-                    Vec::new()
-                } else {
-                    healthy
-                }
-            };
+            let compute_lb_shards =
+                |ids: &[String], grp: &Group, lat_lookup: &HashMap<String, i32>| -> Vec<String> {
+                    let mut healthy: Vec<String> = ids
+                        .iter()
+                        .filter(|id| lat_lookup.get(id.as_str()).copied().unwrap_or(0) >= 0)
+                        .cloned()
+                        .collect();
+                    if healthy.is_empty() {
+                        healthy = ids.to_vec();
+                    }
+                    let limit = effective_load_balance_shards(grp) as usize;
+                    if healthy.len() > limit {
+                        healthy.truncate(limit);
+                    }
+                    if healthy.len() <= 1 {
+                        Vec::new()
+                    } else {
+                        healthy
+                    }
+                };
+            let initial_lat_map: HashMap<String, i32> = node_by_id
+                .iter()
+                .map(|(id, n)| (id.clone(), n.latency))
+                .collect();
             let orch = self.ensure_orchestrator();
             let prev_lb_shards = if canonical_group_strategy(&target.strategy) == "loadbalance" {
-                compute_lb_shards(&target.node_ids, &target)
+                compute_lb_shards(&target.node_ids, &target, &initial_lat_map)
             } else {
                 Vec::new()
             };
@@ -384,7 +386,6 @@ impl ApiServer {
             let initial_selected_node_id = target.selected_node_id.clone();
             let initial_manual_pin = target.manual_pin;
 
-            let all_nodes = self.store.list_nodes();
             let group_hops = detour_chain_hops_for_group(&target, &all_nodes, &groups);
             let probe_timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, group_hops);
             let probe_timeout = Duration::from_millis((probe_timeout_ms.max(10_000)) as u64);
@@ -417,7 +418,6 @@ impl ApiServer {
                     let member_timeout_ms =
                         compute_probe_timeout_ms(hs.connect_timeout_seconds, node_hops);
                     let orch_c = Arc::clone(&orch);
-                    let store_c = Arc::clone(&self.store);
                     let sem_c = Arc::clone(&sem);
                     let node_id = n.id.clone();
                     let url_c = test_url.clone();
@@ -427,44 +427,46 @@ impl ApiServer {
                             .probe_proxy_delay(&probe_tag, &url_c, member_timeout_ms)
                             .await
                         {
-                            Ok(d) if d > 0 => {
-                                let _ = store_c.update_latency(&node_id, d);
-                                ProbeResult {
-                                    node_id: node_id.clone(),
-                                    latency_ms: d as i64,
-                                    mode: "urltest".into(),
-                                    ..Default::default()
-                                }
-                            }
-                            Ok(_) => {
-                                let _ = store_c.update_latency(&node_id, -1);
-                                ProbeResult {
-                                    node_id: node_id.clone(),
-                                    latency_ms: -1,
-                                    mode: "urltest".into(),
-                                    error: "timeout".into(),
-                                    ..Default::default()
-                                }
-                            }
-                            Err(e) => {
-                                let _ = store_c.update_latency(&node_id, -1);
-                                ProbeResult {
-                                    node_id: node_id.clone(),
-                                    latency_ms: -1,
-                                    mode: "urltest".into(),
-                                    error: e,
-                                    ..Default::default()
-                                }
-                            }
+                            Ok(d) if d > 0 => ProbeResult {
+                                node_id: node_id.clone(),
+                                latency_ms: d as i64,
+                                mode: "urltest".into(),
+                                ..Default::default()
+                            },
+                            Ok(_) => ProbeResult {
+                                node_id: node_id.clone(),
+                                latency_ms: -1,
+                                mode: "urltest".into(),
+                                error: "timeout".into(),
+                                ..Default::default()
+                            },
+                            Err(e) => ProbeResult {
+                                node_id: node_id.clone(),
+                                latency_ms: -1,
+                                mode: "urltest".into(),
+                                error: e,
+                                ..Default::default()
+                            },
                         };
                         (idx, node_id, res)
                     }));
                 }
+                let mut batch_updates = Vec::with_capacity(tasks.len());
                 for t in tasks {
                     if let Ok((idx, nid, res)) = t.await {
+                        batch_updates.push(NodeProbeMetricUpdate {
+                            id: nid.clone(),
+                            latency_ms: Some(res.latency_ms as i32),
+                            ping_ms: None,
+                            down_mbps: None,
+                            up_mbps: None,
+                        });
                         ord[idx] = res.clone();
                         raw_map.insert(nid, res);
                     }
+                }
+                if !batch_updates.is_empty() {
+                    let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
                 }
                 if !fallback_nodes.is_empty() {
                     let (_, fb_raw) = self
@@ -710,13 +712,24 @@ impl ApiServer {
                             .hot_switch(&group_tag(&target.id), &group_auto_tag(&target.id))
                             .await;
                     } else if strat == "loadbalance" {
-                        let native_lb = group_uses_native_load_balance(
+                        let sb_meta = super::capabilities::detect_core_meta(&self.singbox_binary());
+                        let native_lb = group_uses_any_native_load_balance(
                             &target,
-                            super::capabilities::detect_core_meta(&self.singbox_binary())
-                                .has_load_balance,
+                            sb_meta.has_load_balance,
+                            sb_meta.has_load_balance_v2,
                         );
                         if !native_lb {
-                            let new_lb_shards = compute_lb_shards(&target.node_ids, &target);
+                            let mut updated_lat_map = initial_lat_map.clone();
+                            for (id, res) in &raw_results {
+                                let lat = if !res.error.is_empty() || res.latency_ms < 0 {
+                                    -1
+                                } else {
+                                    res.latency_ms as i32
+                                };
+                                updated_lat_map.insert(id.clone(), lat);
+                            }
+                            let new_lb_shards =
+                                compute_lb_shards(&target.node_ids, &target, &updated_lat_map);
                             if new_lb_shards != prev_lb_shards || new_lb_shards != live_lb_shards {
                                 let rs = self.runtime_state();
                                 let _ = self
@@ -776,6 +789,7 @@ pub async fn handle_post_groups(
     State(s): State<Arc<ApiServer>>,
     Json(mut group): Json<Group>,
 ) -> Result<Json<Group>, ApiError> {
+    let _op = s.op_mu.lock().await;
     if group.id.trim().is_empty() {
         group.id = new_random_id("grp-");
     }
@@ -791,7 +805,6 @@ pub async fn handle_post_groups(
         .save_group(group.clone())
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if s.ensure_orchestrator().status().running {
-        let _op = s.op_mu.lock().await;
         let rs = s.runtime_state();
         let _ = s
             .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
@@ -810,11 +823,11 @@ pub async fn handle_reorder_groups(
     State(s): State<Arc<ApiServer>>,
     Json(req): Json<ReorderGroupsReq>,
 ) -> Result<Json<Vec<Group>>, ApiError> {
+    let _op = s.op_mu.lock().await;
     s.store
         .reorder_groups(&req.group_ids)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if s.ensure_orchestrator().status().running {
-        let _op = s.op_mu.lock().await;
         let rs = s.runtime_state();
         let _ = s
             .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
@@ -836,6 +849,7 @@ pub async fn handle_put_group(
     if id.is_empty() {
         return Err(ApiError::bad_request("group id required"));
     }
+    let _op = s.op_mu.lock().await;
     group.id = id.to_string();
     validate_and_normalize_group_fields(&mut group).map_err(ApiError::bad_request)?;
     if let Ok(existing) = s.store.list_groups() {
@@ -858,7 +872,6 @@ pub async fn handle_put_group(
         .save_group(group.clone())
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if s.ensure_orchestrator().status().running {
-        let _op = s.op_mu.lock().await;
         let rs = s.runtime_state();
         let _ = s
             .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
@@ -875,6 +888,7 @@ pub async fn handle_delete_group(
     if id.is_empty() {
         return Err(ApiError::bad_request("group id required"));
     }
+    let _op = s.op_mu.lock().await;
     match s.store.delete_group(id) {
         Ok(()) => {}
         Err(StorageError::NotFound) => return Err(ApiError::not_found("group not found")),
@@ -883,11 +897,11 @@ pub async fn handle_delete_group(
     s.clear_detour_references(id);
     if s.runtime_state().active_group_id == id {
         s.set_active_group_id("");
+        let _ = s.store.put_setting("runtime.active_group_id", &"");
     }
     if s.ensure_orchestrator().status().running {
-        let _op = s.op_mu.lock().await;
         let rs = s.runtime_state();
-        if s.store.list_nodes().is_empty() {
+        if s.store.count_nodes().unwrap_or(0) == 0 {
             let _ = s.stop_core_and_cleanup_routes(true).await;
             s.persist_want_running(false);
         } else {
@@ -927,7 +941,7 @@ pub async fn handle_group_select(
     let strat = canonical_group_strategy(&found_group.strategy);
     if strat == "loadbalance" {
         return Err(ApiError::bad_request(
-            "负载均衡策略组按主域名自动分片，不支持手动选择单个节点",
+            "负载均衡策略组自动分发流量，不支持手动选择单个节点",
         ));
     }
 

@@ -81,6 +81,31 @@ def validate_version(root, tag):
         versions = re.findall(r'^pkgver=(\S+)$', (root / path).read_text(encoding='utf-8'), re.M)
         if versions != [expected.replace('-', '.')]:
             raise ValueError(f'{path} pkgver does not match {tag}')
+    android_props = root / 'frontend/src-tauri/gen/android/app/tauri.properties'
+    if android_props.is_file():
+        props_versions = re.findall(
+            r'^tauri\.android\.versionName=(.+)$',
+            android_props.read_text(encoding='utf-8'),
+            re.M,
+        )
+        if props_versions != [expected]:
+            raise ValueError(f'frontend/src-tauri/gen/android/app/tauri.properties versionName does not match {tag}')
+    gradle_file = root / 'frontend/src-tauri/gen/android/app/build.gradle.kts'
+    if gradle_file.is_file():
+        gradle_match = re.search(
+            r'tauriProperties\.getProperty\("tauri\.android\.versionName",\s*"([^"]+)"\)\.trim\(\)\.ifEmpty\s*\{\s*"([^"]+)"\s*\}',
+            gradle_file.read_text(encoding='utf-8'),
+        )
+        if not gradle_match or gradle_match.group(1) != expected or gradle_match.group(2) != expected:
+            raise ValueError(f'frontend/src-tauri/gen/android/app/build.gradle.kts fallback versionName does not match {tag}')
+    i18n_file = root / 'frontend/src/lib/i18n.ts'
+    if i18n_file.is_file():
+        i18n_versions = re.findall(
+            r'"app\.version"\s*:\s*"v([^"]+)"',
+            i18n_file.read_text(encoding='utf-8'),
+        )
+        if not i18n_versions or any(v != expected for v in i18n_versions):
+            raise ValueError(f'frontend/src/lib/i18n.ts app.version does not match {tag}')
 
 
 def extract_changelog_section(changelog_path: Path, tag: str) -> str:
@@ -272,7 +297,7 @@ def main():
     if existing.returncode == 0:
         if not json.loads(existing.stdout)['isDraft']:
             raise RuntimeError('Refusing to modify an already published release')
-        subprocess.run(['gh', 'release', 'edit', tag, '--repo', repo, '--draft', '--prerelease',
+        subprocess.run(['gh', 'release', 'edit', tag, '--repo', repo, '--target', sha, '--draft', '--prerelease',
                         '--title', f'PrismRay {tag}', '--notes-file', str(notes)], check=True)
         subprocess.run(['gh', 'release', 'upload', tag, '--repo', repo, '--clobber', *map(str, assets)], check=True)
     else:

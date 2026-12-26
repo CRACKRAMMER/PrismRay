@@ -206,6 +206,13 @@ fn sync_linux_desktop_entries(
         std::fs::write(path, content).is_ok()
     }
 
+    if exec_cmd.contains('\r')
+        || exec_cmd.contains('\n')
+        || icon_ref.contains('\r')
+        || icon_ref.contains('\n')
+    {
+        return false;
+    }
     if std::fs::create_dir_all(apps_dir).is_err() {
         return false;
     }
@@ -244,10 +251,10 @@ fn sync_linux_desktop_entries(
             // Remove stale auto-generated user overrides (e.g. old AppImage NoDisplay=true
             // stubs) that would otherwise shadow the system package's visible launcher entry.
             if let Ok(existing) = std::fs::read_to_string(&user_desktop) {
-                if is_prismray_managed_desktop(&existing) {
-                    if std::fs::remove_file(&user_desktop).is_ok() {
-                        changed = true;
-                    }
+                if is_prismray_managed_desktop(&existing)
+                    && std::fs::remove_file(&user_desktop).is_ok()
+                {
+                    changed = true;
                 }
             }
             continue;
@@ -279,99 +286,107 @@ fn ensure_linux_desktop_icon() {
 
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        fn write_if_changed(path: &Path, content: &[u8]) -> bool {
-            if let Ok(existing) = std::fs::read(path) {
-                if existing == content {
-                    return false;
+        let _ = std::thread::Builder::new()
+            .name("desktop-icon-sync".into())
+            .spawn(|| {
+                fn write_if_changed(path: &Path, content: &[u8]) -> bool {
+                    if let Ok(existing) = std::fs::read(path) {
+                        if existing == content {
+                            return false;
+                        }
+                    }
+                    std::fs::write(path, content).is_ok()
                 }
-            }
-            std::fs::write(path, content).is_ok()
-        }
 
-        let data_home = std::env::var("XDG_DATA_HOME")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
+                let data_home = std::env::var("XDG_DATA_HOME")
                     .ok()
-                    .map(|h| PathBuf::from(h).join(".local/share"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var("HOME")
+                            .ok()
+                            .map(|h| PathBuf::from(h).join(".local/share"))
+                    });
+
+                let Some(base_dir) = data_home else {
+                    return;
+                };
+
+                const ICON_128_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+                const ICON_256_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
+                const ICON_SVG: &str = include_str!("../icons/prismray-icon.svg");
+
+                let mut changed = false;
+                let icon_names = ["prismray", "com.crackrammer.prismray", "PrismRay"];
+
+                let png128_dir = base_dir.join("icons/hicolor/128x128/apps");
+                if std::fs::create_dir_all(&png128_dir).is_ok() {
+                    for name in &icon_names {
+                        changed |=
+                            write_if_changed(&png128_dir.join(format!("{name}.png")), ICON_128_PNG);
+                    }
+                }
+
+                let png256_dir = base_dir.join("icons/hicolor/256x256/apps");
+                if std::fs::create_dir_all(&png256_dir).is_ok() {
+                    for name in &icon_names {
+                        changed |=
+                            write_if_changed(&png256_dir.join(format!("{name}.png")), ICON_256_PNG);
+                    }
+                }
+
+                let svg_dir = base_dir.join("icons/hicolor/scalable/apps");
+                let svg_icon_path = svg_dir.join("prismray.svg");
+                if std::fs::create_dir_all(&svg_dir).is_ok() {
+                    for name in &icon_names {
+                        changed |= write_if_changed(
+                            &svg_dir.join(format!("{name}.svg")),
+                            ICON_SVG.as_bytes(),
+                        );
+                    }
+                }
+
+                let icon_ref = if svg_icon_path.exists() {
+                    svg_icon_path.to_string_lossy().into_owned()
+                } else {
+                    "prismray".to_string()
+                };
+
+                let apps_dir = base_dir.join("applications");
+                let exec_cmd = std::env::var("APPIMAGE")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| "prismray".to_string());
+                let sys_dirs = [
+                    Path::new("/usr/share/applications"),
+                    Path::new("/usr/local/share/applications"),
+                ];
+                changed |= sync_linux_desktop_entries(&apps_dir, &sys_dirs, &exec_cmd, &icon_ref);
+
+                if changed {
+                    let hicolor_dir = base_dir.join("icons/hicolor");
+                    let _ = Command::new("gtk-update-icon-cache")
+                        .args(["-q", "-f", "-t"])
+                        .arg(&hicolor_dir)
+                        .env_remove("LD_LIBRARY_PATH")
+                        .output();
+                    let _ = Command::new("update-desktop-database")
+                        .arg(&apps_dir)
+                        .env_remove("LD_LIBRARY_PATH")
+                        .output();
+                    let _ = Command::new("kbuildsycoca6")
+                        .arg("--noincremental")
+                        .env_remove("LD_LIBRARY_PATH")
+                        .output();
+                }
             });
-
-        let Some(base_dir) = data_home else {
-            return;
-        };
-
-        const ICON_128_PNG: &[u8] = include_bytes!("../icons/128x128.png");
-        const ICON_256_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
-        const ICON_SVG: &str = include_str!("../icons/prismray-icon.svg");
-
-        let mut changed = false;
-        let icon_names = ["prismray", "com.crackrammer.prismray", "PrismRay"];
-
-        let png128_dir = base_dir.join("icons/hicolor/128x128/apps");
-        if std::fs::create_dir_all(&png128_dir).is_ok() {
-            for name in &icon_names {
-                changed |= write_if_changed(&png128_dir.join(format!("{name}.png")), ICON_128_PNG);
-            }
-        }
-
-        let png256_dir = base_dir.join("icons/hicolor/256x256/apps");
-        if std::fs::create_dir_all(&png256_dir).is_ok() {
-            for name in &icon_names {
-                changed |= write_if_changed(&png256_dir.join(format!("{name}.png")), ICON_256_PNG);
-            }
-        }
-
-        let svg_dir = base_dir.join("icons/hicolor/scalable/apps");
-        let svg_icon_path = svg_dir.join("prismray.svg");
-        if std::fs::create_dir_all(&svg_dir).is_ok() {
-            for name in &icon_names {
-                changed |=
-                    write_if_changed(&svg_dir.join(format!("{name}.svg")), ICON_SVG.as_bytes());
-            }
-        }
-
-        let icon_ref = if svg_icon_path.exists() {
-            svg_icon_path.to_string_lossy().into_owned()
-        } else {
-            "prismray".to_string()
-        };
-
-        let apps_dir = base_dir.join("applications");
-        let exec_cmd = std::env::var("APPIMAGE")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| "prismray".to_string());
-        let sys_dirs = [
-            Path::new("/usr/share/applications"),
-            Path::new("/usr/local/share/applications"),
-        ];
-        changed |= sync_linux_desktop_entries(&apps_dir, &sys_dirs, &exec_cmd, &icon_ref);
-
-        if changed {
-            let hicolor_dir = base_dir.join("icons/hicolor");
-            let _ = Command::new("gtk-update-icon-cache")
-                .args(["-q", "-f", "-t"])
-                .arg(&hicolor_dir)
-                .env_remove("LD_LIBRARY_PATH")
-                .output();
-            let _ = Command::new("update-desktop-database")
-                .arg(&apps_dir)
-                .env_remove("LD_LIBRARY_PATH")
-                .output();
-            let _ = Command::new("kbuildsycoca6")
-                .arg("--noincremental")
-                .env_remove("LD_LIBRARY_PATH")
-                .output();
-        }
     });
 }
 
@@ -744,11 +759,7 @@ mod linux_tray_radio {
             let widget_ptr = check.as_ptr() as *mut c_void;
             let dm_item = (dm.get_cached_item)(widget_ptr);
             if !dm_item.is_null() {
-                (dm.property_set)(
-                    dm_item,
-                    b"toggle-type\0".as_ptr() as *const c_char,
-                    b"radio\0".as_ptr() as *const c_char,
-                );
+                (dm.property_set)(dm_item, c"toggle-type".as_ptr(), c"radio".as_ptr());
             }
         }
     }
@@ -812,7 +823,7 @@ mod linux_tray_radio {
             if dm_item.is_null() {
                 return None;
             }
-            let ptr = (dm.property_get)(dm_item, b"toggle-type\0".as_ptr() as *const c_char);
+            let ptr = (dm.property_get)(dm_item, c"toggle-type".as_ptr());
             if ptr.is_null() {
                 return None;
             }

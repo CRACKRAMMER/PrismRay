@@ -403,22 +403,32 @@ export function AndroidAppPicker({
     let offset = 0;
     let timer = 0;
 
-    const pumpBatch = () => {
+    const pumpBatch = async () => {
       if (cancelled || offset >= queue.length) return;
       const chunk = queue.slice(offset, offset + 24);
       offset += chunk.length;
       for (const pkg of chunk) requestedIconsRef.current.add(pkg);
-      const fetched = androidBridge.getAppIcons(chunk);
-      if (!cancelled && Object.keys(fetched).length > 0) {
+      const fetched = await androidBridge.getAppIconsAsync(chunk);
+      const fetchedKeys = Object.keys(fetched);
+      if (fetchedKeys.length > 0) {
         Object.assign(cachedAppIcons, fetched);
-        setIconMap((prev) => ({ ...prev, ...fetched }));
+        if (mountedRef.current) {
+          setIconMap((prev) => ({ ...prev, ...fetched }));
+        }
+      } else if (cancelled) {
+        // If cancelled before icons resolved (or timed out empty), allow future retries.
+        for (const pkg of chunk) {
+          if (!(pkg in cachedAppIcons)) {
+            requestedIconsRef.current.delete(pkg);
+          }
+        }
       }
       if (!cancelled && offset < queue.length) {
-        timer = window.setTimeout(pumpBatch, 60);
+        timer = window.setTimeout(() => void pumpBatch(), 60);
       }
     };
 
-    timer = window.setTimeout(pumpBatch, 40);
+    timer = window.setTimeout(() => void pumpBatch(), 40);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);

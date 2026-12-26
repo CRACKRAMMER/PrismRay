@@ -56,7 +56,33 @@ export function useShiftHorizontalScroll(): void {
       container.scrollLeft = Math.max(0, Math.min(maxScrollLeft, container.scrollLeft + delta));
     };
 
-    window.addEventListener("wheel", onWheel, { passive: false });
-    return () => window.removeEventListener("wheel", onWheel);
+    let wheelAttached = false;
+    const attachWheel = () => {
+      if (wheelAttached) return;
+      wheelAttached = true;
+      window.addEventListener("wheel", onWheel, { passive: false });
+    };
+    const detachWheel = () => {
+      if (!wheelAttached) return;
+      wheelAttached = false;
+      window.removeEventListener("wheel", onWheel);
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Shift" || event.shiftKey) attachWheel();
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Shift" || !event.shiftKey) detachWheel();
+    };
+
+    window.addEventListener("keydown", onKeyDown, { passive: true });
+    window.addEventListener("keyup", onKeyUp, { passive: true });
+    window.addEventListener("blur", detachWheel, { passive: true });
+    return () => {
+      detachWheel();
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", detachWheel);
+    };
   }, []);
 }

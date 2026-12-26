@@ -238,6 +238,15 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
   const [resizingSidebarW, setResizingSidebarW] = useState(false);
   const [sidebarFooterTier, setSidebarFooterTier] = useState<SidebarFooterTier>(() => loadSidebarFooterTier());
   const [draggingFooterTier, setDraggingFooterTier] = useState(false);
+  const footerDragCleanupRef = useRef<(() => void) | null>(null);
+  const sidebarDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      footerDragCleanupRef.current?.();
+      sidebarDragCleanupRef.current?.();
+    };
+  }, []);
 
   const asideRef = useRef<HTMLElement | null>(null);
   const scrollRootRef = useRef<HTMLDivElement>(null);
@@ -259,17 +268,18 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
   }, [activeTab, pendingAnchor]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || draggingFooterTier) return;
     try {
       window.localStorage.setItem(SIDEBAR_FOOTER_TIER_KEY, String(sidebarFooterTier));
     } catch {
       // Ignore storage write errors.
     }
-  }, [sidebarFooterTier]);
+  }, [sidebarFooterTier, draggingFooterTier]);
 
   const startSidebarFooterDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    footerDragCleanupRef.current?.();
     const target = e.currentTarget;
     const startY = e.clientY;
     const startTier = sidebarFooterTier;
@@ -291,18 +301,24 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
       setSidebarFooterTier(next);
     };
 
-    const onEnd = () => {
+    const cleanup = () => {
       setDraggingFooterTier(false);
       document.body.classList.remove("prismray-row-resizing");
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);
+      footerDragCleanupRef.current = null;
+    };
+
+    const onEnd = () => {
+      cleanup();
       if (!moved) {
         // Quick click on handle toggles between full (2) and compact (0)
         setSidebarFooterTier((cur) => (cur === 2 ? 0 : ((cur + 1) as SidebarFooterTier)));
       }
     };
 
+    footerDragCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onEnd);
     window.addEventListener("pointercancel", onEnd);
@@ -381,17 +397,18 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
   };
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || resizingSidebarW) return;
     try {
       window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(preferredWidth));
     } catch {
       // Ignore storage write errors.
     }
-  }, [preferredWidth]);
+  }, [preferredWidth, resizingSidebarW]);
 
   const startSidebarWidthResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    sidebarDragCleanupRef.current?.();
     const target = e.currentTarget;
     try {
       target.setPointerCapture(e.pointerId);
@@ -426,8 +443,10 @@ function Shell({ appearance }: { appearance: AppearanceConfig }) {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);
+      sidebarDragCleanupRef.current = null;
     };
 
+    sidebarDragCleanupRef.current = onEnd;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onEnd);
     window.addEventListener("pointercancel", onEnd);

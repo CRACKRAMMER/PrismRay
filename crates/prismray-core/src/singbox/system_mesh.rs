@@ -150,6 +150,30 @@ static TS_DETECTOR: OnceLock<RwLock<TsDetectorFn>> = OnceLock::new();
 static ZT_DETECTOR: OnceLock<RwLock<ZtDetectorFn>> = OnceLock::new();
 static TUN_EXCLUDE_DETECTOR: OnceLock<RwLock<TunExcludeDetectorFn>> = OnceLock::new();
 
+const MESH_CACHE_TTL: Duration = Duration::from_secs(8);
+type TimedCache<T> = std::sync::Mutex<Option<(Instant, T)>>;
+static TS_HOST_CACHE: OnceLock<TimedCache<SystemTailscaleInfo>> = OnceLock::new();
+static ZT_HOST_CACHE: OnceLock<TimedCache<SystemZeroTierInfo>> = OnceLock::new();
+static TUN_EXCL_HOST_CACHE: OnceLock<TimedCache<Vec<String>>> = OnceLock::new();
+
+pub fn invalidate_system_mesh_caches() {
+    if let Some(m) = TS_HOST_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+    if let Some(m) = ZT_HOST_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+    if let Some(m) = TUN_EXCL_HOST_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+}
+
 pub fn detect_system_tailscale() -> SystemTailscaleInfo {
     let lock = TS_DETECTOR.get_or_init(|| RwLock::new(detect_system_tailscale_host));
     let f = *lock.read().unwrap();
@@ -369,6 +393,22 @@ fn current_goos() -> &'static str {
 }
 
 fn detect_system_tailscale_host() -> SystemTailscaleInfo {
+    let cache = TS_HOST_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref val)) = *g {
+            if ts.elapsed() < MESH_CACHE_TTL {
+                return val.clone();
+            }
+        }
+    }
+    let info = detect_system_tailscale_host_uncached();
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), info.clone()));
+    }
+    info
+}
+
+fn detect_system_tailscale_host_uncached() -> SystemTailscaleInfo {
     let goos = current_goos();
     if goos == "android" {
         return SystemTailscaleInfo::default();
@@ -604,6 +644,22 @@ fn is_zerotier_iface_name(name: &str, goos: &str) -> bool {
 }
 
 fn detect_system_zerotier_host() -> SystemZeroTierInfo {
+    let cache = ZT_HOST_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref val)) = *g {
+            if ts.elapsed() < MESH_CACHE_TTL {
+                return val.clone();
+            }
+        }
+    }
+    let info = detect_system_zerotier_host_uncached();
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), info.clone()));
+    }
+    info
+}
+
+fn detect_system_zerotier_host_uncached() -> SystemZeroTierInfo {
     let goos = current_goos();
     if goos == "android" {
         return SystemZeroTierInfo::default();
@@ -822,6 +878,22 @@ fn is_tun_exclude_virtual_iface(name: &str) -> bool {
 }
 
 fn detect_tun_exclude_interfaces_host() -> Vec<String> {
+    let cache = TUN_EXCL_HOST_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref val)) = *g {
+            if ts.elapsed() < MESH_CACHE_TTL {
+                return val.clone();
+            }
+        }
+    }
+    let out = detect_tun_exclude_interfaces_host_uncached();
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn detect_tun_exclude_interfaces_host_uncached() -> Vec<String> {
     if current_goos() != "linux" {
         return Vec::new();
     }

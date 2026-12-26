@@ -15,15 +15,17 @@ use crate::auth::MODE_ANDROID;
 use crate::config::models::Node;
 use crate::orchestrator::{ProbeOptions, ProbeResult};
 use crate::singbox::clashapi::ClashClient;
+use crate::singbox::compiler::group_uses_any_native_load_balance;
 use crate::singbox::outbounds::{
-    group_auto_tag, group_scoped_node_tag, group_tag, node_tag, BLOCK_OUTBOUND_TAG,
+    group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag, node_tag, BLOCK_OUTBOUND_TAG,
 };
-use crate::storage::{canonical_group_strategy, Group};
+use crate::storage::{canonical_group_strategy, Group, NodeProbeMetricUpdate};
 
 use super::groups::{
     effective_group_auto_failover, effective_group_failover_trigger,
     effective_group_high_latency_ms,
 };
+use super::ssrf::validate_fetch_target_url_sync;
 use super::{ApiError, ApiServer};
 
 pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
@@ -100,6 +102,7 @@ pub fn validate_https_probe_url(target: &str) -> Result<String, String> {
     if !u.scheme().eq_ignore_ascii_case("https") || u.host_str().unwrap_or("").is_empty() {
         return Err("health test url must use https://".into());
     }
+    validate_fetch_target_url_sync(trimmed, false).map_err(|e| e.to_string())?;
     Ok(u.to_string())
 }
 
@@ -112,6 +115,7 @@ pub fn validate_optional_https_url(target: &str) -> Result<String, String> {
     if !u.scheme().eq_ignore_ascii_case("https") || u.host_str().unwrap_or("").is_empty() {
         return Err("speed test url must use https://".into());
     }
+    validate_fetch_target_url_sync(trimmed, false).map_err(|e| e.to_string())?;
     Ok(u.to_string())
 }
 
@@ -541,6 +545,7 @@ impl ApiServer {
     fn persist_group_delay_results(&self, delays: &HashMap<String, i32>) -> (String, i32) {
         let mut best_tag = String::new();
         let mut best_delay = 0i32;
+        let mut batch_updates: Vec<NodeProbeMetricUpdate> = Vec::with_capacity(delays.len());
         for (tag, &d) in delays {
             if d <= 0 {
                 continue;
@@ -549,12 +554,21 @@ impl ApiServer {
                 best_delay = d;
                 best_tag = tag.clone();
             }
-            if tag.starts_with("node-") {
+            if tag.starts_with("node-") && !tag.contains("--via-") {
                 let nid = base_node_id_from_tag(tag);
                 if !nid.is_empty() {
-                    let _ = self.store.update_latency(&nid, d);
+                    batch_updates.push(NodeProbeMetricUpdate {
+                        id: nid,
+                        latency_ms: Some(d),
+                        ping_ms: None,
+                        down_mbps: None,
+                        up_mbps: None,
+                    });
                 }
             }
+        }
+        if !batch_updates.is_empty() {
+            let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
         }
         (best_tag, best_delay)
     }
@@ -605,47 +619,49 @@ impl ApiServer {
         for (nid, tag, _) in cands {
             let sem_c = Arc::clone(&sem);
             let clash_c = clash.clone();
-            let store_c = Arc::clone(&self.store);
             let url_c = test_url.to_string();
             join_set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok();
                 let is_relayed_tag = tag.contains("--via-");
                 match clash_c.probe_delay(&tag, &url_c, timeout_ms).await {
-                    Ok(d) if d > 0 => {
-                        if !is_relayed_tag {
-                            let _ = store_c.update_latency(&nid, d);
-                        }
-                        Some((nid, tag, d))
-                    }
-                    _ => {
-                        if !is_relayed_tag {
-                            let _ = store_c.update_latency(&nid, -1);
-                        }
-                        None
-                    }
+                    Ok(d) if d > 0 => (nid, tag, Some(d), is_relayed_tag),
+                    _ => (nid, tag, None, is_relayed_tag),
                 }
             });
         }
         let mut best_nid = String::new();
         let mut best_tag = String::new();
         let mut best_delay = 0i32;
+        let mut batch_updates: Vec<NodeProbeMetricUpdate> = Vec::new();
         while let Some(res_join) = join_set.join_next().await {
-            if let Ok(Some((nid, tag, d))) = res_join {
-                if best_delay == 0 || d < best_delay {
-                    best_delay = d;
-                    best_nid = nid;
-                    best_tag = tag;
+            if let Ok((nid, tag, delay_opt, is_relayed)) = res_join {
+                if !is_relayed {
+                    batch_updates.push(NodeProbeMetricUpdate {
+                        id: nid.clone(),
+                        latency_ms: Some(delay_opt.unwrap_or(-1)),
+                        ping_ms: None,
+                        down_mbps: None,
+                        up_mbps: None,
+                    });
+                }
+                if let Some(d) = delay_opt {
+                    if best_delay == 0 || d < best_delay {
+                        best_delay = d;
+                        best_nid = nid;
+                        best_tag = tag;
+                    }
                 }
             }
+        }
+        if !batch_updates.is_empty() {
+            let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
         }
         (best_nid, best_tag, best_delay)
     }
 
-    /// Proactively evicts stale sing-box URLTest history and refreshes a strategy group by
-    /// probing members via per-node `GET /proxies/{tag}/delay`. Unlike `/group/{tag}/delay`
-    /// (which skips `DeleteURLTestHistory` when its outer timeout fires before sing-box's
-    /// 15s `C.TCPTimeout`), per-node delay probes unconditionally clear stale history on
-    /// timeout/error and invoke `PerformUpdateCheck()` on every containing `urltest` group.
+    /// Evicts stale sing-box URLTest history for a known failing member first, then performs a
+    /// single atomic `/group/{tag}/delay` probe (one `PerformUpdateCheck()` instead of an N-wide
+    /// interrupt storm). Falls back to per-member probing only if the group endpoint returns empty.
     pub async fn evict_and_refresh_auto_group(
         &self,
         g: &Group,
@@ -663,8 +679,61 @@ impl ApiServer {
         }
         let orch = self.ensure_orchestrator();
         let failed_owned = failed_tag.map(|s| s.trim().to_string()).unwrap_or_default();
+        let evict_timeout_ms = timeout_ms.clamp(1200, 2500);
 
-        let mut cands: Vec<(String, String, i32, bool)> = Vec::with_capacity(g.node_ids.len());
+        // Step 1: If a specific member failed, evict its stale URLTest history with a single
+        // fast per-node probe so the subsequent atomic group URLTest cannot re-select it.
+        if !failed_owned.is_empty() && orch.has_loaded_tag(&failed_owned) {
+            let is_relayed = failed_owned.contains("--via-");
+            let nid = base_node_id_from_tag(&failed_owned);
+            match client
+                .probe_delay(&failed_owned, test_url, evict_timeout_ms)
+                .await
+            {
+                Ok(d) if d > 0 => {
+                    if !is_relayed && !nid.is_empty() {
+                        let _ = self.store.update_latency(&nid, d);
+                    }
+                }
+                _ => {
+                    if !is_relayed && !nid.is_empty() {
+                        let _ = self.store.update_latency(&nid, -1);
+                    }
+                }
+            }
+        }
+
+        // Step 2: Single atomic group delay refresh (at most 1 PerformUpdateCheck()).
+        // Native `load-balance` outbounds (`group-<id>-lb`) intentionally do not implement
+        // adapter.OutboundGroup, so skip the guaranteed-404 `/group/{tag}/delay` round-trip.
+        if !g_tag.is_empty() && !g_tag.ends_with("-lb") && orch.has_loaded_tag(g_tag) {
+            if let Ok(Ok(delays)) = tokio::time::timeout(
+                Duration::from_millis((timeout_ms + 2500) as u64),
+                client.probe_group_delay(g_tag, test_url, timeout_ms),
+            )
+            .await
+            {
+                if !delays.is_empty() {
+                    let (bt, bd) = self.persist_group_delay_results(&delays);
+                    if bd > 0 {
+                        if let Ok(p_resp) = client.get_proxies(Duration::from_secs(2)).await {
+                            if let Some(info) = p_resp.proxies.get(g_tag) {
+                                let live_now = info.now.trim();
+                                if let Some(&live_delay) = delays.get(live_now) {
+                                    if live_delay > 0 {
+                                        return (live_now.to_string(), live_delay);
+                                    }
+                                }
+                            }
+                        }
+                        return (bt, bd);
+                    }
+                }
+            }
+        }
+
+        // Step 3: Fallback per-member probe only when the atomic group delay endpoint returned empty.
+        let mut cands: Vec<(String, String, i32)> = Vec::with_capacity(g.node_ids.len());
         for nid in &g.node_ids {
             let mut tag = node_tag(nid);
             if !g.detour_id.trim().is_empty() {
@@ -673,100 +742,72 @@ impl ApiServer {
                     tag = scoped;
                 }
             }
-            if orch.has_loaded_tag(&tag) {
+            if orch.has_loaded_tag(&tag) && tag != failed_owned {
                 let prev_lat = self.store.get_node(nid).map(|n| n.latency).unwrap_or(0);
-                let is_failed = !failed_owned.is_empty() && tag == failed_owned;
-                cands.push((nid.clone(), tag, prev_lat, is_failed));
+                cands.push((nid.clone(), tag, prev_lat));
             }
         }
-
         if cands.is_empty() {
-            if !g_tag.is_empty() && orch.has_loaded_tag(g_tag) {
-                if let Ok(Ok(delays)) = tokio::time::timeout(
-                    Duration::from_millis((timeout_ms + 2500) as u64),
-                    client.probe_group_delay(g_tag, test_url, timeout_ms),
-                )
-                .await
-                {
-                    if !delays.is_empty() {
-                        let (bt, bd) = self.persist_group_delay_results(&delays);
-                        if bd > 0 {
-                            return (bt, bd);
-                        }
-                    }
-                }
-            }
             return (String::new(), 0);
         }
 
-        // Launch the reported failing node first (with a fast eviction deadline) alongside
-        // previously healthy peers so history deletion and failover finish within 2-5 seconds.
-        cands.sort_by_key(|(_, _, lat, is_failed)| {
-            if *is_failed {
-                (0u8, 0)
-            } else if *lat > 0 {
-                (1u8, *lat)
+        cands.sort_by_key(|(_, _, lat)| {
+            if *lat > 0 {
+                (0u8, *lat)
             } else if *lat == 0 {
-                (2u8, 0)
+                (1u8, 0)
             } else {
-                (3u8, i32::MAX)
+                (2u8, i32::MAX)
             }
         });
 
-        let evict_timeout_ms = timeout_ms.clamp(1200, 2500);
-        let waves = cands.len().div_ceil(8).max(1) as u64;
+        let waves = cands.len().div_ceil(6).max(1) as u64;
         let wave_budget_ms = waves
             .saturating_mul(timeout_ms.max(1000) as u64)
             .saturating_add(3000)
-            .min(45_000);
+            .min(35_000);
 
-        let sem = Arc::new(Semaphore::new(8));
+        let sem = Arc::new(Semaphore::new(6));
         let mut join_set = tokio::task::JoinSet::new();
-        for (nid, tag, _, is_failed) in cands {
+        for (nid, tag, _) in cands {
             let sem_c = Arc::clone(&sem);
             let clash_c = client.clone();
-            let store_c = Arc::clone(&self.store);
             let url_c = test_url.to_string();
-            let probe_ms = if is_failed {
-                evict_timeout_ms
-            } else {
-                timeout_ms
-            };
             join_set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok();
                 let is_relayed_tag = tag.contains("--via-");
-                match clash_c.probe_delay(&tag, &url_c, probe_ms).await {
-                    Ok(d) if d > 0 => {
-                        if !is_relayed_tag {
-                            let _ = store_c.update_latency(&nid, d);
-                        }
-                        (nid, tag, Some(d))
-                    }
-                    _ => {
-                        if !is_relayed_tag {
-                            let _ = store_c.update_latency(&nid, -1);
-                        }
-                        (nid, tag, None)
-                    }
+                match clash_c.probe_delay(&tag, &url_c, timeout_ms).await {
+                    Ok(d) if d > 0 => (nid, tag, Some(d), is_relayed_tag),
+                    _ => (nid, tag, None, is_relayed_tag),
                 }
             });
         }
 
         let mut healthy_delays: HashMap<String, i32> = HashMap::new();
-        let mut failed_tags: HashSet<String> = HashSet::new();
+        let mut batch_updates: Vec<NodeProbeMetricUpdate> = Vec::new();
         let collect_fut = async {
             while let Some(res_join) = join_set.join_next().await {
-                if let Ok((_, tag, delay_opt)) = res_join {
+                if let Ok((nid, tag, delay_opt, is_relayed)) = res_join {
+                    if !is_relayed {
+                        batch_updates.push(NodeProbeMetricUpdate {
+                            id: nid,
+                            latency_ms: Some(delay_opt.unwrap_or(-1)),
+                            ping_ms: None,
+                            down_mbps: None,
+                            up_mbps: None,
+                        });
+                    }
                     if let Some(d) = delay_opt {
                         healthy_delays.insert(tag, d);
-                    } else {
-                        failed_tags.insert(tag);
                     }
                 }
             }
         };
         let _ = tokio::time::timeout(Duration::from_millis(wave_budget_ms), collect_fut).await;
         join_set.abort_all();
+        if !batch_updates.is_empty() {
+            let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
+        }
 
         let mut best_tag = String::new();
         let mut best_delay = 0i32;
@@ -774,31 +815,6 @@ impl ApiServer {
             if best_delay == 0 || d < best_delay {
                 best_delay = d;
                 best_tag = tag.clone();
-            }
-        }
-        if best_delay <= 0 {
-            return (String::new(), 0);
-        }
-
-        // Verify sing-box's actual selected outbound for this group. If a concurrent loopCheck
-        // left a dead member selected, force one more short eviction probe + healthy refresh.
-        if !g_tag.is_empty() && orch.has_loaded_tag(g_tag) {
-            if let Ok(p_resp) = client.get_proxies(Duration::from_secs(2)).await {
-                if let Some(info) = p_resp.proxies.get(g_tag) {
-                    let mut live_now = info.now.trim().to_string();
-                    if !live_now.is_empty() && failed_tags.contains(&live_now) {
-                        let _ = client.probe_delay(&live_now, test_url, 1500).await;
-                        let _ = client.probe_delay(&best_tag, test_url, timeout_ms).await;
-                        if let Ok(p_resp2) = client.get_proxies(Duration::from_secs(2)).await {
-                            if let Some(info2) = p_resp2.proxies.get(g_tag) {
-                                live_now = info2.now.trim().to_string();
-                            }
-                        }
-                    }
-                    if let Some(&live_delay) = healthy_delays.get(&live_now) {
-                        return (live_now, live_delay);
-                    }
-                }
             }
         }
         (best_tag, best_delay)
@@ -1384,10 +1400,16 @@ impl ApiServer {
                     }
                 }
                 _ => {
+                    let lb_tag = group_lb_tag(&ag.id);
+                    let target_probe_tag = if orch.has_loaded_tag(&lb_tag) {
+                        lb_tag
+                    } else {
+                        group_tag(&ag.id)
+                    };
                     let (best_tag, best_delay) = self
                         .probe_group_with_fallback(
                             ag,
-                            &group_tag(&ag.id),
+                            &target_probe_tag,
                             &test_url,
                             timeout_ms,
                             Some(&clash),
@@ -1599,12 +1621,22 @@ impl ApiServer {
                 },
             )
             .await;
+        let mut batch_updates = Vec::new();
         for n in &needed {
             if let Some(res) = results.get(&n.id) {
                 if res.error.is_empty() && res.latency_ms >= 0 {
-                    let _ = self.store.update_latency(&n.id, res.latency_ms as i32);
+                    batch_updates.push(NodeProbeMetricUpdate {
+                        id: n.id.clone(),
+                        latency_ms: Some(res.latency_ms as i32),
+                        ping_ms: None,
+                        down_mbps: None,
+                        up_mbps: None,
+                    });
                 }
             }
+        }
+        if !batch_updates.is_empty() {
+            let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
         }
         Ok(())
     }
@@ -1862,7 +1894,19 @@ impl ApiServer {
                         }
                         continue;
                     }
-                    if strat == "loadbalance" || effective_group_auto_failover(&g, v.failover) {
+                    if strat == "loadbalance" {
+                        let sb_meta = super::capabilities::detect_core_meta(&self.singbox_binary());
+                        let uses_native_v2 = group_uses_any_native_load_balance(
+                            &g,
+                            sb_meta.has_load_balance,
+                            sb_meta.has_load_balance_v2,
+                        ) && sb_meta.has_load_balance_v2;
+                        if !uses_native_v2 {
+                            let _ = self
+                                .probe_and_reorder_group(&g.id, "urltest", "", &v, false)
+                                .await;
+                        }
+                    } else if effective_group_auto_failover(&g, v.failover) {
                         let _ = self
                             .probe_and_reorder_group(&g.id, "urltest", "", &v, false)
                             .await;
@@ -1920,16 +1964,26 @@ impl ApiServer {
             .await;
         let mut best: Option<Node> = None;
         let mut best_ms = i64::MAX;
+        let mut batch_updates = Vec::new();
         for c in candidates {
             if let Some(res) = results.get(&c.id) {
                 if res.error.is_empty() && res.latency_ms >= 0 {
-                    let _ = self.store.update_latency(&c.id, res.latency_ms as i32);
+                    batch_updates.push(NodeProbeMetricUpdate {
+                        id: c.id.clone(),
+                        latency_ms: Some(res.latency_ms as i32),
+                        ping_ms: None,
+                        down_mbps: None,
+                        up_mbps: None,
+                    });
                     if res.latency_ms < best_ms {
                         best_ms = res.latency_ms;
                         best = Some(c);
                     }
                 }
             }
+        }
+        if !batch_updates.is_empty() {
+            let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
         }
         if let Some(best_node) = best {
             let _op = self.op_mu.lock().await;
@@ -1991,7 +2045,7 @@ impl ApiServer {
             raw_tag
         };
 
-        // Fast path 1: direct urltest/group failure (`group-<id>-auto` or `group-<id>`)
+        // Fast path 1: direct urltest/load-balance/group failure (`group-<id>-auto`, `group-<id>-lb`, or `group-<id>`)
         if let Some(rest) = raw_tag.strip_prefix("group-") {
             let base = rest.split("--via-").next().unwrap_or(rest);
             let all_nodes = self.store.list_nodes();
@@ -1999,10 +2053,12 @@ impl ApiServer {
             let group_id = if all_groups.iter().any(|g| g.id == base) {
                 base
             } else {
-                base.strip_suffix("-auto").unwrap_or(base)
+                base.strip_suffix("-auto")
+                    .or_else(|| base.strip_suffix("-lb"))
+                    .unwrap_or(base)
             };
             if group_id.is_empty()
-                || !self.try_claim_group_fast_probe(group_id, Duration::from_secs(8))
+                || !self.try_claim_group_fast_probe(group_id, Duration::from_secs(12))
             {
                 return;
             }
@@ -2016,6 +2072,38 @@ impl ApiServer {
             if let Some(ref g) = target_grp {
                 let strat = canonical_group_strategy(&g.strategy);
                 if strat == "loadbalance" {
+                    let lb_tag = group_lb_tag(&g.id);
+                    let sb_meta = super::capabilities::detect_core_meta(&self.singbox_binary());
+                    if group_uses_any_native_load_balance(
+                        g,
+                        sb_meta.has_load_balance,
+                        sb_meta.has_load_balance_v2,
+                    ) {
+                        let probe_target = if orch.has_loaded_tag(&lb_tag) {
+                            lb_tag
+                        } else {
+                            group_tag(&g.id)
+                        };
+                        let (_, best_delay) = self
+                            .probe_group_with_fallback(
+                                g,
+                                &probe_target,
+                                &test_url,
+                                timeout_ms,
+                                clash.as_ref(),
+                            )
+                            .await;
+                        if best_delay > 0 {
+                            return;
+                        }
+                        // All members failed under native load-balance: trigger Kill Switch / direct_fallback.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis((timeout_ms + 6000) as u64),
+                            self.try_evaluate_outage_once(),
+                        )
+                        .await;
+                        return;
+                    }
                     let _ = self
                         .probe_and_reorder_group(&g.id, "urltest", "", &hs, false)
                         .await;
@@ -2115,7 +2203,7 @@ impl ApiServer {
                 }
             }
             if let Some(last_probe) = fail.node_fast_probe_at.get(&raw_tag) {
-                if now.saturating_duration_since(*last_probe) < Duration::from_secs(8) {
+                if now.saturating_duration_since(*last_probe) < Duration::from_secs(12) {
                     return;
                 }
             }
@@ -2174,7 +2262,7 @@ impl ApiServer {
         let clash = orch.clash_client();
         let mut all_timed_out_triggered = false;
         for g in &unpinned_auto_groups {
-            if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(8)) {
+            if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(12)) {
                 continue;
             }
             let auto_tag = group_auto_tag(&g.id);
@@ -2377,7 +2465,15 @@ impl ApiServer {
             }
         }
         if unreachable && !loadbalance_groups.is_empty() {
+            let sb_meta = super::capabilities::detect_core_meta(&self.singbox_binary());
             for g in &loadbalance_groups {
+                if group_uses_any_native_load_balance(
+                    g,
+                    sb_meta.has_load_balance,
+                    sb_meta.has_load_balance_v2,
+                ) {
+                    continue;
+                }
                 if !self.try_claim_group_fast_probe(&g.id, Duration::from_secs(12)) {
                     continue;
                 }
@@ -2469,4 +2565,22 @@ pub async fn handle_put_health_settings(
         }
     }
     Ok(Json(v))
+}
+
+#[cfg(test)]
+mod probe_url_tests {
+    use super::*;
+
+    #[test]
+    fn probe_url_validation_blocks_ssrf_targets() {
+        assert!(validate_https_probe_url("https://www.gstatic.com/generate_204").is_ok());
+        assert!(validate_https_probe_url("http://www.gstatic.com/generate_204").is_err());
+        assert!(validate_https_probe_url("https://127.0.0.1/generate_204").is_err());
+        assert!(validate_https_probe_url("https://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_https_probe_url("https://10.0.0.1/probe").is_err());
+        assert!(validate_https_probe_url("https://192.168.1.1/probe").is_err());
+        assert!(validate_https_probe_url("https://localhost/probe").is_err());
+        assert!(validate_optional_https_url("").unwrap().is_empty());
+        assert!(validate_optional_https_url("https://127.0.0.1/down").is_err());
+    }
 }

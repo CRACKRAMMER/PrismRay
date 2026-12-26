@@ -4,7 +4,6 @@ import { InlineButton } from "@/components/ui/inline.tsx";
 import React, { useId, useRef, useState } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { useIsMobile } from "./ContextInspector.tsx";
-import { useAppStore } from "../store/appStore.ts";
 
 export interface SwipeAction {
   key: string;
@@ -24,12 +23,13 @@ export function SwipeActionRow({
   actions,
   children,
   className = "",
+  actionsLabel = "More actions",
 }: {
   actions: SwipeAction[];
   children: React.ReactNode;
   className?: string;
+  actionsLabel?: string;
 }) {
-  const { tr } = useAppStore();
   const isMobile = useIsMobile();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
@@ -75,7 +75,7 @@ export function SwipeActionRow({
           onClick={toggleReveal}
           aria-expanded={expanded}
           aria-controls={panelId}
-          aria-label={tr("mobile.actions")}
+          aria-label={actionsLabel}
           className="shrink-0 min-h-12 min-w-10 inline-flex items-center justify-center text-muted-foreground hover:text-foreground px-1.5"
         >
           <MoreHorizontal className="w-4 h-4" />

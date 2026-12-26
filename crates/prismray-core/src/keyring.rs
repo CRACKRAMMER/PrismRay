@@ -187,7 +187,10 @@ impl KeyringStore {
     fn load_os(&self) -> Result<Zeroizing<Vec<u8>>, KeyringError> {
         #[cfg(target_os = "linux")]
         {
-            let out = Command::new("secret-tool")
+            let bin = find_trusted_keyring_tool("secret-tool").ok_or_else(|| {
+                KeyringError::OsKeyring("secret-tool not found in trusted paths".into())
+            })?;
+            let out = Command::new(bin)
                 .args(["lookup", "service", &self.service, "account", &self.account])
                 .output()?;
             if !out.status.success() {
@@ -204,7 +207,10 @@ impl KeyringStore {
         }
         #[cfg(target_os = "macos")]
         {
-            let out = Command::new("security")
+            let bin = find_trusted_keyring_tool("security").ok_or_else(|| {
+                KeyringError::OsKeyring("security not found in trusted paths".into())
+            })?;
+            let out = Command::new(bin)
                 .args([
                     "find-generic-password",
                     "-s",
@@ -236,7 +242,10 @@ impl KeyringStore {
         let encoded = general_purpose::STANDARD_NO_PAD.encode(key);
         #[cfg(target_os = "linux")]
         {
-            let mut child = Command::new("secret-tool")
+            let bin = find_trusted_keyring_tool("secret-tool").ok_or_else(|| {
+                KeyringError::OsKeyring("secret-tool not found in trusted paths".into())
+            })?;
+            let mut child = Command::new(bin)
                 .args([
                     "store",
                     "--label",
@@ -263,7 +272,10 @@ impl KeyringStore {
         }
         #[cfg(target_os = "macos")]
         {
-            let mut child = Command::new("security")
+            let bin = find_trusted_keyring_tool("security").ok_or_else(|| {
+                KeyringError::OsKeyring("security not found in trusted paths".into())
+            })?;
+            let mut child = Command::new(bin)
                 .arg("-i")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -296,7 +308,10 @@ impl KeyringStore {
     fn delete_os(&self) -> Result<(), KeyringError> {
         #[cfg(target_os = "linux")]
         {
-            let out = Command::new("secret-tool")
+            let bin = find_trusted_keyring_tool("secret-tool").ok_or_else(|| {
+                KeyringError::OsKeyring("secret-tool not found in trusted paths".into())
+            })?;
+            let out = Command::new(bin)
                 .args(["clear", "service", &self.service, "account", &self.account])
                 .output()?;
             if !out.status.success() {
@@ -308,7 +323,10 @@ impl KeyringStore {
         }
         #[cfg(target_os = "macos")]
         {
-            let out = Command::new("security")
+            let bin = find_trusted_keyring_tool("security").ok_or_else(|| {
+                KeyringError::OsKeyring("security not found in trusted paths".into())
+            })?;
+            let out = Command::new(bin)
                 .args([
                     "delete-generic-password",
                     "-s",
@@ -381,11 +399,11 @@ fn os_keyring_available() -> bool {
         {
             return false;
         }
-        command_in_path("secret-tool")
+        find_trusted_keyring_tool("secret-tool").is_some()
     }
     #[cfg(target_os = "macos")]
     {
-        command_in_path("security")
+        find_trusted_keyring_tool("security").is_some()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -394,15 +412,8 @@ fn os_keyring_available() -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn command_in_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let candidate = dir.join(name);
-                candidate.is_file()
-            })
-        })
-        .unwrap_or(false)
+fn find_trusted_keyring_tool(name: &str) -> Option<String> {
+    crate::tun::find_admin_tool(name)
 }
 
 fn decode_key_string(raw: &str) -> Result<Zeroizing<Vec<u8>>, KeyringError> {

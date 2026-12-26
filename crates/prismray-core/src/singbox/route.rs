@@ -20,7 +20,7 @@ use crate::singbox::system_mesh::{SystemTailscaleInfo, SystemZeroTierInfo};
 
 const DOMAIN_HASH_ALPHABET: &str = "scmpatbdflghrnoeuivkwyjqzx0123456789";
 
-const LOAD_BALANCE_AFFINITY_DOMAINS: &[&str] = &[
+pub(crate) const LOAD_BALANCE_AFFINITY_DOMAINS: &[&str] = &[
     "google.com",
     "googleapis.com",
     "gstatic.com",
@@ -491,7 +491,8 @@ fn append_listener_scoped_routes(
             continue;
         };
         let mut scoped = wrap_rule_with_inbound(&in_tag, &matched);
-        if cr.outbound == "block" || cr.outbound == "reject" {
+        let raw_out = cr.outbound.trim();
+        if raw_out.eq_ignore_ascii_case("block") || raw_out.eq_ignore_ascii_case("reject") {
             scoped.insert("action".into(), json!("reject"));
             rules.push(scoped);
             continue;
@@ -934,12 +935,15 @@ pub fn build_route(
             .to_ascii_lowercase();
         h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1"
     };
-    if input.mixed_port > 0 {
+    let custom_takes_mixed = listeners
+        .iter()
+        .any(|l| l.enabled && l.port == input.mixed_port);
+    if input.mixed_port > 0 && !custom_takes_mixed {
         proxy_guard_inbounds.push("mixed-in".into());
     }
     if !input.android_mode && !input.enable_tun && !input.router_tun_stack.trim().is_empty() {
         proxy_guard_inbounds.push("tun-in".into());
-    } else if !input.android_mode && (1..=65535).contains(&input.tproxy_port) {
+    } else if !input.android_mode && !input.enable_tun && (1..=65535).contains(&input.tproxy_port) {
         proxy_guard_inbounds.push("tproxy-in".into());
     }
     for l in listeners {
@@ -947,7 +951,7 @@ pub fn build_route(
             continue;
         }
         let addr = l.address.trim().trim_matches(|c| c == '[' || c == ']');
-        if l.allow_lan || !is_loopback_listen(addr) {
+        if l.allow_lan || !is_loopback_listen(addr) || l.id.starts_with("spd-") {
             proxy_guard_inbounds.push(format!("in-{}", l.id));
         }
     }
@@ -978,6 +982,91 @@ pub fn build_route(
             build_proxy_node_bypass_rules(&input.nodes, &input.resolved_node_ips);
         rules.extend(ip_bypass);
         proxy_node_domain_bypass = dom_bypass;
+    }
+
+    // Only hoist IP-only local/mesh bypasses, clash_mode: Direct, and bypass_lan above `sniff`
+    // when no enabled listener overrides routing via an independent policy or a pinned target
+    // outbound (preserving per-listener isolation and pinned proxy intranet access).
+    let has_listener_override = listeners.iter().any(|l| {
+        l.enabled
+            && (l.routing_policy.as_ref().is_some_and(|p| p.is_active())
+                || listener_targets
+                    .get(&l.id)
+                    .is_some_and(|t| !t.is_empty() && t != "proxy"))
+    });
+
+    // Collect IP-only local/mesh bypasses so they skip 100ms `action: "sniff"` overhead when
+    // no listener override is active, or stay scoped after listener routes otherwise.
+    let mut mesh_ip_bypass_rules: Vec<Map<String, Value>> = Vec::new();
+    let mut deferred_ts_domain_rule: Option<Map<String, Value>> = None;
+    if let Some(ts) = input.tailscale.as_ref().filter(|t| t.enabled) {
+        let mut r = Map::new();
+        r.insert("ip_cidr".into(), json!(ts.effective_subnets()));
+        r.insert("outbound".into(), json!(TAILSCALE_ENDPOINT_TAG));
+        mesh_ip_bypass_rules.push(r);
+        if ts.magic_dns {
+            let mut r2 = Map::new();
+            r2.insert("domain_suffix".into(), json!(ts.effective_domains()));
+            r2.insert("outbound".into(), json!(TAILSCALE_ENDPOINT_TAG));
+            deferred_ts_domain_rule = Some(r2);
+        }
+    } else if !input.android_mode && routing.bypass_system_tailscale_enabled() {
+        let sys_ts_target = if included_tags.contains("system-tailscale-direct") {
+            "system-tailscale-direct"
+        } else {
+            "direct"
+        };
+        let mut r = Map::new();
+        r.insert("ip_cidr".into(), json!(sys_ts.effective_bypass_subnets()));
+        r.insert("outbound".into(), json!(sys_ts_target));
+        mesh_ip_bypass_rules.push(r);
+        if sys_ts.detected && sys_ts.magic_dns_active {
+            let mut r2 = Map::new();
+            r2.insert(
+                "domain_suffix".into(),
+                json!(sys_ts.effective_search_domains()),
+            );
+            r2.insert("outbound".into(), json!(sys_ts_target));
+            deferred_ts_domain_rule = Some(r2);
+        }
+    }
+
+    mesh_ip_bypass_rules.extend(secondary_direct_rules);
+
+    if !input.android_mode && sys_zt.detected && !sys_zt.subnets.is_empty() {
+        let mut r = Map::new();
+        r.insert("ip_cidr".into(), json!(sys_zt.subnets));
+        r.insert("outbound".into(), json!("direct"));
+        mesh_ip_bypass_rules.push(r);
+    }
+
+    let push_direct_and_lan = |rules: &mut Vec<Map<String, Value>>| {
+        let mut r = Map::new();
+        r.insert("clash_mode".into(), json!("Direct"));
+        r.insert("outbound".into(), json!("direct"));
+        rules.push(r);
+
+        if routing.bypass_lan {
+            if routing.fake_ip {
+                let priv_cidrs = build_fakeip_safe_private_cidrs(routing);
+                if !priv_cidrs.is_empty() {
+                    let mut r = Map::new();
+                    r.insert("ip_cidr".into(), json!(priv_cidrs));
+                    r.insert("outbound".into(), json!("direct"));
+                    rules.push(r);
+                }
+            } else {
+                let mut r = Map::new();
+                r.insert("ip_is_private".into(), json!(true));
+                r.insert("outbound".into(), json!("direct"));
+                rules.push(r);
+            }
+        }
+    };
+
+    if !has_listener_override {
+        rules.append(&mut mesh_ip_bypass_rules);
+        push_direct_and_lan(&mut rules);
     }
 
     {
@@ -1012,71 +1101,18 @@ pub fn build_route(
         );
     }
 
-    if let Some(ts) = input.tailscale.as_ref().filter(|t| t.enabled) {
-        let mut r = Map::new();
-        r.insert("ip_cidr".into(), json!(ts.effective_subnets()));
-        r.insert("outbound".into(), json!(TAILSCALE_ENDPOINT_TAG));
-        rules.push(r);
-        if ts.magic_dns {
-            let mut r2 = Map::new();
-            r2.insert("domain_suffix".into(), json!(ts.effective_domains()));
-            r2.insert("outbound".into(), json!(TAILSCALE_ENDPOINT_TAG));
-            rules.push(r2);
-        }
-    } else if !input.android_mode && routing.bypass_system_tailscale_enabled() {
-        let sys_ts_target = if included_tags.contains("system-tailscale-direct") {
-            "system-tailscale-direct"
-        } else {
-            "direct"
-        };
-        let mut r = Map::new();
-        r.insert("ip_cidr".into(), json!(sys_ts.effective_bypass_subnets()));
-        r.insert("outbound".into(), json!(sys_ts_target));
-        rules.push(r);
-        if sys_ts.detected && sys_ts.magic_dns_active {
-            let mut r2 = Map::new();
-            r2.insert(
-                "domain_suffix".into(),
-                json!(sys_ts.effective_search_domains()),
-            );
-            r2.insert("outbound".into(), json!(sys_ts_target));
-            rules.push(r2);
-        }
+    if has_listener_override {
+        rules.extend(mesh_ip_bypass_rules);
     }
 
-    rules.extend(secondary_direct_rules);
-
-    if !input.android_mode && sys_zt.detected && !sys_zt.subnets.is_empty() {
-        let mut r = Map::new();
-        r.insert("ip_cidr".into(), json!(sys_zt.subnets));
-        r.insert("outbound".into(), json!("direct"));
-        rules.push(r);
+    if let Some(ts_dom) = deferred_ts_domain_rule {
+        rules.push(ts_dom);
     }
 
     rules.extend(proxy_node_domain_bypass);
 
-    {
-        let mut r = Map::new();
-        r.insert("clash_mode".into(), json!("Direct"));
-        r.insert("outbound".into(), json!("direct"));
-        rules.push(r);
-    }
-
-    if routing.bypass_lan {
-        if routing.fake_ip {
-            let priv_cidrs = build_fakeip_safe_private_cidrs(routing);
-            if !priv_cidrs.is_empty() {
-                let mut r = Map::new();
-                r.insert("ip_cidr".into(), json!(priv_cidrs));
-                r.insert("outbound".into(), json!("direct"));
-                rules.push(r);
-            }
-        } else {
-            let mut r = Map::new();
-            r.insert("ip_is_private".into(), json!(true));
-            r.insert("outbound".into(), json!("direct"));
-            rules.push(r);
-        }
+    if has_listener_override {
+        push_direct_and_lan(&mut rules);
     }
 
     let router_transparent_active =

@@ -26,7 +26,7 @@ import {
   formatApiError,
   isAndroidClient,
 } from "../lib/api.ts";
-import { isRoutingProfileEqual, isRuleSetReady } from "../lib/helpers.ts";
+import { buildDisableIpv6Patch, isRoutingProfileEqual, isRuleSetReady, resolveDisableIpv6 } from "../lib/helpers.ts";
 import { useLayer } from "@crackrammer/prism-design-react";
 import { useAppStore } from "../store/appStore.ts";
 import { BottomSheetDialog, ContextInspector, useIsMobile } from "../components/ContextInspector.tsx";
@@ -1446,26 +1446,11 @@ function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: Rout
                 <Switch
                   className="shrink-0"
                   aria-label={tr("routing.disableIpv6")}
-                  checked={
-                    draft.disable_ipv6 !== undefined
-                      ? draft.disable_ipv6
-                      : !(
-                          draft.domain_strategy === "prefer_ipv6" ||
-                          draft.domain_strategy === "ipv6_only" ||
-                          draft.domain_strategy === "as_is"
-                        )
-                  }
+                  checked={resolveDisableIpv6(draft)}
                   onCheckedChange={(checked) =>
                     setDraft((prev) => ({
                       ...prev,
-                      disable_ipv6: checked,
-                      domain_strategy: checked
-                        ? prev.domain_strategy === "ipv4_only"
-                          ? "ipv4_only"
-                          : "prefer_ipv4"
-                        : prev.domain_strategy === "ipv4_only" || prev.domain_strategy === "prefer_ipv4" || !prev.domain_strategy
-                          ? "prefer_ipv6"
-                          : prev.domain_strategy,
+                      ...buildDisableIpv6Patch(checked, prev.domain_strategy),
                     }))
                   }
                 />
@@ -1499,14 +1484,7 @@ function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: Rout
                 </Select>
               </div>
               {(() => {
-                const effectiveDisableV6 =
-                  draft.disable_ipv6 !== undefined
-                    ? draft.disable_ipv6
-                    : !(
-                        draft.domain_strategy === "prefer_ipv6" ||
-                        draft.domain_strategy === "ipv6_only" ||
-                        draft.domain_strategy === "as_is"
-                      );
+                const effectiveDisableV6 = resolveDisableIpv6(draft);
                 return (
                   <div className="flex items-center justify-between gap-3 rounded-[8px] border border-border/60 bg-muted/20 px-3 py-2 text-sm">
                     <div className="flex min-w-0 items-center gap-1.5">
@@ -1848,6 +1826,7 @@ function RoutingEditor({ isActive, routing }: { isActive: boolean; routing: Rout
                 return (
                   <SwipeActionRow
                     key={rule.id || idx}
+                    actionsLabel={tr("mobile.actions")}
                     className={`rounded-[6px] border transition-colors ${
                       selected ? "border-primary bg-accent/50" : "border-border bg-background/70"
                     } ${dragIndex === idx ? "rule-row-dragging" : ""} ${!rule.enabled ? "opacity-60" : ""}`}

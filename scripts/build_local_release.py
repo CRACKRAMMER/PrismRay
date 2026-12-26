@@ -57,6 +57,18 @@ def format_versioned_artifact_name(version: str, target_suffix: str) -> str:
     return f'prismray-v{clean_ver}-{clean_suffix}'
 
 
+def _copy_file_atomic(src: Path, dest: Path, *, mode: int | None = None) -> None:
+    tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
+    try:
+        shutil.copy2(src, tmp)
+        if mode is not None:
+            tmp.chmod(mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def build_linux_full_appimage(output_dir: Path, *, version: str | None = None) -> Path:
     run([sys.executable, str(ROOT / 'scripts' / 'configure_updater.py')])
 
@@ -104,10 +116,7 @@ def build_linux_full_appimage(output_dir: Path, *, version: str | None = None) -
 
     base_version = (version or read_repo_version(ROOT)).strip()
     dest = output_dir / format_versioned_artifact_name(base_version, 'linux-x64-full.AppImage')
-    tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
-    shutil.copy2(src, tmp)
-    tmp.chmod(0o755)
-    os.replace(tmp, dest)
+    _copy_file_atomic(src, dest, mode=0o755)
     return dest
 
 
@@ -139,9 +148,7 @@ def build_headless_archives(output_dir: Path, *, version: str | None = None) -> 
             )
             src = stage_path / f'prismray-headless-{platform}.tar.gz'
             dest = output_dir / format_versioned_artifact_name(base_version, f'headless-{platform}.tar.gz')
-            tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
-            shutil.copy2(src, tmp)
-            os.replace(tmp, dest)
+            _copy_file_atomic(src, dest)
             built.append(dest)
     return built
 
@@ -406,9 +413,7 @@ def build_android_apk(
     )
 
     dest = output_dir / format_versioned_artifact_name(resolved_name, 'android-arm64.apk')
-    tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
-    shutil.copy2(selected, tmp)
-    os.replace(tmp, dest)
+    _copy_file_atomic(selected, dest)
     return dest
 
 

@@ -153,6 +153,36 @@ jobs:
             exit 1
           fi
           rm -rf "$TMP_EXTRACT"
+      - name: Sign Windows Lite installers (Authenticode when configured)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if (-not $env:WINDOWS_CERTIFICATE) {
+            Write-Host "WINDOWS_CERTIFICATE secret not configured; skipping Authenticode signing."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "prismray-codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $timestampUrl = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { "https://timestamp.digicert.com" }
+            $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) {
+              Write-Error "signtool.exe not found on Windows runner"
+              exit 1
+            }
+            Get-ChildItem -Path "frontend/src-tauri/target/$($env:RUST_TARGET)/release/bundle" -Include "*.exe","*.msi" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "Signing Lite installer $($_.FullName)"
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr $timestampUrl /td SHA256 $_.FullName
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+          }
       - name: Export Lite installers
         env:
           PACKAGE_PLATFORM: ${{ matrix.platform }}
@@ -188,11 +218,7 @@ jobs:
           test -f "$TMP_EXTRACT/squashfs-root/usr/bin/xray"
           test ! -e "$TMP_EXTRACT/squashfs-root/usr/bin/prismray-server"
           rm -rf "$TMP_EXTRACT"
-      - name: Export Full installers
-        env:
-          PACKAGE_PLATFORM: ${{ matrix.platform }}
-        run: python scripts/package_artifacts.py --platform "$PACKAGE_PLATFORM" --target "$RUST_TARGET" --variant full
-      - name: Sign Windows installers (Authenticode when configured)
+      - name: Sign Windows Full installers (Authenticode when configured)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -207,26 +233,38 @@ jobs:
             exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "prismray-codesign.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
-          $timestampUrl = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }
-          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) {
-            Write-Error "signtool.exe not found on Windows runner"
-            exit 1
-          }
-          Get-ChildItem -Path "artifacts","frontend/src-tauri/target/$($env:RUST_TARGET)/release/bundle" -Include "*.exe","*.msi" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "Signing $($_.FullName)"
-            & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr $timestampUrl /td SHA256 $_.FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $sigFile = "$($_.FullName).sig"
-            if ((Test-Path $sigFile) -and $env:TAURI_SIGNING_PRIVATE_KEY) {
-              Write-Host "Regenerating Tauri updater signature $sigFile"
-              npx --prefix frontend tauri signer sign $_.FullName
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $timestampUrl = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { "https://timestamp.digicert.com" }
+            $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) {
+              Write-Error "signtool.exe not found on Windows runner"
+              exit 1
             }
+            Get-ChildItem -Path "frontend/src-tauri/target/$($env:RUST_TARGET)/release/bundle" -Include "*.exe","*.msi" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "Signing Full installer $($_.FullName)"
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /tr $timestampUrl /td SHA256 $_.FullName
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $sigFile = "$($_.FullName).sig"
+              if ((Test-Path $sigFile) -and $env:TAURI_SIGNING_PRIVATE_KEY) {
+                Write-Host "Regenerating Tauri updater signature $sigFile"
+                Push-Location frontend
+                try {
+                  npx tauri signer sign $_.FullName
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                } finally {
+                  Pop-Location
+                }
+              }
+            }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
           }
-          Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+      - name: Export Full installers
+        env:
+          PACKAGE_PLATFORM: ${{ matrix.platform }}
+        run: python scripts/package_artifacts.py --platform "$PACKAGE_PLATFORM" --target "$RUST_TARGET" --variant full
       - name: Upload platform packages (Lite + Full)
         id: upload_pkg
         continue-on-error: true
@@ -274,6 +312,17 @@ jobs:
             frontend/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
           if-no-files-found: error
           overwrite: true
+      - name: Clean up temporary macOS signing files
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "$RUNNER_TEMP/prismray-devid.p12"
+          if [ -f "$RUNNER_TEMP/prismray-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/prismray-signing.keychain-db" || rm -f "$RUNNER_TEMP/prismray-signing.keychain-db"
+          fi
+      - name: Clean up temporary Windows signing files
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "prismray-codesign.pfx")
 
   android:
     name: Package android-arm64
@@ -382,6 +431,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           overwrite: true
+      - name: Clean up temporary Android signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/prismray-release.jks"
 
   headless:
     name: Package headless Linux Web (static musl Rust)
@@ -417,9 +469,9 @@ jobs:
         run: |
           TMP_ZB="$(mktemp -d)"
           ZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.0/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+          ZB_SHA256="f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8"
           curl -fsSL "$ZB_URL" -o "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
-          curl -fsSL "${ZB_URL}.sha256" -o "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz.sha256"
-          (cd "$TMP_ZB" && sha256sum -c cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz.sha256)
+          printf '%s  %s\n' "$ZB_SHA256" "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" | sha256sum -c -
           tar -xJf "$TMP_ZB/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" -C "$TMP_ZB"
           ZB_BIN="$(find "$TMP_ZB" -type f -name cargo-zigbuild | head -n1)"
           test -n "$ZB_BIN"

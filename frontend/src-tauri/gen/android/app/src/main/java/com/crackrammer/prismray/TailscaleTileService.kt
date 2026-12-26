@@ -10,6 +10,10 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class TailscaleTileService : TileService() {
@@ -17,6 +21,9 @@ class TailscaleTileService : TileService() {
         private const val TAG = "PrismRayTsTile"
         private const val LAUNCH_REQ_CODE = 21782
         private val toggling = AtomicBoolean(false)
+        private val tileExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "prismray-ts-tile").apply { isDaemon = true }
+        }
     }
 
     override fun onStartListening() {
@@ -31,16 +38,20 @@ class TailscaleTileService : TileService() {
         val prevState = qsTile?.state ?: Tile.STATE_INACTIVE
         updateTile(state = prevState, subtitle = "Updating...")
 
-        Thread({
-            try {
-                handleToggleClick()
-            } catch (err: Throwable) {
-                Log.e(TAG, "Tailscale Quick Settings toggle failed: ${err.message}", err)
-                refreshTileStateSync()
-            } finally {
-                toggling.set(false)
+        try {
+            tileExecutor.execute {
+                try {
+                    handleToggleClick()
+                } catch (err: Throwable) {
+                    Log.e(TAG, "Tailscale Quick Settings toggle failed: ${err.message}", err)
+                    refreshTileStateSync()
+                } finally {
+                    toggling.set(false)
+                }
             }
-        }, "prismray-ts-tile-click").start()
+        } catch (_: RejectedExecutionException) {
+            toggling.set(false)
+        }
     }
 
     private fun handleToggleClick() {
@@ -153,22 +164,21 @@ class TailscaleTileService : TileService() {
     }
 
     private fun scheduleDelayedRefresh() {
-        Thread({
-            try {
-                Thread.sleep(3500L)
+        try {
+            tileExecutor.schedule({
                 refreshTileStateSync()
-            } catch (_: InterruptedException) {
-            }
-        }, "prismray-ts-tile-recheck").apply {
-            isDaemon = true
-            start()
+            }, 3500L, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
         }
     }
 
     private fun refreshTileState() {
-        Thread({
-            refreshTileStateSync()
-        }, "prismray-ts-tile-state").start()
+        try {
+            tileExecutor.execute {
+                refreshTileStateSync()
+            }
+        } catch (_: RejectedExecutionException) {
+        }
     }
 
     private fun refreshTileStateSync() {
@@ -304,6 +314,9 @@ class TailscaleTileService : TileService() {
                 if (state == Tile.STATE_ACTIVE) "Active" else "Off"
             }
         }
-        tile.updateTile()
+        try {
+            tile.updateTile()
+        } catch (_: Throwable) {
+        }
     }
 }

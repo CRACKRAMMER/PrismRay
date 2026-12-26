@@ -17,14 +17,6 @@ RUST_TARGET_MAP = {
 }
 
 
-def _host_rust_target() -> str:
-    out = subprocess.check_output(['rustc', '-vV'], text=True)
-    for line in out.splitlines():
-        if line.startswith('host: '):
-            return line.split(': ', 1)[1].strip()
-    return ''
-
-
 def _build_rust_server(root: pathlib.Path, goos: str, goarch: str, dest: pathlib.Path) -> None:
     rust_target = RUST_TARGET_MAP.get((goos, goarch))
     if not rust_target:

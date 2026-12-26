@@ -16,6 +16,8 @@ export interface AndroidBridgeInterface {
   getVpnStatus(): string;
   listInstalledApps(): string;
   getAppIcons?: (packagesJson: string) => string;
+  getAppIconsAsync?: (requestId: string, packagesJson: string) => boolean;
+  takeAppIconsResult?: (requestId: string) => string;
   startQrScan?: () => boolean;
   applyInsetsNow?: () => boolean;
   setSystemBarTheme?: (dark: boolean) => void;
@@ -559,6 +561,7 @@ export interface RuntimeCapabilities {
   single_core_mode?: boolean;
   openwrt?: boolean;
   native_load_balance?: boolean;
+  native_load_balance_v2?: boolean;
   singbox_tags?: string[];
 }
 
@@ -1257,6 +1260,43 @@ export const androidBridge = {
     } catch {
       return {};
     }
+  },
+  getAppIconsAsync(packages: string[]): Promise<Record<string, string>> {
+    if (!packages.length) return Promise.resolve({});
+    const bridge = window.PrismRayAndroid;
+    if (!bridge?.getAppIconsAsync || !bridge?.takeAppIconsResult) {
+      return Promise.resolve(this.getAppIcons(packages));
+    }
+    const requestId = `icons-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (icons: Record<string, string>) => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("prismray-android-app-icons", onResult);
+        window.clearTimeout(timer);
+        resolve(icons);
+      };
+      const onResult = (ev: Event) => {
+        const detail = (ev as CustomEvent<{ requestId?: string }>).detail;
+        if (detail?.requestId !== requestId) return;
+        const raw = bridge.takeAppIconsResult?.(requestId) || "";
+        try {
+          finish(raw ? (JSON.parse(raw) as Record<string, string>) : {});
+        } catch {
+          finish({});
+        }
+      };
+      const timer = window.setTimeout(() => finish({}), 5000);
+      window.addEventListener("prismray-android-app-icons", onResult);
+      try {
+        if (!bridge.getAppIconsAsync?.(requestId, JSON.stringify(packages))) {
+          finish(this.getAppIcons(packages));
+        }
+      } catch {
+        finish({});
+      }
+    });
   },
   getBootAutostart(): boolean {
     try {

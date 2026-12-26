@@ -141,12 +141,73 @@ class BuildAppImageTests(unittest.TestCase):
             cached = cache_dir / "runtime-x86_64"
             cached.write_bytes(b"\x7fELF" + b"\x00" * 120_000)
             with (
-                mock.patch.dict(os.environ, {"LDAI_RUNTIME_FILE": ""}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"LDAI_RUNTIME_FILE": "", "PRISMRAY_APPIMAGE_RUNTIME_SHA256": ""},
+                    clear=False,
+                ),
                 mock.patch("build_appimage.urllib.request.urlopen") as mock_open,
             ):
                 resolved = ensure_appimage_runtime("x86_64-unknown-linux-gnu", cache_dir=cache_dir)
             self.assertEqual(resolved, cached)
             mock_open.assert_not_called()
+
+    def test_ensure_appimage_runtime_fails_closed_without_digest_on_download(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cache_dir = Path(temporary)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"LDAI_RUNTIME_FILE": "", "PRISMRAY_APPIMAGE_RUNTIME_SHA256": ""},
+                    clear=False,
+                ),
+                mock.patch(
+                    "build_appimage._resolve_appimage_runtime_sha256", return_value=None
+                ),
+                mock.patch("build_appimage.urllib.request.urlopen") as mock_open,
+                self.assertRaisesRegex(RuntimeError, "Refusing to download AppImage runtime"),
+            ):
+                ensure_appimage_runtime("x86_64-unknown-linux-gnu", cache_dir=cache_dir)
+            mock_open.assert_not_called()
+
+    def test_ensure_appimage_runtime_verifies_ldai_runtime_file_against_pinned_sha(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime_file = Path(temporary) / "custom-runtime"
+            runtime_file.write_bytes(b"\x7fELF" + b"\x00" * 120_000)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "LDAI_RUNTIME_FILE": str(runtime_file),
+                        "PRISMRAY_APPIMAGE_RUNTIME_SHA256": "0" * 64,
+                    },
+                    clear=False,
+                ),
+                self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"),
+            ):
+                ensure_appimage_runtime("x86_64-unknown-linux-gnu")
+
+    def test_ensure_appimage_runtime_raises_on_downloaded_sha_mismatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cache_dir = Path(temporary)
+            fake_resp = mock.MagicMock()
+            fake_resp.read.return_value = b"\x7fELF" + b"\x01" * 120_000
+            fake_resp.__enter__.return_value = fake_resp
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "LDAI_RUNTIME_FILE": "",
+                        "PRISMRAY_APPIMAGE_RUNTIME_SHA256": "f" * 64,
+                    },
+                    clear=False,
+                ),
+                mock.patch("build_appimage.urllib.request.urlopen", return_value=fake_resp) as mock_open,
+                self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"),
+            ):
+                ensure_appimage_runtime("x86_64-unknown-linux-gnu", cache_dir=cache_dir)
+            # Verification failures must fail immediately without retrying or falling back to None.
+            self.assertEqual(mock_open.call_count, 1)
 
 
 if __name__ == "__main__":

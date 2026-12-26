@@ -94,6 +94,38 @@ class HomebrewCaskTests(unittest.TestCase):
                 desc='test',
             )
 
+    def test_custom_tap_repo_and_ruby_string_escaping(self):
+        full_hash = 'f' * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sums = tmp_path / 'SHA256SUMS.txt'
+            sums.write_text(
+                f'{full_hash}  prismray-v2.1.0-macos-arm64-full.dmg\n',
+                encoding='utf-8',
+            )
+            tap_dir = tmp_path / 'homebrew-custom'
+            rc = hb.main([
+                '--tap-dir', str(tap_dir),
+                '--version', 'v2.1.0',
+                '--repo', 'example/PrismRay',
+                '--tap-repo', 'example/homebrew-custom',
+                '--checksums', str(sums),
+            ])
+            self.assertEqual(rc, 0)
+            full_rb = (tap_dir / 'Casks' / 'prismray.rb').read_text(encoding='utf-8')
+            self.assertIn('brew install --cask --no-quarantine example/custom/prismray', full_rb)
+            self.assertIn('homepage "https://github.com/example/PrismRay"', full_rb)
+
+        escaped = hb.render_cask(
+            token='prismray',
+            version='2.1.0',
+            sha256=full_hash,
+            asset_name='prismray-v2.1.0-macos-arm64-full.dmg',
+            conflict_token='prismray-lite',
+            desc='Quote "here" and #{inject} \\ slash',
+        )
+        self.assertIn(r'desc "Quote \"here\" and \#{inject} \\ slash"', escaped)
+
 
 if __name__ == '__main__':
     unittest.main()

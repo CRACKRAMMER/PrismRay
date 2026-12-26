@@ -13,7 +13,24 @@ use prismray_core::embedded::{start_embedded, EmbeddedHandle, EmbeddedOptions, S
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static HANDLE: OnceLock<Mutex<Option<EmbeddedHandle>>> = OnceLock::new();
 static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ANDROID_TZ: OnceLock<Mutex<Option<(Option<String>, Option<i32>)>>> = OnceLock::new();
 static LOG_INIT: Once = Once::new();
+
+pub fn cached_android_timezone() -> Option<(Option<String>, Option<i32>)> {
+    ANDROID_TZ
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+fn cache_android_timezone(tz_name: Option<String>, tz_offset_sec: Option<i32>) {
+    if tz_name.is_none() && tz_offset_sec.is_none() {
+        return;
+    }
+    let slot = ANDROID_TZ.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((tz_name, tz_offset_sec));
+    }
+}
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
@@ -139,9 +156,15 @@ fn read_jstring(env: &mut JNIEnv, s: JString) -> String {
     if s.is_null() {
         return String::new();
     }
-    env.get_string(&s)
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    match env.get_string(&s) {
+        Ok(v) => v.to_string_lossy().into_owned(),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            String::new()
+        }
+    }
 }
 
 #[no_mangle]
@@ -163,6 +186,7 @@ pub extern "system" fn Java_com_crackrammer_prismray_PrismRayCoreNative_startCor
     let cache_opt = (!cache_str.trim().is_empty()).then(|| PathBuf::from(cache_str.trim()));
     let native_opt = (!native_str.trim().is_empty()).then(|| PathBuf::from(native_str.trim()));
     let tz_opt = (!tz_str.trim().is_empty()).then_some(tz_str);
+    cache_android_timezone(tz_opt.clone(), Some(tz_offset_sec));
 
     let out_str = match ensure_android_core(
         data_path,
@@ -174,10 +198,13 @@ pub extern "system" fn Java_com_crackrammer_prismray_PrismRayCoreNative_startCor
         Ok(val) => val.to_string(),
         Err(err) => {
             eprintln!("PrismRayCoreNative.startCore failed: {err}");
-            String::new()
+            serde_json::json!({ "error": err }).to_string()
         }
     };
 
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
     env.new_string(out_str)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())

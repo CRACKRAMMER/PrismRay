@@ -8,11 +8,17 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ProxyTileService : TileService() {
     companion object {
         private val toggling = AtomicBoolean(false)
+        private val tileExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "prismray-proxy-tile").apply { isDaemon = true }
+        }
     }
 
     override fun onStartListening() {
@@ -23,65 +29,72 @@ class ProxyTileService : TileService() {
     override fun onClick() {
         super.onClick()
         if (!toggling.compareAndSet(false, true)) return
-        Thread({
-            try {
-                val active = queryActive()
-                if (active) {
-                    val stopIntent = Intent(this, ProxyVpnService::class.java).apply {
-                        action = ProxyVpnService.ACTION_STOP
+        try {
+            tileExecutor.execute {
+                try {
+                    val active = queryActive()
+                    if (active) {
+                        val stopIntent = Intent(this, ProxyVpnService::class.java).apply {
+                            action = ProxyVpnService.ACTION_STOP
+                        }
+                        try {
+                            startService(stopIntent)
+                        } catch (_: Throwable) {
+                            RuntimeIpc.request(this, "POST", "/api/vpn/android/stop", "{}", readTimeoutMs = 3000)
+                        }
+                        updateTile(isActive = false)
+                        return@execute
                     }
-                    try {
-                        startService(stopIntent)
-                    } catch (_: Throwable) {
-                        RuntimeIpc.request(this, "POST", "/api/vpn/android/stop", "{}", readTimeoutMs = 3000)
-                    }
-                    updateTile(isActive = false)
-                    return@Thread
-                }
 
-                val prepareIntent = VpnService.prepare(this)
-                val backendAlive = RuntimeIpc.request(this, "GET", "/api/vpn/android/status")?.statusCode in 200..299
-                if (prepareIntent == null && backendAlive) {
-                    val startIntent = Intent(this, ProxyVpnService::class.java).apply {
-                        action = ProxyVpnService.ACTION_START
+                    val prepareIntent = VpnService.prepare(this)
+                    val backendAlive = RuntimeIpc.request(this, "GET", "/api/vpn/android/status")?.statusCode in 200..299
+                    if (prepareIntent == null && backendAlive) {
+                        val startIntent = Intent(this, ProxyVpnService::class.java).apply {
+                            action = ProxyVpnService.ACTION_START
+                        }
+                        try {
+                            startForegroundService(startIntent)
+                            updateTile(isActive = true)
+                            return@execute
+                        } catch (_: Throwable) {
+                            // Fall through to launch MainActivity if background FGS start is restricted.
+                        }
                     }
-                    try {
-                        startForegroundService(startIntent)
-                        updateTile(isActive = true)
-                        return@Thread
-                    } catch (_: Throwable) {
-                        // Fall through to launch MainActivity if background FGS start is restricted.
+                    val launchIntent = Intent(this, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        putExtra(MainActivity.EXTRA_AUTO_START_VPN, true)
+                        putExtra(MainActivity.EXTRA_AUTO_START_NONCE, MainActivity.issueAutoStartNonce())
                     }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        val pending = PendingIntent.getActivity(
+                            this,
+                            21781,
+                            launchIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                        startActivityAndCollapse(pending)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        startActivityAndCollapse(launchIntent)
+                    }
+                } finally {
+                    toggling.set(false)
                 }
-                val launchIntent = Intent(this, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    putExtra(MainActivity.EXTRA_AUTO_START_VPN, true)
-                    putExtra(MainActivity.EXTRA_AUTO_START_NONCE, MainActivity.issueAutoStartNonce())
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val pending = PendingIntent.getActivity(
-                        this,
-                        21781,
-                        launchIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    startActivityAndCollapse(pending)
-                } else {
-                    @Suppress("DEPRECATION")
-                    startActivityAndCollapse(launchIntent)
-                }
-            } finally {
-                toggling.set(false)
             }
-        }, "prismray-tile-click").start()
+        } catch (_: RejectedExecutionException) {
+            toggling.set(false)
+        }
     }
 
     private fun refreshTileState() {
-        Thread({
-            val active = queryActive()
-            val label = if (active) querySubtitle() else ""
-            updateTile(isActive = active, subtitle = label)
-        }, "prismray-tile-state").start()
+        try {
+            tileExecutor.execute {
+                val active = queryActive()
+                val label = if (active) querySubtitle() else ""
+                updateTile(isActive = active, subtitle = label)
+            }
+        } catch (_: RejectedExecutionException) {
+        }
     }
 
     private fun queryActive(): Boolean {
@@ -138,6 +151,9 @@ class ProxyTileService : TileService() {
                 "Disconnected"
             }
         }
-        tile.updateTile()
+        try {
+            tile.updateTile()
+        } catch (_: Throwable) {
+        }
     }
 }

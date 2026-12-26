@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"math"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,26 +18,34 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 const (
 	typeLoadBalance          = "load-balance"
 	lbStrategyRandom         = "random"
 	lbStrategyRoundRobin     = "round_robin"
+	lbStrategyDomainHash     = "domain_hash"
 	defaultLBProbeURL        = "https://www.gstatic.com/generate_204"
 	defaultLBInterval        = 3 * time.Minute
 	minLBInterval            = 15 * time.Second
+	defaultLBIdleTimeout     = 30 * time.Minute
+	defaultLBToleranceMs     = 50
 	defaultLBConnectTimeout  = 5 * time.Second
 	defaultLBFailureCooldown = 30 * time.Second
+	maxLBPassiveCooldown     = 2 * time.Minute
 	defaultLBMaxRetries      = 2
-	maxLBRetriesCap          = 8
+	maxLBRetriesCap          = 7 // 1 initial attempt + 7 retries = 8 stack-allocated slots
+	lbProbeWorkers           = 6
 )
 
 type loadBalanceOutboundOptions struct {
@@ -45,6 +56,10 @@ type loadBalanceOutboundOptions struct {
 	ConnectTimeout  badoption.Duration `json:"connect_timeout,omitempty"`
 	FailureCooldown badoption.Duration `json:"failure_cooldown,omitempty"`
 	MaxRetries      *int               `json:"max_retries,omitempty"`
+	MaxNodes        int                `json:"max_nodes,omitempty"`
+	Tolerance       uint16             `json:"tolerance,omitempty"`
+	IdleTimeout     badoption.Duration `json:"idle_timeout,omitempty"`
+	AffinityDomains []string           `json:"affinity_domains,omitempty"`
 }
 
 func registerLoadBalanceOutbound(registry *outbound.Registry) {
@@ -52,30 +67,87 @@ func registerLoadBalanceOutbound(registry *outbound.Registry) {
 }
 
 type lbMember struct {
+	index          int
 	tag            string
 	detour         adapter.Outbound
+	delayMs        atomic.Uint32 // 0 = untested, 1..65534 = measured ms, math.MaxUint32 = probe failed
+	probeFailed    atomic.Bool
 	unhealthyUntil atomic.Int64
+	failStreak     atomic.Int32
 }
 
-func (m *lbMember) isHealthy(nowUnixNano int64) bool {
+func (m *lbMember) isPassivelyHealthy(nowUnixNano int64) bool {
 	until := m.unhealthyUntil.Load()
 	return until == 0 || until <= nowUnixNano
 }
 
-func (m *lbMember) markHealthy() {
+func (m *lbMember) isHealthy(nowUnixNano int64) bool {
+	return !m.probeFailed.Load() && m.isPassivelyHealthy(nowUnixNano)
+}
+
+func (m *lbMember) markDialSuccess() {
+	m.failStreak.Store(0)
 	m.unhealthyUntil.Store(0)
 }
 
-func (m *lbMember) markUnhealthy(cooldown time.Duration) {
-	if cooldown <= 0 {
-		cooldown = defaultLBFailureCooldown
+func (m *lbMember) markDialFailure(baseCooldown time.Duration, twoStrike bool) {
+	if baseCooldown <= 0 {
+		baseCooldown = defaultLBFailureCooldown
+	}
+	streak := m.failStreak.Add(1)
+	if twoStrike && streak < 2 {
+		return
+	}
+	effectiveStreak := streak
+	if twoStrike {
+		effectiveStreak = streak - 1
+	}
+	shift := effectiveStreak - 1
+	if shift < 0 {
+		shift = 0
+	} else if shift > 3 {
+		shift = 3
+	}
+	cooldown := baseCooldown << shift
+	if cooldown > maxLBPassiveCooldown {
+		cooldown = maxLBPassiveCooldown
 	}
 	m.unhealthyUntil.Store(time.Now().Add(cooldown).UnixNano())
 }
 
-// loadBalanceOutbound distributes connections per dial across healthy member outbounds
-// using random or round-robin selection with passive failure cooldown, in-connection retry,
-// and optional background active URLTest probing.
+func (m *lbMember) markProbeSuccess(delay uint16) {
+	if delay == 0 {
+		delay = 1
+	}
+	m.delayMs.Store(uint32(delay))
+	m.probeFailed.Store(false)
+	m.failStreak.Store(0)
+	m.unhealthyUntil.Store(0)
+}
+
+func (m *lbMember) markProbeFailure() {
+	m.probeFailed.Store(true)
+	m.delayMs.Store(math.MaxUint32)
+}
+
+func (m *lbMember) resetPassiveCooldown() {
+	m.failStreak.Store(0)
+	m.unhealthyUntil.Store(0)
+}
+
+type lbActivePool struct {
+	tcp        []*lbMember
+	reserveTCP []*lbMember
+	udp        []*lbMember
+	reserveUDP []*lbMember
+	activeSet  map[string]struct{}
+	refTags    []string
+}
+
+// loadBalanceOutbound distributes connections per dial across a dynamically maintained
+// Top-N fastest healthy pool using round_robin, random, or Rendezvous (HRW) domain_hash
+// selection with DNS & affinity fast-paths, active URLTest probing, passive backoff,
+// and in-connection failover.
 //
 // It intentionally does NOT implement adapter.OutboundGroup so sing-box routes every
 // connection directly through DialContext/ListenPacket and Clash API polling never
@@ -85,27 +157,45 @@ type loadBalanceOutbound struct {
 	ctx             context.Context
 	outboundManager adapter.OutboundManager
 	history         *urltest.HistoryStorage
+	pauseManager    pause.Manager
 	logger          log.ContextLogger
 	tags            []string
 	strategy        string
 	probeURL        string
 	interval        time.Duration
+	idleTimeout     time.Duration
+	tolerance       uint16
+	maxNodes        int
 	connectTimeout  time.Duration
 	failureCooldown time.Duration
 	maxRetries      int
+	affinityDomains []string
 
-	members   []*lbMember
-	rrCounter atomic.Uint64
+	members    []*lbMember
+	activePool atomic.Pointer[lbActivePool]
+	rrCounter  atomic.Uint64
 
-	probeCancel context.CancelFunc
-	probeWG     sync.WaitGroup
-	closeOnce   sync.Once
+	started    atomic.Bool
+	lastActive atomic.Int64
+
+	probeMu sync.Mutex
+
+	loopMu        sync.Mutex
+	probeCtx      context.Context
+	probeCancel   context.CancelFunc
+	ticker        *time.Ticker
+	pauseCallback *list.Element[pause.Callback]
+	loopRunning   atomic.Bool
+	closed        bool
+	probeWG       sync.WaitGroup
+	closeOnce     sync.Once
 }
 
 var (
-	_ adapter.Outbound  = (*loadBalanceOutbound)(nil)
-	_ adapter.Lifecycle = (*loadBalanceOutbound)(nil)
-	_ adapter.Referrer  = (*loadBalanceOutbound)(nil)
+	_ adapter.Outbound                = (*loadBalanceOutbound)(nil)
+	_ adapter.Lifecycle               = (*loadBalanceOutbound)(nil)
+	_ adapter.Referrer                = (*loadBalanceOutbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*loadBalanceOutbound)(nil)
 )
 
 func newLoadBalanceOutbound(
@@ -129,10 +219,16 @@ func newLoadBalanceOutbound(
 
 	strategy := strings.ToLower(strings.TrimSpace(options.Strategy))
 	switch strategy {
-	case "", lbStrategyRandom:
+	case "", lbStrategyRoundRobin, "round-robin", "rr":
+		if strategy == "" {
+			strategy = lbStrategyRandom
+		} else {
+			strategy = lbStrategyRoundRobin
+		}
+	case lbStrategyRandom:
 		strategy = lbStrategyRandom
-	case lbStrategyRoundRobin, "round-robin", "rr":
-		strategy = lbStrategyRoundRobin
+	case lbStrategyDomainHash, "domain-hash", "hash":
+		strategy = lbStrategyDomainHash
 	default:
 		return nil, E.New("unsupported load-balance strategy: ", options.Strategy)
 	}
@@ -142,6 +238,24 @@ func newLoadBalanceOutbound(
 		interval = 0
 	} else if interval > 0 && interval < minLBInterval {
 		interval = minLBInterval
+	}
+
+	idleTimeout := options.IdleTimeout.Build()
+	if idleTimeout <= 0 {
+		idleTimeout = defaultLBIdleTimeout
+	}
+	if interval > 0 && idleTimeout < interval {
+		idleTimeout = interval
+	}
+
+	tolerance := options.Tolerance
+	if tolerance == 0 {
+		tolerance = defaultLBToleranceMs
+	}
+
+	maxNodes := options.MaxNodes
+	if maxNodes < 0 {
+		maxNodes = 0
 	}
 
 	connectTimeout := options.ConnectTimeout.Build()
@@ -169,19 +283,32 @@ func newLoadBalanceOutbound(
 		probeURL = defaultLBProbeURL
 	}
 
+	var affinity []string
+	for _, raw := range options.AffinityDomains {
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if clean != "" {
+			affinity = append(affinity, clean)
+		}
+	}
+
 	return &loadBalanceOutbound{
 		Adapter:         outbound.NewAdapter(typeLoadBalance, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
 		ctx:             ctx,
 		outboundManager: service.FromContext[adapter.OutboundManager](ctx),
 		history:         service.PtrFromContext[urltest.HistoryStorage](ctx),
+		pauseManager:    service.FromContext[pause.Manager](ctx),
 		logger:          logger,
 		tags:            slices.Clone(options.Outbounds),
 		strategy:        strategy,
 		probeURL:        probeURL,
 		interval:        interval,
+		idleTimeout:     idleTimeout,
+		tolerance:       tolerance,
+		maxNodes:        maxNodes,
 		connectTimeout:  connectTimeout,
 		failureCooldown: failureCooldown,
 		maxRetries:      maxRetries,
+		affinityDomains: affinity,
 	}, nil
 }
 
@@ -198,17 +325,30 @@ func (lb *loadBalanceOutbound) Start(stage adapter.StartStage, scope *adapter.Sc
 				return E.New("load-balance outbound ", i, " not found: ", memberTag)
 			}
 			members = append(members, &lbMember{
+				index:  i,
 				tag:    memberTag,
 				detour: detour,
 			})
 		}
 		lb.members = members
+		lb.rebuildActivePool()
 	case adapter.StartStateStarted:
+		lb.started.Store(true)
+		lb.lastActive.Store(time.Now().UnixNano())
 		if lb.interval > 0 && lb.probeURL != "" {
-			probeCtx, cancel := context.WithCancel(lb.ctx)
-			lb.probeCancel = cancel
-			lb.probeWG.Add(1)
-			go lb.probeLoop(probeCtx)
+			lb.loopMu.Lock()
+			if !lb.closed {
+				probeCtx, cancel := context.WithCancel(lb.ctx)
+				lb.probeCtx = probeCtx
+				lb.probeCancel = cancel
+				lb.probeWG.Add(1)
+				go func() {
+					defer lb.probeWG.Done()
+					lb.probeAllMembers(probeCtx)
+				}()
+			}
+			lb.loopMu.Unlock()
+			lb.Touch()
 		}
 		if scope != nil {
 			scope.Add(lb.Close)
@@ -217,29 +357,122 @@ func (lb *loadBalanceOutbound) Start(stage adapter.StartStage, scope *adapter.Sc
 	return nil
 }
 
+func (lb *loadBalanceOutbound) Touch() {
+	if !lb.started.Load() || lb.interval <= 0 || lb.probeURL == "" {
+		return
+	}
+	lb.lastActive.Store(time.Now().UnixNano())
+	if lb.loopRunning.Load() {
+		return
+	}
+	lb.loopMu.Lock()
+	defer lb.loopMu.Unlock()
+	if lb.closed || lb.ticker != nil {
+		return
+	}
+	if lb.probeCtx == nil {
+		probeCtx, cancel := context.WithCancel(lb.ctx)
+		lb.probeCtx = probeCtx
+		lb.probeCancel = cancel
+	}
+	ticker := time.NewTicker(lb.interval)
+	lb.ticker = ticker
+	if lb.pauseManager != nil {
+		lb.pauseCallback = pause.RegisterTicker(lb.pauseManager, ticker, lb.interval, nil)
+	}
+	lb.loopRunning.Store(true)
+	probeCtx := lb.probeCtx
+	lb.probeWG.Add(1)
+	go lb.probeLoop(probeCtx, ticker)
+}
+
 func (lb *loadBalanceOutbound) Close() error {
 	lb.closeOnce.Do(func() {
+		lb.loopMu.Lock()
+		lb.closed = true
+		if lb.ticker != nil {
+			lb.ticker.Stop()
+			lb.ticker = nil
+		}
+		if lb.pauseManager != nil && lb.pauseCallback != nil {
+			lb.pauseManager.UnregisterCallback(lb.pauseCallback)
+			lb.pauseCallback = nil
+		}
+		lb.loopRunning.Store(false)
 		if lb.probeCancel != nil {
 			lb.probeCancel()
 		}
+		lb.loopMu.Unlock()
 		lb.probeWG.Wait()
 	})
 	return nil
 }
 
 func (lb *loadBalanceOutbound) References() []string {
+	if pool := lb.activePool.Load(); pool != nil && len(pool.refTags) > 0 {
+		return slices.Clone(pool.refTags)
+	}
+	if lb.maxNodes > 0 && lb.maxNodes < len(lb.tags) {
+		return slices.Clone(lb.tags[:lb.maxNodes])
+	}
 	return slices.Clone(lb.tags)
 }
 
-func (lb *loadBalanceOutbound) probeLoop(ctx context.Context) {
+func (lb *loadBalanceOutbound) InterfaceUpdated(ctx context.Context) {
+	if !lb.started.Load() {
+		return
+	}
+	if lb.pauseManager != nil && (lb.pauseManager.IsDevicePaused() || lb.pauseManager.IsNetworkPaused()) {
+		return
+	}
+	for _, m := range lb.members {
+		m.resetPassiveCooldown()
+	}
+	lb.rebuildActivePool()
+	if lb.interval <= 0 || lb.probeURL == "" {
+		return
+	}
+	lb.loopMu.Lock()
+	if lb.closed || lb.probeCtx == nil {
+		lb.loopMu.Unlock()
+		return
+	}
+	probeCtx := lb.probeCtx
+	lb.probeWG.Add(1)
+	lb.loopMu.Unlock()
+	go func() {
+		defer lb.probeWG.Done()
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		lb.probeAllMembers(probeCtx)
+	}()
+}
+
+func (lb *loadBalanceOutbound) probeLoop(ctx context.Context, ticker *time.Ticker) {
 	defer lb.probeWG.Done()
-	ticker := time.NewTicker(lb.interval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			last := time.Unix(0, lb.lastActive.Load())
+			if lb.idleTimeout > 0 && time.Since(last) > lb.idleTimeout {
+				lb.loopMu.Lock()
+				if lb.ticker == ticker {
+					ticker.Stop()
+					lb.ticker = nil
+					if lb.pauseManager != nil && lb.pauseCallback != nil {
+						lb.pauseManager.UnregisterCallback(lb.pauseCallback)
+						lb.pauseCallback = nil
+					}
+					lb.loopRunning.Store(false)
+					lb.loopMu.Unlock()
+					return
+				}
+				lb.loopMu.Unlock()
+				return
+			}
 			lb.probeAllMembers(ctx)
 		}
 	}
@@ -249,6 +482,11 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 	if len(lb.members) == 0 {
 		return
 	}
+	if !lb.probeMu.TryLock() {
+		return
+	}
+	defer lb.probeMu.Unlock()
+
 	probeTimeout := lb.connectTimeout + 2*time.Second
 	if probeTimeout < 4*time.Second {
 		probeTimeout = 4 * time.Second
@@ -256,49 +494,191 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 	if probeTimeout > 15*time.Second {
 		probeTimeout = 15 * time.Second
 	}
+
+	workers := lbProbeWorkers
+	if len(lb.members) < workers {
+		workers = len(lb.members)
+	}
+	jobs := make(chan *lbMember, len(lb.members))
+	for _, m := range lb.members {
+		jobs <- m
+	}
+	close(jobs)
+
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-	for _, member := range lb.members {
-		if ctx.Err() != nil {
-			break
-		}
-		m := member
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			target := resolveLBDialTarget(m.detour, N.NetworkTCP)
-			if target == nil {
-				return
-			}
-			pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-			delay, err := urltest.URLTest(pCtx, lb.probeURL, target)
-			cancel()
-			if ctx.Err() != nil {
-				return
-			}
-			if err != nil {
-				m.markUnhealthy(lb.failureCooldown)
-				if lb.history != nil {
-					lb.history.DeleteURLTestHistory(m.tag)
+			for m := range jobs {
+				if ctx.Err() != nil {
+					return
 				}
-				return
-			}
-			m.markHealthy()
-			if lb.history != nil {
-				lb.history.StoreURLTestHistory(m.tag, &adapter.URLTestHistory{
-					Time:  time.Now(),
-					Delay: delay,
-				})
+				target := resolveLBDialTarget(m.detour, N.NetworkTCP)
+				if target == nil {
+					m.markProbeFailure()
+					continue
+				}
+				delay, err := runBoundedURLTest(ctx, probeTimeout, lb.probeURL, target)
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					m.markProbeFailure()
+					if lb.history != nil {
+						lb.history.DeleteURLTestHistory(m.tag)
+					}
+					continue
+				}
+				m.markProbeSuccess(delay)
+				if lb.history != nil {
+					lb.history.StoreURLTestHistory(m.tag, &adapter.URLTestHistory{
+						Time:  time.Now(),
+						Delay: delay,
+					})
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		return
+	}
+	lb.rebuildActivePool()
+	if lb.history != nil {
+		lb.history.NotifyUpdated()
+	}
+}
+
+type urlTestResult struct {
+	delay uint16
+	err   error
+}
+
+// runBoundedURLTest isolates urltest.URLTest so a transport that ignores context cancellation
+// can never block loadBalanceOutbound.Close() past FatalStopTimeout.
+func runBoundedURLTest(ctx context.Context, timeout time.Duration, link string, target adapter.Outbound) (uint16, error) {
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	done := make(chan urlTestResult, 1)
+	go func() {
+		delay, err := urltest.URLTest(pCtx, link, target)
+		done <- urlTestResult{delay: delay, err: err}
+	}()
+	select {
+	case res := <-done:
+		return res.delay, res.err
+	case <-pCtx.Done():
+		return 0, pCtx.Err()
+	}
+}
+
+func (lb *loadBalanceOutbound) rebuildActivePool() *lbActivePool {
+	if len(lb.members) == 0 {
+		empty := &lbActivePool{}
+		lb.activePool.Store(empty)
+		return empty
+	}
+	prev := lb.activePool.Load()
+	var prevActive map[string]struct{}
+	if prev != nil {
+		prevActive = prev.activeSet
+	}
+
+	measured := make([]*lbMember, 0, len(lb.members))
+	untested := make([]*lbMember, 0, len(lb.members))
+	failed := make([]*lbMember, 0)
+
+	for _, m := range lb.members {
+		if m.probeFailed.Load() {
+			failed = append(failed, m)
+			continue
+		}
+		d := m.delayMs.Load()
+		if d > 0 && d < math.MaxUint32 {
+			measured = append(measured, m)
+		} else {
+			untested = append(untested, m)
+		}
+	}
+
+	tol := uint32(lb.tolerance)
+	effectiveDelay := func(m *lbMember) uint32 {
+		d := m.delayMs.Load()
+		if prevActive != nil {
+			if _, ok := prevActive[m.tag]; ok {
+				if d > tol {
+					return d - tol
+				}
+				return 1
+			}
+		}
+		return d
+	}
+
+	sort.SliceStable(measured, func(i, j int) bool {
+		di := effectiveDelay(measured[i])
+		dj := effectiveDelay(measured[j])
+		if di != dj {
+			return di < dj
+		}
+		ri := measured[i].delayMs.Load()
+		rj := measured[j].delayMs.Load()
+		if ri != rj {
+			return ri < rj
+		}
+		return measured[i].index < measured[j].index
+	})
+
+	ordered := make([]*lbMember, 0, len(lb.members))
+	ordered = append(ordered, measured...)
+	ordered = append(ordered, untested...)
+	if len(ordered) == 0 {
+		// All members probe-failed: keep them as last-resort pool so traffic can still recover.
+		ordered = append(ordered, failed...)
+	}
+
+	splitNet := func(network string) (active []*lbMember, reserve []*lbMember) {
+		netMembers := make([]*lbMember, 0, len(ordered))
+		for _, m := range ordered {
+			if common.Contains(m.detour.Network(), network) {
+				netMembers = append(netMembers, m)
+			}
+		}
+		if lb.maxNodes > 0 && lb.maxNodes < len(netMembers) {
+			return netMembers[:lb.maxNodes], netMembers[lb.maxNodes:]
+		}
+		return netMembers, nil
+	}
+
+	tcpActive, tcpReserve := splitNet(N.NetworkTCP)
+	udpActive, udpReserve := splitNet(N.NetworkUDP)
+
+	activeSet := make(map[string]struct{}, len(tcpActive)+len(udpActive))
+	refTags := make([]string, 0, len(tcpActive)+len(udpActive))
+	for _, m := range tcpActive {
+		if _, exists := activeSet[m.tag]; !exists {
+			activeSet[m.tag] = struct{}{}
+			refTags = append(refTags, m.tag)
+		}
+	}
+	for _, m := range udpActive {
+		if _, exists := activeSet[m.tag]; !exists {
+			activeSet[m.tag] = struct{}{}
+			refTags = append(refTags, m.tag)
+		}
+	}
+
+	pool := &lbActivePool{
+		tcp:        tcpActive,
+		reserveTCP: tcpReserve,
+		udp:        udpActive,
+		reserveUDP: udpReserve,
+		activeSet:  activeSet,
+		refTags:    refTags,
+	}
+	lb.activePool.Store(pool)
+	return pool
 }
 
 func resolveLBDialTarget(ob adapter.Outbound, network string) adapter.Outbound {
@@ -317,70 +697,314 @@ func resolveLBDialTarget(ob adapter.Outbound, network string) adapter.Outbound {
 	return curr
 }
 
-func (lb *loadBalanceOutbound) pickCandidates(network string) []*lbMember {
-	now := time.Now().UnixNano()
-	healthy := make([]*lbMember, 0, len(lb.members))
-	cooled := make([]*lbMember, 0, len(lb.members))
-	for _, m := range lb.members {
-		if !common.Contains(m.detour.Network(), network) {
-			continue
+func (lb *loadBalanceOutbound) matchesAffinity(domain string) bool {
+	if domain == "" || len(lb.affinityDomains) == 0 {
+		return false
+	}
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if d == "" {
+		return false
+	}
+	for _, suffix := range lb.affinityDomains {
+		if d == suffix || (len(d) > len(suffix) && d[len(d)-len(suffix)-1] == '.' && strings.HasSuffix(d, suffix)) {
+			return true
 		}
-		if m.isHealthy(now) {
+	}
+	return false
+}
+
+func extractDomainFromContext(ctx context.Context, destination M.Socksaddr) string {
+	if destination.IsFqdn() && destination.Fqdn != "" {
+		return destination.Fqdn
+	}
+	if ctx != nil {
+		if meta := adapter.ContextFrom(ctx); meta != nil && meta.Domain != "" {
+			return meta.Domain
+		}
+	}
+	return ""
+}
+
+// commonSecondLevelTLDs covers widely used two-label public suffixes so eTLD+1 grouping
+// keeps sites like bbc.co.uk or yahoo.co.jp pinned to a single Rendezvous bucket.
+var commonSecondLevelTLDs = map[string]struct{}{
+	"co.uk": {}, "org.uk": {}, "ac.uk": {}, "gov.uk": {},
+	"com.cn": {}, "net.cn": {}, "org.cn": {}, "gov.cn": {}, "edu.cn": {},
+	"com.hk": {}, "org.hk": {}, "edu.hk": {}, "gov.hk": {},
+	"com.tw": {}, "org.tw": {}, "edu.tw": {}, "gov.tw": {}, "idv.tw": {},
+	"co.jp": {}, "ne.jp": {}, "or.jp": {}, "ac.jp": {}, "go.jp": {},
+	"co.kr": {}, "or.kr": {}, "go.kr": {},
+	"com.au": {}, "net.au": {}, "org.au": {}, "edu.au": {}, "gov.au": {},
+	"com.sg": {}, "org.sg": {}, "edu.sg": {}, "gov.sg": {},
+	"com.my": {}, "com.br": {}, "com.mx": {}, "com.tr": {}, "co.in": {},
+	"co.nz": {}, "co.za": {}, "co.id": {}, "com.vn": {}, "com.ua": {},
+}
+
+func extractLBHashKey(domain string, destination M.Socksaddr) string {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if d != "" {
+		if ip, err := netip.ParseAddr(d); err == nil {
+			return ip.Unmap().String()
+		}
+		parts := strings.Split(d, ".")
+		n := len(parts)
+		if n <= 2 {
+			return d
+		}
+		lastTwo := parts[n-2] + "." + parts[n-1]
+		if _, isTwoLevel := commonSecondLevelTLDs[lastTwo]; isTwoLevel && n >= 3 {
+			return parts[n-3] + "." + lastTwo
+		}
+		return lastTwo
+	}
+	if destination.Addr.IsValid() {
+		return destination.Addr.Unmap().String()
+	}
+	return destination.AddrString()
+}
+
+func fnv1a64Rendezvous(key, tag string) uint64 {
+	const (
+		offset64 uint64 = 14695981039346656037
+		prime64  uint64 = 1099511628211
+	)
+	h := offset64
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
+	h ^= 0xff
+	h *= prime64
+	for i := 0; i < len(tag); i++ {
+		h ^= uint64(tag[i])
+		h *= prime64
+	}
+	// Final avalanche mix (SplitMix64) so closely named tags ("node-1", "node-2") distribute uniformly.
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
+}
+
+func appendOrderedCandidates(
+	dst []*lbMember,
+	items []*lbMember,
+	limit int,
+	strategy string,
+	rrStart *uint64,
+	rrInit *bool,
+	rrCounter *atomic.Uint64,
+	hashKey string,
+	preferFastest bool,
+) []*lbMember {
+	need := limit - len(dst)
+	n := len(items)
+	if need <= 0 || n == 0 {
+		return dst
+	}
+	if need > n {
+		need = n
+	}
+
+	if preferFastest || n == 1 {
+		return append(dst, items[:need]...)
+	}
+
+	switch strategy {
+	case lbStrategyRoundRobin:
+		// Increment rrCounter at most once per dial across all buckets (prevents +2 starvation).
+		// Keep rrStart unsigned to avoid negative modulo panic on 32-bit targets after 2^31 dials.
+		if !*rrInit {
+			*rrStart = rrCounter.Add(1) - 1
+			*rrInit = true
+		}
+		start := int(*rrStart % uint64(n))
+		for i := range need {
+			dst = append(dst, items[(start+i)%n])
+		}
+		return dst
+
+	case lbStrategyDomainHash:
+		// Top-K Rendezvous (HRW) selection with zero heap allocation.
+		type scored struct {
+			m     *lbMember
+			score uint64
+		}
+		var top [8]scored
+		topLen := 0
+		for _, m := range items {
+			sc := fnv1a64Rendezvous(hashKey, m.tag)
+			if topLen < need {
+				pos := topLen
+				for pos > 0 && sc > top[pos-1].score {
+					top[pos] = top[pos-1]
+					pos--
+				}
+				top[pos] = scored{m: m, score: sc}
+				topLen++
+			} else if sc > top[need-1].score {
+				pos := need - 1
+				for pos > 0 && sc > top[pos-1].score {
+					top[pos] = top[pos-1]
+					pos--
+				}
+				top[pos] = scored{m: m, score: sc}
+			}
+		}
+		for i := range topLen {
+			dst = append(dst, top[i].m)
+		}
+		return dst
+
+	default: // lbStrategyRandom: partial Fisher-Yates for only `need` elements
+		var idxBuf [32]int
+		var indices []int
+		if n <= len(idxBuf) {
+			indices = idxBuf[:n]
+		} else {
+			indices = make([]int, n)
+		}
+		for i := range n {
+			indices[i] = i
+		}
+		for i := range need {
+			j := i + rand.IntN(n-i)
+			indices[i], indices[j] = indices[j], indices[i]
+			dst = append(dst, items[indices[i]])
+		}
+		return dst
+	}
+}
+
+func (lb *loadBalanceOutbound) pickCandidates(
+	ctx context.Context,
+	network string,
+	destination M.Socksaddr,
+	buf *[8]*lbMember,
+) []*lbMember {
+	pool := lb.activePool.Load()
+	if pool == nil {
+		pool = lb.rebuildActivePool()
+	}
+	var primary, reserve []*lbMember
+	if network == N.NetworkUDP {
+		primary = pool.udp
+		reserve = pool.reserveUDP
+	} else {
+		primary = pool.tcp
+		reserve = pool.reserveTCP
+	}
+	if len(primary) == 0 && len(reserve) == 0 {
+		return nil
+	}
+
+	limit := 1 + lb.maxRetries
+	if limit > len(buf) {
+		limit = len(buf)
+	}
+
+	isDNS := false
+	if ctx != nil {
+		if dnsTag, ok := adapter.DNSTransportTagFromContext(ctx); ok && dnsTag != "" {
+			isDNS = true
+		}
+	}
+	domain := extractDomainFromContext(ctx, destination)
+	preferFastest := isDNS || lb.matchesAffinity(domain)
+	var hashKey string
+	if !preferFastest && lb.strategy == lbStrategyDomainHash {
+		hashKey = extractLBHashKey(domain, destination)
+	}
+
+	now := time.Now().UnixNano()
+	var healthyBuf [32]*lbMember
+	var cooledBuf [32]*lbMember
+	healthy := healthyBuf[:0]
+	cooled := cooledBuf[:0]
+	for _, m := range primary {
+		if m.isPassivelyHealthy(now) {
 			healthy = append(healthy, m)
 		} else {
 			cooled = append(cooled, m)
 		}
 	}
 
-	orderSlice := func(items []*lbMember) []*lbMember {
-		n := len(items)
-		if n <= 1 {
-			return items
-		}
-		ordered := make([]*lbMember, n)
-		if lb.strategy == lbStrategyRoundRobin {
-			start := int((lb.rrCounter.Add(1) - 1) % uint64(n))
-			for i := range n {
-				ordered[i] = items[(start+i)%n]
+	var resHealthyBuf [32]*lbMember
+	resHealthy := resHealthyBuf[:0]
+	if len(reserve) > 0 {
+		for _, m := range reserve {
+			if m.isPassivelyHealthy(now) {
+				resHealthy = append(resHealthy, m)
 			}
-			return ordered
 		}
-		copy(ordered, items)
-		rand.Shuffle(n, func(i, j int) {
-			ordered[i], ordered[j] = ordered[j], ordered[i]
-		})
-		return ordered
 	}
 
-	if len(healthy) > 0 {
-		out := orderSlice(healthy)
-		if len(cooled) > 0 {
-			out = append(out, orderSlice(cooled)...)
+	// Instant Top-N slot backfill: if primary members are in passive cooldown, promote the fastest
+	// healthy reserve nodes into the active pool immediately (up to maxNodes) so LB concurrency
+	// stays full without waiting for the next periodic probe tick.
+	if lb.maxNodes > 0 && len(healthy) < lb.maxNodes && len(resHealthy) > 0 {
+		need := lb.maxNodes - len(healthy)
+		if need > len(resHealthy) {
+			need = len(resHealthy)
 		}
-		return out
+		healthy = append(healthy, resHealthy[:need]...)
+		resHealthy = resHealthy[need:]
 	}
-	return orderSlice(cooled)
+
+	out := buf[:0]
+	var rrStart uint64
+	var rrInit bool
+	out = appendOrderedCandidates(out, healthy, limit, lb.strategy, &rrStart, &rrInit, &lb.rrCounter, hashKey, preferFastest)
+
+	if len(out) < limit && len(resHealthy) > 0 {
+		// Spillover retries to remaining reserve fastest-healthy nodes before touching cooled primary nodes.
+		out = appendOrderedCandidates(out, resHealthy, limit, lb.strategy, &rrStart, &rrInit, &lb.rrCounter, hashKey, true)
+	}
+
+	if len(out) < limit && len(cooled) > 0 {
+		out = appendOrderedCandidates(out, cooled, limit, lb.strategy, &rrStart, &rrInit, &lb.rrCounter, hashKey, true)
+	}
+	return out
+}
+
+func isSyncConnectOutbound(ob adapter.Outbound) bool {
+	if ob == nil {
+		return false
+	}
+	t := ob.Type()
+	return t == C.TypeSOCKS || t == C.TypeHTTP
+}
+
+// isRemoteTargetRejection returns true when a SOCKS5 proxy itself responded cleanly with a
+// destination-level rejection (0x02 ruleset / 0x05 connection refused). The connection may still
+// retry another candidate, but the healthy proxy node must not be placed into passive cooldown.
+func isRemoteTargetRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "socks5: request rejected, code=2") ||
+		strings.Contains(msg, "socks5: request rejected, code=5")
 }
 
 func (lb *loadBalanceOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	candidates := lb.pickCandidates(network)
+	lb.Touch()
+	var candBuf [8]*lbMember
+	candidates := lb.pickCandidates(ctx, network, destination, &candBuf)
 	if len(candidates) == 0 {
 		return nil, E.New("load-balance[", lb.Tag(), "]: no member supports ", network)
 	}
-	maxAttempts := 1 + lb.maxRetries
-	if maxAttempts > len(candidates) {
-		maxAttempts = len(candidates)
-	}
 
 	var lastErr error
-	for attempt := range maxAttempts {
+	for attempt, member := range candidates {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		member := candidates[attempt]
 		target := resolveLBDialTarget(member.detour, network)
 		if target == nil {
-			member.markUnhealthy(lb.failureCooldown)
+			member.markDialFailure(lb.failureCooldown, false)
 			lastErr = E.New("member ", member.tag, " unavailable for ", network)
 			continue
 		}
@@ -397,40 +1021,39 @@ func (lb *loadBalanceOutbound) DialContext(ctx context.Context, network string, 
 			cancel()
 		}
 		if err == nil {
-			member.markHealthy()
+			member.markDialSuccess()
 			return conn, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		member.markUnhealthy(lb.failureCooldown)
+		if !isRemoteTargetRejection(err) {
+			member.markDialFailure(lb.failureCooldown, isSyncConnectOutbound(target))
+		}
 		lastErr = E.Cause(err, "outbound/", target.Type(), "[", member.tag, "]")
-		if lb.logger != nil && attempt+1 < maxAttempts {
+		if lb.logger != nil && attempt+1 < len(candidates) {
 			lb.logger.WarnContext(ctx, "outbound/load-balance[", lb.Tag(), "] ", member.tag, " failed (", err, "), retrying ", candidates[attempt+1].tag)
 		}
 	}
-	return nil, E.Cause(lastErr, "outbound/load-balance[", lb.Tag(), "] all ", maxAttempts, " attempts failed")
+	return nil, E.Cause(lastErr, "outbound/load-balance[", lb.Tag(), "] all ", len(candidates), " attempts failed")
 }
 
 func (lb *loadBalanceOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	candidates := lb.pickCandidates(N.NetworkUDP)
+	lb.Touch()
+	var candBuf [8]*lbMember
+	candidates := lb.pickCandidates(ctx, N.NetworkUDP, destination, &candBuf)
 	if len(candidates) == 0 {
 		return nil, E.New("load-balance[", lb.Tag(), "]: no member supports udp")
 	}
-	maxAttempts := 1 + lb.maxRetries
-	if maxAttempts > len(candidates) {
-		maxAttempts = len(candidates)
-	}
 
 	var lastErr error
-	for attempt := range maxAttempts {
+	for attempt, member := range candidates {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		member := candidates[attempt]
 		target := resolveLBDialTarget(member.detour, N.NetworkUDP)
 		if target == nil {
-			member.markUnhealthy(lb.failureCooldown)
+			member.markDialFailure(lb.failureCooldown, false)
 			lastErr = E.New("member ", member.tag, " unavailable for udp")
 			continue
 		}
@@ -447,17 +1070,18 @@ func (lb *loadBalanceOutbound) ListenPacket(ctx context.Context, destination M.S
 			cancel()
 		}
 		if err == nil {
-			member.markHealthy()
+			// Intentionally do NOT clear probeFailed or passive TCP cooldown here:
+			// stateless UDP outbounds (e.g. Shadowsocks) return err == nil locally even when dead.
 			return pc, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		member.markUnhealthy(lb.failureCooldown)
+		member.markDialFailure(lb.failureCooldown, isSyncConnectOutbound(target))
 		lastErr = E.Cause(err, "outbound/", target.Type(), "[", member.tag, "]")
-		if lb.logger != nil && attempt+1 < maxAttempts {
+		if lb.logger != nil && attempt+1 < len(candidates) {
 			lb.logger.WarnContext(ctx, "outbound/load-balance[", lb.Tag(), "] ", member.tag, " udp failed (", err, "), retrying ", candidates[attempt+1].tag)
 		}
 	}
-	return nil, E.Cause(lastErr, "outbound/load-balance[", lb.Tag(), "] all ", maxAttempts, " udp attempts failed")
+	return nil, E.Cause(lastErr, "outbound/load-balance[", lb.Tag(), "] all ", len(candidates), " udp attempts failed")
 }

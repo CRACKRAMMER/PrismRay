@@ -21,6 +21,7 @@ concurrency:
 jobs:
   publish-cask:
     name: Update CRACKRAMMER/homebrew-tap Casks
+    if: github.event_name != 'release' || github.event.release.prerelease == false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -75,15 +76,17 @@ jobs:
       - name: Update Casks/prismray.rb and Casks/prismray-lite.rb in tap repository
         if: steps.config.outputs.enabled == 'true' && steps.release.outputs.has_macos_dmg == 'true'
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
           TAP_REPO: ${{ steps.config.outputs.tap_repo }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" homebrew-tap
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' clone --depth 1 "https://github.com/${TAP_REPO}.git" homebrew-tap
           python3 scripts/update_homebrew_cask.py \
             --tap-dir homebrew-tap \
             --version "$RELEASE_TAG" \
             --repo "${GITHUB_REPOSITORY}" \
+            --tap-repo "$TAP_REPO" \
             --checksums release-meta/SHA256SUMS.txt
           cd homebrew-tap
           if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -97,4 +100,4 @@ jobs:
             exit 0
           fi
           git commit -m "chore(prismray): bump casks to ${RELEASE_TAG}"
-          git push origin HEAD:main
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' push origin HEAD:main

@@ -92,6 +92,15 @@ internal object AndroidBackendLauncher {
                     Log.e(TAG, "PrismRayCoreNative.startCore returned empty IPC response")
                     return false
                 }
+                try {
+                    val parsed = org.json.JSONObject(ipcJson)
+                    val errMsg = parsed.optString("error", "").trim()
+                    if (errMsg.isNotEmpty() && parsed.optString("url", "").isBlank()) {
+                        Log.e(TAG, "PrismRayCoreNative.startCore failed: $errMsg")
+                        return false
+                    }
+                } catch (_: Throwable) {
+                }
                 RuntimeIpc.invalidateEndpointCache()
                 Log.i(TAG, "Started in-process Rust PrismRay core in ${dataDir.absolutePath}")
             } catch (err: Throwable) {

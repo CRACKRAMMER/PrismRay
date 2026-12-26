@@ -65,6 +65,7 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     (px - proj_x).hypot(py - proj_y)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_ray(
     buf: &mut [u8],
     size: usize,
@@ -109,14 +110,9 @@ pub fn render_tray_icon(state: TrayVisualState) -> (Vec<u8>, u32, u32) {
     const SIZE: usize = 64;
     let mut buf = vec![0u8; SIZE * SIZE * 4];
 
+    type TrayPalette = ([u8; 3], [u8; 3], [u8; 3], [u8; 3], [u8; 3]);
     // Palette per connection/tunnel state
-    let (top_rgb, bot_rgb, ray1_rgb, ray2_rgb, ray3_rgb): (
-        [u8; 3],
-        [u8; 3],
-        [u8; 3],
-        [u8; 3],
-        [u8; 3],
-    ) = match state {
+    let (top_rgb, bot_rgb, ray1_rgb, ray2_rgb, ray3_rgb): TrayPalette = match state {
         TrayVisualState::Idle => (
             [148, 163, 184],
             [100, 116, 139],

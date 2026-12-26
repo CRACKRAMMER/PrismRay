@@ -9,8 +9,9 @@ key = os.environ.get('UPDATER_PUBLIC_KEY', '').strip()
 endpoint = os.environ.get('UPDATER_ENDPOINT', '').strip()
 config = {}
 if key or endpoint:
-    if not key or urlparse(endpoint).scheme != 'https':
-        raise SystemExit('Set both UPDATER_PUBLIC_KEY and an HTTPS UPDATER_ENDPOINT')
+    parsed_endpoint = urlparse(endpoint)
+    if not key or parsed_endpoint.scheme != 'https' or not parsed_endpoint.netloc:
+        raise SystemExit('Set both UPDATER_PUBLIC_KEY and an HTTPS UPDATER_ENDPOINT with a valid host')
     if not os.environ.get('TAURI_SIGNING_PRIVATE_KEY'):
         raise SystemExit('Signing key is required when generating updater artifacts')
     config = {'bundle': {'createUpdaterArtifacts': True}, 'plugins': {'updater': {'pubkey': key, 'endpoints': [endpoint]}}}

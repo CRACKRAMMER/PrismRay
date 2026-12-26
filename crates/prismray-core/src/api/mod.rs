@@ -218,7 +218,11 @@ pub struct ApiServer {
     pub(crate) core_mu: AsyncMutex<()>,
     pub(crate) outage_eval_mu: AsyncMutex<()>,
     pub(crate) rule_set_sync_mu: AsyncMutex<()>,
+    pub(crate) sub_sync_mu: AsyncMutex<()>,
     pub(crate) ks_mu: StdRwLock<KillSwitchState>,
+    pub(crate) routing_cache_mu: StdRwLock<Option<(u64, String, crate::ruleset::RoutingProfile)>>,
+    pub(crate) migrated_remote_dns_once: AtomicBool,
+    pub(crate) migrated_android_power_once: AtomicBool,
     pub(crate) fail_mu: StdMutex<FailState>,
     pub(crate) bio_mu: StdMutex<BioState>,
     pub(crate) android_vpn_mu: StdMutex<AndroidVpnState>,
@@ -342,7 +346,11 @@ impl ApiServer {
             core_mu: AsyncMutex::new(()),
             outage_eval_mu: AsyncMutex::new(()),
             rule_set_sync_mu: AsyncMutex::new(()),
+            sub_sync_mu: AsyncMutex::new(()),
             ks_mu: StdRwLock::new(KillSwitchState::default()),
+            routing_cache_mu: StdRwLock::new(None),
+            migrated_remote_dns_once: AtomicBool::new(false),
+            migrated_android_power_once: AtomicBool::new(false),
             fail_mu: StdMutex::new(FailState::default()),
             bio_mu: StdMutex::new(bio_state),
             android_vpn_mu: StdMutex::new(AndroidVpnState::default()),
@@ -527,7 +535,13 @@ impl ApiServer {
         if trimmed.is_empty() {
             return true;
         }
-        self.allowed_origins_list().iter().any(|o| o == trimmed)
+        let g = self.cfg_mu.read().unwrap();
+        g.config
+            .server
+            .allowed_origins
+            .iter()
+            .chain(g.runtime_origins.iter())
+            .any(|o| o.trim().trim_end_matches('/') == trimmed)
     }
 
     pub fn origin_allowed(&self, headers: &axum::http::HeaderMap) -> bool {

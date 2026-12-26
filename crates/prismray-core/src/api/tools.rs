@@ -519,20 +519,40 @@ pub fn resolve_effective_multi_nic_routing(
     res
 }
 
+fn redact_header_map_value(v: Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, val)| (k, redact_header_map_value(val)))
+                .collect(),
+        ),
+        Value::Array(arr) => Value::Array(arr.into_iter().map(redact_header_map_value).collect()),
+        Value::String(s) if !s.trim().is_empty() => Value::String("***REDACTED***".into()),
+        other => other,
+    }
+}
+
 pub fn redact_compiled_json_value(v: Value) -> Value {
     match v {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, val) in map {
                 let low = k.to_ascii_lowercase();
+                if matches!(low.as_str(), "ws_headers" | "extra_headers") {
+                    out.insert(k, redact_header_map_value(val));
+                    continue;
+                }
                 let is_secret = matches!(
                     low.as_str(),
                     "password"
+                        | "username"
                         | "uuid"
                         | "private_key"
                         | "auth_key"
                         | "secret"
                         | "token"
+                        | "key"
+                        | "psk"
                         | "pre_shared_key"
                         | "obfs_password"
                         | "short_id"
@@ -545,6 +565,15 @@ pub fn redact_compiled_json_value(v: Value) -> Value {
                         | "x-auth-token"
                         | "api-key"
                 );
+                if low == "encryption" {
+                    if let Value::String(ref s) = val {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                            out.insert(k, Value::String("***REDACTED***".into()));
+                            continue;
+                        }
+                    }
+                }
                 if is_secret {
                     match &val {
                         Value::String(s) if !s.trim().is_empty() => {
@@ -585,7 +614,10 @@ fn sanitize_settings_for_response(cfg: Option<AppConfig>) -> AppConfig {
 }
 
 pub async fn handle_network_interfaces() -> Json<Value> {
-    let (out, primary_default, phys_count) = inspect_network_interfaces();
+    let (out, primary_default, phys_count) =
+        tokio::task::spawn_blocking(inspect_network_interfaces)
+            .await
+            .unwrap_or_default();
     Json(json!({
         "interfaces": out,
         "primary_default_interface": primary_default,
@@ -618,6 +650,7 @@ pub async fn handle_put_settings(
     State(s): State<Arc<ApiServer>>,
     Json(mut cfg): Json<AppConfig>,
 ) -> Result<Json<Value>, ApiError> {
+    let _op = s.op_mu.lock().await;
     let live_cfg = s.config_snapshot();
     if let Some(ref lc) = live_cfg {
         cfg.sing_box.binary_path = lc.sing_box.binary_path.clone();
@@ -698,7 +731,6 @@ pub async fn handle_put_settings(
         ));
     };
 
-    let _op = s.op_mu.lock().await;
     let prev_disk_raw = std::fs::read(&settings_path).ok();
     cfg.save(&settings_path)
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -851,7 +883,8 @@ impl ApiServer {
                 if !resp.status().is_success() {
                     return Err(format!("release lookup failed: {}", resp.status()));
                 }
-                let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let raw = super::ssrf::read_response_limited(resp, 512 << 10).await?;
+                let val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                 Ok(val
                     .get("tag_name")
                     .and_then(|v| v.as_str())
@@ -1408,7 +1441,7 @@ pub async fn handle_diagnostics(State(s): State<Arc<ApiServer>>) -> Json<Value> 
         "android_mode": st.android_mode,
         "singbox_binary": sb_path,
         "xray_binary": xray_path,
-        "nodes": s.store.list_nodes().len(),
+        "nodes": s.store.count_nodes().unwrap_or(0),
         "groups": groups.len(),
         "subscriptions": subs.len(),
         "listeners": s.store.list_listeners().len(),
@@ -1682,6 +1715,24 @@ async fn dial_via_local_http_proxy(
     Ok(reader.into_inner())
 }
 
+static DOT_TLS_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+
+fn shared_dot_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    DOT_TLS_CONFIG
+        .get_or_init(|| {
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                #[allow(deprecated)]
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())
+            .map(|b| Arc::new(b.with_root_certificates(root_store).with_no_client_auth()))
+        })
+        .clone()
+}
+
 fn parse_dot_host_port(spec: &str) -> (String, u16) {
     let mut target = spec
         .trim()
@@ -1768,17 +1819,7 @@ async fn query_dot_with_type(
             .map_err(|e| e.to_string())?
     };
 
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        #[allow(deprecated)]
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let connector = TlsConnector::from(shared_dot_tls_config()?);
     let server_name = ServerName::try_from(host.clone())
         .map_err(|_| format!("invalid TLS server name {host}"))?;
     let mut tls_stream = tokio::time::timeout(
@@ -2445,12 +2486,23 @@ impl ApiServer {
         accept: &str,
         limit: usize,
     ) -> Result<(u16, Vec<u8>), String> {
-        let do_req = |client: reqwest::Client| {
+        let allow_lan = self.allow_lan_subscription_fetch();
+        let do_req = |client: reqwest::Client, via_proxy: bool| {
             let ep = endpoint.to_string();
             let acc = accept.to_string();
             async move {
                 let mut current = Url::parse(&ep).map_err(|e| e.to_string())?;
+                crate::installer::validate_github_download_url(current.as_str())?;
                 for hop in 0..=5usize {
+                    if via_proxy {
+                        super::ssrf::verify_proxied_hostname_public(
+                            &client,
+                            current.as_str(),
+                            allow_lan,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    }
                     let mut req = client
                         .get(current.as_str())
                         .header("User-Agent", USER_AGENT);
@@ -2483,7 +2535,7 @@ impl ApiServer {
             }
         };
         let direct = self.safe_http_client(Duration::from_secs(12))?;
-        match do_req(direct).await {
+        match do_req(direct, false).await {
             Ok(res) => Ok(res),
             Err(err) => {
                 let st = self.ensure_orchestrator().status();
@@ -2491,7 +2543,7 @@ impl ApiServer {
                     if let Ok(proxied) =
                         self.safe_proxy_http_client(Duration::from_secs(12), st.mixed_port)
                     {
-                        if let Ok(res) = do_req(proxied).await {
+                        if let Ok(res) = do_req(proxied, true).await {
                             return Ok(res);
                         }
                     }

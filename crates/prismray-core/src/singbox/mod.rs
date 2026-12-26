@@ -14,12 +14,13 @@ pub use clashapi::{
 };
 
 pub use compiler::{
-    compile, effective_load_balance_shards, group_uses_native_load_balance, CompileInput,
-    CompileOutput, InterfaceDirectSubnet,
+    compile, effective_load_balance_shards, group_uses_any_native_load_balance,
+    group_uses_native_load_balance, group_uses_native_load_balance_v2, CompileInput, CompileOutput,
+    InterfaceDirectSubnet,
 };
 pub use outbounds::{
-    cronet_available, format_go_duration, group_auto_tag, group_scoped_node_tag, group_tag,
-    lb_shard_selector_tag, node_tag, parse_go_duration, validate_all_detours,
+    cronet_available, format_go_duration, group_auto_tag, group_lb_tag, group_scoped_node_tag,
+    group_tag, lb_shard_selector_tag, node_tag, parse_go_duration, validate_all_detours,
     validate_detour_target, validate_group_detour_target, validate_group_interval,
     ANDROID_APP_INBOUND_TAG, ANDROID_APP_OTHER_USER, BLOCK_OUTBOUND_TAG,
     LINUX_AUTO_REDIRECT_OUTPUT_MARK, MAX_LOAD_BALANCE_SHARDS, MAX_LOAD_BALANCE_SHARDS_LIMIT,

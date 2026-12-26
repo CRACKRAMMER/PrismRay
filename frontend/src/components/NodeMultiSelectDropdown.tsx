@@ -68,17 +68,20 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
 
   const tabs = useMemo(
     () =>
-      buildNodeFilterTabs(nodes, subscriptions, customNodeTabs, {
-        all: tr("proxies.tabAll"),
-        manual: tr("proxies.tabManual"),
-        favorites: tr("proxies.tabFavorites"),
-      }),
-    [nodes, subscriptions, customNodeTabs, tr],
+      open
+        ? buildNodeFilterTabs(nodes, subscriptions, customNodeTabs, {
+            all: tr("proxies.tabAll"),
+            manual: tr("proxies.tabManual"),
+            favorites: tr("proxies.tabFavorites"),
+          })
+        : [],
+    [open, nodes, subscriptions, customNodeTabs, tr],
   );
 
   const effectiveTabId = tabs.some((t) => t.id === tabId) ? tabId : "all";
 
   const filteredNodes = useMemo(() => {
+    if (!open) return [];
     const q = search.trim().toLowerCase();
     return nodes.filter((n) => {
       if (!nodeMatchesFilterTab(n, effectiveTabId)) return false;
@@ -92,7 +95,7 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
         (n.tags || []).join(" ").toLowerCase().includes(q)
       );
     });
-  }, [nodes, effectiveTabId, search]);
+  }, [open, nodes, effectiveTabId, search]);
 
   const selectedNodeIds = useMemo(() => {
     if (props.mode === "nodes") return props.selectedNodeIds;
@@ -154,8 +157,8 @@ export function NodeMultiSelectDropdown(props: NodeMultiSelectDropdownProps) {
   };
 
   const options = useMemo(
-    () => filteredNodes.map((node) => ({ value: node.id, label: node.user_alias || node.name })),
-    [filteredNodes],
+    () => (open ? filteredNodes.map((node) => ({ value: node.id, label: node.user_alias || node.name })) : []),
+    [open, filteredNodes],
   );
   const selection = useSelection({ options, multiple: true, value: selectedNodeIds, onChange: commitNodeIds });
   const handleSelectFiltered = () => {

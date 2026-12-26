@@ -7,6 +7,7 @@ package main
 import (
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -53,30 +54,46 @@ func chownPathToSudoInvoker(p string) {
 	if !ok || strings.TrimSpace(p) == "" {
 		return
 	}
-	info, err := os.Lstat(p)
+	clean := filepath.Clean(strings.TrimSpace(p))
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == "/" {
+		return
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer r.Close()
+	info, err := r.Lstat(base)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 {
 		return
 	}
-	_ = os.Lchown(p, uid, gid)
+	_ = r.Lchown(base, uid, gid)
 }
 
 func chownRootTree(r *os.Root, relDir string, uid, gid int, depth int) {
 	if depth > 16 {
 		return
 	}
+	info, err := r.Lstat(relDir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	_ = r.Lchown(relDir, uid, gid)
+
 	dirFile, err := r.Open(relDir)
 	if err != nil {
 		return
 	}
-	defer dirFile.Close()
-	_ = dirFile.Chown(uid, gid)
-
-	entries, err := dirFile.ReadDir(-1)
-	if err != nil {
+	entries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
 		return
 	}
 	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 {
+		mode := entry.Type()
+		if mode&os.ModeSymlink != 0 {
 			continue
 		}
 		childRel := entry.Name()
@@ -87,12 +104,12 @@ func chownRootTree(r *os.Root, relDir string, uid, gid int, depth int) {
 			chownRootTree(r, childRel, uid, gid, depth+1)
 			continue
 		}
-		f, fErr := r.Open(childRel)
-		if fErr != nil {
+		// Never open child entries (a user-created FIFO would block forever);
+		// os.Root.Lchown operates directly on the directory entry without following symlinks.
+		if !mode.IsRegular() {
 			continue
 		}
-		_ = f.Chown(uid, gid)
-		_ = f.Close()
+		_ = r.Lchown(childRel, uid, gid)
 	}
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -213,6 +213,19 @@ fn read_tailscale_live_snapshot(
         return None;
     }
     Some(snap)
+}
+
+static CORE_CONTROL_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_core_control_client() -> Result<&'static reqwest::Client, ApiError> {
+    if let Some(c) = CORE_CONTROL_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(CORE_CONTROL_CLIENT.get_or_init(|| built))
 }
 
 impl ApiServer {
@@ -442,13 +455,10 @@ impl ApiServer {
                 "当前运行的 sing-box 核心不支持本地 Tailscale 实时控制接口（请使用 PrismRay 内置包装核）",
             ));
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let client = shared_core_control_client()?;
         let mut req = client
             .request(method, format!("http://{addr}{path}"))
+            .timeout(timeout)
             .header(header::AUTHORIZATION, format!("Bearer {token}"));
         if let Some(ct) = content_type {
             if !ct.is_empty() {
@@ -474,11 +484,14 @@ pub async fn handle_get_tailscale(
     let cfg = s.tailscale_config(false).map_err(ApiError::internal)?;
     let state_init = s.tailscale_state_exists();
     let status = s.tailscale_runtime_status(&cfg, state_init);
+    let system_ts = tokio::task::spawn_blocking(detect_system_tailscale)
+        .await
+        .unwrap_or_default();
     Ok(Json(json!({
         "config": cfg,
         "state_initialized": state_init,
         "status": status,
-        "system_tailscale": detect_system_tailscale(),
+        "system_tailscale": system_ts,
         "supported": ts_cap.supported,
         "unsupported_reason": ts_cap.reason,
     })))
@@ -524,14 +537,16 @@ pub async fn handle_put_tailscale(
     }
 
     let _op = s.op_mu.lock().await;
-    let prev_cfg = s
+    let mut prev_cfg = s
         .tailscale_config(true)
         .unwrap_or_else(|_| TailscaleConfig::default_config());
+    let prev_auth_key = Zeroizing::new(std::mem::take(&mut prev_cfg.auth_key));
+    let new_auth_key = Zeroizing::new(std::mem::take(&mut req.auth_key));
     if req.clear_auth_key {
         let _ = s.store.delete_setting(TAILSCALE_AUTH_KEY_SEC);
-    } else if !req.auth_key.is_empty() {
+    } else if !new_auth_key.is_empty() {
         s.store
-            .put_secret(TAILSCALE_AUTH_KEY_SEC, req.auth_key.as_bytes())
+            .put_secret(TAILSCALE_AUTH_KEY_SEC, new_auth_key.as_bytes())
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
     let mut to_save = req.clone();
@@ -559,10 +574,10 @@ pub async fn handle_put_tailscale(
             rollback.has_auth_key = false;
             rollback.clear_auth_key = false;
             let _ = s.store.put_setting(TAILSCALE_SETTING_KEY, &rollback);
-            if !prev_cfg.auth_key.is_empty() {
+            if !prev_auth_key.is_empty() {
                 let _ = s
                     .store
-                    .put_secret(TAILSCALE_AUTH_KEY_SEC, prev_cfg.auth_key.as_bytes());
+                    .put_secret(TAILSCALE_AUTH_KEY_SEC, prev_auth_key.as_bytes());
             } else {
                 let _ = s.store.delete_setting(TAILSCALE_AUTH_KEY_SEC);
             }
@@ -676,10 +691,18 @@ pub async fn handle_tailscale_exit_node(
     let payload = serde_json::to_vec(&json!({"stable_id": stable_id})).unwrap_or_default();
 
     let _op = s.op_mu.lock().await;
-    let mut cfg = s
+    let prev_cfg = s
         .tailscale_config(false)
         .unwrap_or_else(|_| TailscaleConfig::default_config());
-    let prev_exit = cfg.exit_node.trim().to_string();
+    let prev_exit = prev_cfg.exit_node.trim().to_string();
+    let mut cfg = prev_cfg.clone();
+    if !exit_node_val.is_empty() {
+        cfg.exit_node = exit_node_val;
+    } else if stable_id.is_empty() {
+        cfg.exit_node.clear();
+    }
+    // Validate BEFORE sending a live control request so invalid values cannot mutate runtime state.
+    cfg.validate().map_err(ApiError::bad_request)?;
 
     let mut hot_switched = false;
     if let Ok(resp) = s
@@ -706,18 +729,14 @@ pub async fn handle_tailscale_exit_node(
         }
     }
 
-    if !exit_node_val.is_empty() {
-        cfg.exit_node = exit_node_val;
-    } else if stable_id.is_empty() {
-        cfg.exit_node.clear();
-    }
-    cfg.validate().map_err(ApiError::bad_request)?;
     let next_exit = cfg.exit_node.trim().to_string();
     let mut to_save = cfg.clone();
     to_save.auth_key.clear();
     to_save.has_auth_key = false;
     to_save.clear_auth_key = false;
-    let _ = s.store.put_setting(TAILSCALE_SETTING_KEY, &to_save);
+    s.store
+        .put_setting(TAILSCALE_SETTING_KEY, &to_save)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let route_all_topology_changed =
         cfg.exit_node_route_all && (prev_exit.is_empty() != next_exit.is_empty());
@@ -726,8 +745,17 @@ pub async fn handle_tailscale_exit_node(
         && cfg.enabled
     {
         let rs = s.runtime_state();
-        s.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-            .await?;
+        if let Err(err) = s
+            .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+            .await
+        {
+            let mut rollback = prev_cfg;
+            rollback.auth_key.clear();
+            rollback.has_auth_key = false;
+            rollback.clear_auth_key = false;
+            let _ = s.store.put_setting(TAILSCALE_SETTING_KEY, &rollback);
+            return Err(err);
+        }
         if route_all_topology_changed {
             hot_switched = false;
         }

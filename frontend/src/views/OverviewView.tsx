@@ -2,7 +2,7 @@
 
 import { copyTextSafe } from "../lib/clipboard.ts";
 import { InlineButton } from "@/components/ui/inline.tsx";
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -38,7 +38,7 @@ import {
   type TailscaleRuntimeStatus,
   type TrafficHistoryResponse,
 } from "../lib/api.ts";
-import { formatBytes, formatHostPort, formatRate } from "../lib/helpers.ts";
+import { computeLoadBalancePool, formatBytes, formatHostPort, formatRate } from "../lib/helpers.ts";
 import { useAppStore, useTrafficTelemetry } from "../store/appStore.ts";
 import { ProfileSwitcher } from "../components/ProfileSwitcher.tsx";
 import { SudoPasswordModal } from "../components/SudoPasswordModal.tsx";
@@ -74,86 +74,83 @@ function persistTailscaleEnabledHint(enabled: boolean) {
   }
 }
 
-export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
-  const {
-    tr,
-    locale,
-    status,
-    isProxyRunning,
-    isTunActive,
-    nodes,
-    groups,
-    listeners,
-    routing,
-    routingWritePending,
-    loadingRoutingProfile,
-    storeRevision,
-    switchRoutingMode,
-    updateRoutingPatch,
-    tunState,
-    systemProxyEnabled,
-    tailscaleEnabled,
-    tailscaleState,
-    busy,
-    toggleConnect,
-    toggleTUN,
-    toggleSystemProxy,
-    refreshAll,
-    refreshStatus,
-    notify,
-    navigateTo,
-  } = useAppStore();
+const LiveTrafficTelemetryBody = memo(function LiveTrafficTelemetryBody({
+  trafficFilter,
+  labels,
+  tr,
+}: {
+  trafficFilter: "all" | "proxy" | "direct";
+  labels: {
+    proxyDownload: string;
+    proxyUpload: string;
+    directDownload: string;
+    directUpload: string;
+  };
+  tr: ReturnType<typeof useAppStore>["tr"];
+}) {
   const { trafficNow, trafficHistory } = useTrafficTelemetry();
+  return (
+    <>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-primary/20 bg-primary/5 px-3 py-2 text-xs mono-num">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-primary">
+            <span className="h-2 w-2 rounded-full bg-primary" aria-hidden="true" />
+            {tr("overview.proxyTraffic")}
+          </span>
+          <div className="flex items-center gap-3.5">
+            <span className="inline-flex items-center gap-1" title={tr("overview.proxyUpload")}>
+              <ArrowUp className="h-3.5 w-3.5 text-primary/70" aria-hidden="true" />
+              <strong className="text-foreground">{formatRate(trafficNow.proxy_up ?? 0)}</strong>
+            </span>
+            <span className="inline-flex items-center gap-1" title={tr("overview.proxyDownload")}>
+              <ArrowDown className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+              <strong className="text-foreground">{formatRate(trafficNow.proxy_down ?? 0)}</strong>
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs mono-num">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-500">
+            <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
+            {tr("overview.directTraffic")}
+          </span>
+          <div className="flex items-center gap-3.5">
+            <span className="inline-flex items-center gap-1" title={tr("overview.directUpload")}>
+              <ArrowUp className="h-3.5 w-3.5 text-emerald-500/70" aria-hidden="true" />
+              <strong className="text-foreground">{formatRate(trafficNow.direct_up ?? 0)}</strong>
+            </span>
+            <span className="inline-flex items-center gap-1" title={tr("overview.directDownload")}>
+              <ArrowDown className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+              <strong className="text-foreground">{formatRate(trafficNow.direct_down ?? 0)}</strong>
+            </span>
+          </div>
+        </div>
+      </div>
+      <div className="mt-3 h-52 w-full min-w-0">
+        <Suspense
+          fallback={
+            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">…</div>
+          }
+        >
+          <LiveTrafficChart data={trafficHistory} trafficFilter={trafficFilter} labels={labels} />
+        </Suspense>
+      </div>
+    </>
+  );
+});
 
-  const [authorizing, setAuthorizing] = useState(false);
-  const [routerTProxyCfg, setRouterTProxyCfg] = useState<RouterTProxyConfig | null>(null);
-  const [routerTProxyStatus, setRouterTProxyStatus] = useState<RouterTProxyStatus | null>(null);
-  const [routerTProxyBusy, setRouterTProxyBusy] = useState(false);
-  const [tsConfig, setTsConfig] = useState<TailscaleConfig | null>(() => cachedTailscaleOverview.config);
-  const [tsStateInit, setTsStateInit] = useState<boolean>(() => cachedTailscaleOverview.stateInit);
-  const [tsStatus, setTsStatus] = useState<TailscaleRuntimeStatus | null>(() => cachedTailscaleOverview.status);
-  const [sysTailscale, setSysTailscale] = useState<SystemTailscaleInfo | null>(() => cachedTailscaleOverview.sysTailscale);
-  const [tsPeersExpanded, setTsPeersExpanded] = useState<boolean>(() => {
-    try {
-      return typeof window !== "undefined" && window.localStorage.getItem(TAILSCALE_PEERS_EXPANDED_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
-  const [tsBusy, setTsBusy] = useState(false);
-  const [tsRefreshing, setTsRefreshing] = useState(false);
-  const [exitNodeBusyId, setExitNodeBusyId] = useState<string | null>(null);
-  const [taildropBusyId, setTaildropBusyId] = useState<string | null>(null);
-  const taildropPeerRef = useRef<string>("");
-  const taildropInputRef = useRef<HTMLInputElement | null>(null);
-  const [peerPings, setPeerPings] = useState<Record<string, { busy?: boolean; result?: TailscalePingResult; err?: string }>>({});
+const OverviewTrafficCard = memo(function OverviewTrafficCard({
+  isActive,
+  tr,
+  notify,
+}: {
+  isActive: boolean;
+  tr: ReturnType<typeof useAppStore>["tr"];
+  notify: ReturnType<typeof useAppStore>["notify"];
+}) {
   const [trafficFilter, setTrafficFilter] = useState<"all" | "proxy" | "direct">("all");
   const [trafficRange, setTrafficRange] = useState<"live" | "24h" | "7d" | "30d">("live");
   const [historyData, setHistoryData] = useState<TrafficHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [outageNowMs, setOutageNowMs] = useState(() => Date.now());
-
-  const outageInProgress = Boolean(status?.outage_active || status?.kill_switch_tripped);
-
-  useEffect(() => {
-    if (!isActive || (!isProxyRunning && !outageInProgress)) return;
-    const intervalMs = outageInProgress ? 5000 : 15000;
-    const id = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void refreshStatus();
-    }, intervalMs);
-    return () => window.clearInterval(id);
-  }, [isActive, isProxyRunning, outageInProgress, refreshStatus]);
-
-  useEffect(() => {
-    if (!isActive || !outageInProgress) return;
-    setOutageNowMs(Date.now());
-    const id = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      setOutageNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [isActive, outageInProgress]);
 
   useEffect(() => {
     if (!isActive || trafficRange === "live") return;
@@ -185,6 +182,234 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       notify(formatApiError(err), "error");
     }
   };
+
+  const chartLabels = useMemo(
+    () => ({
+      proxyDownload: tr("overview.proxyDownload"),
+      proxyUpload: tr("overview.proxyUpload"),
+      directDownload: tr("overview.directDownload"),
+      directUpload: tr("overview.directUpload"),
+    }),
+    [tr],
+  );
+
+  return (
+    <Card>
+      <CardHeader className="space-y-3 pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Activity className="h-5 w-5 text-primary" aria-hidden="true" />
+            <CardTitle className="text-base">{tr("overview.trafficChart")}</CardTitle>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-[8px] border border-border bg-muted/40 p-0.5 text-xs">
+              {(
+                [
+                  { id: "live", label: tr("overview.trafficLive") },
+                  { id: "24h", label: tr("overview.traffic24h") },
+                  { id: "7d", label: tr("overview.traffic7d") },
+                  { id: "30d", label: tr("overview.traffic30d") },
+                ] as const
+              ).map((opt) => (
+                <InlineButton
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTrafficRange(opt.id)}
+                  className={[
+                    "rounded-[6px] px-2 py-1 text-[11px] font-medium transition-colors",
+                    trafficRange === opt.id
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  ].join(" ")}
+                >
+                  {opt.label}
+                </InlineButton>
+              ))}
+            </div>
+            <div className="inline-flex items-center rounded-[8px] border border-border bg-muted/40 p-0.5 text-xs">
+              {(
+                [
+                  { id: "all", label: tr("overview.trafficFilterAll") },
+                  { id: "proxy", label: tr("overview.trafficFilterProxy") },
+                  { id: "direct", label: tr("overview.trafficFilterDirect") },
+                ] as const
+              ).map((opt) => (
+                <InlineButton
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTrafficFilter(opt.id)}
+                  className={[
+                    "rounded-[6px] px-2.5 py-1 text-[11px] font-medium transition-colors",
+                    trafficFilter === opt.id
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  ].join(" ")}
+                >
+                  {opt.label}
+                </InlineButton>
+              ))}
+            </div>
+            {trafficRange !== "live" ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                onClick={() => void handleClearTrafficHistory()}
+              >
+                {tr("overview.trafficClearHistory")}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {trafficRange === "live" ? (
+          isActive ? (
+            <LiveTrafficTelemetryBody trafficFilter={trafficFilter} labels={chartLabels} tr={tr} />
+          ) : (
+            <div className="h-52 w-full min-w-0" />
+          )
+        ) : (
+          <>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-primary/20 bg-primary/5 px-3 py-2 text-xs mono-num">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-primary">
+                  <span className="h-2 w-2 rounded-full bg-primary" aria-hidden="true" />
+                  {tr("overview.proxyTraffic")}
+                  <span className="text-[10px] font-normal text-muted-foreground">({tr("overview.trafficHistoryTotal")})</span>
+                </span>
+                <div className="flex items-center gap-3.5">
+                  <span className="inline-flex items-center gap-1" title={tr("overview.proxyUpload")}>
+                    <ArrowUp className="h-3.5 w-3.5 text-primary/70" aria-hidden="true" />
+                    <strong className="text-foreground">{formatBytes(historyData?.totals?.proxy_up ?? 0)}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1" title={tr("overview.proxyDownload")}>
+                    <ArrowDown className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                    <strong className="text-foreground">{formatBytes(historyData?.totals?.proxy_down ?? 0)}</strong>
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs mono-num">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-500">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
+                  {tr("overview.directTraffic")}
+                  <span className="text-[10px] font-normal text-muted-foreground">({tr("overview.trafficHistoryTotal")})</span>
+                </span>
+                <div className="flex items-center gap-3.5">
+                  <span className="inline-flex items-center gap-1" title={tr("overview.directUpload")}>
+                    <ArrowUp className="h-3.5 w-3.5 text-emerald-500/70" aria-hidden="true" />
+                    <strong className="text-foreground">{formatBytes(historyData?.totals?.direct_up ?? 0)}</strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1" title={tr("overview.directDownload")}>
+                    <ArrowDown className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                    <strong className="text-foreground">{formatBytes(historyData?.totals?.direct_down ?? 0)}</strong>
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="mt-3 h-52 w-full min-w-0">
+              {isActive ? (
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center text-xs text-muted-foreground">…</div>
+                  }
+                >
+                  {historyLoading ? (
+                    <div className="flex h-full items-center justify-center text-xs text-muted-foreground">…</div>
+                  ) : (
+                    <TrafficHistoryChart
+                      buckets={historyData?.buckets || []}
+                      granularity={historyData?.granularity || "hour"}
+                      trafficFilter={trafficFilter}
+                      labels={chartLabels}
+                    />
+                  )}
+                </Suspense>
+              ) : null}
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+});
+
+export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
+  const {
+    tr,
+    locale,
+    status,
+    isProxyRunning,
+    isTunActive,
+    nodes,
+    groups,
+    listeners,
+    routing,
+    routingWritePending,
+    loadingRoutingProfile,
+    storeRevision,
+    switchRoutingMode,
+    updateRoutingPatch,
+    tunState,
+    systemProxyEnabled,
+    tailscaleEnabled,
+    tailscaleState,
+    busy,
+    toggleConnect,
+    toggleTUN,
+    toggleSystemProxy,
+    refreshAll,
+    refreshStatus,
+    notify,
+    navigateTo,
+  } = useAppStore();
+
+  const [authorizing, setAuthorizing] = useState(false);
+  const [routerTProxyCfg, setRouterTProxyCfg] = useState<RouterTProxyConfig | null>(null);
+  const [routerTProxyStatus, setRouterTProxyStatus] = useState<RouterTProxyStatus | null>(null);
+  const [routerTProxyBusy, setRouterTProxyBusy] = useState(false);
+  const [tsConfig, setTsConfig] = useState<TailscaleConfig | null>(() => cachedTailscaleOverview.config);
+  const [tsStateInit, setTsStateInit] = useState<boolean>(() => cachedTailscaleOverview.stateInit);
+  const [tsStatus, setTsStatus] = useState<TailscaleRuntimeStatus | null>(() => cachedTailscaleOverview.status);
+  const [sysTailscale, setSysTailscale] = useState<SystemTailscaleInfo | null>(() => cachedTailscaleOverview.sysTailscale);
+  const [tsPeersExpanded, setTsPeersExpanded] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" && window.localStorage.getItem(TAILSCALE_PEERS_EXPANDED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [tsBusy, setTsBusy] = useState(false);
+  const [tsRefreshing, setTsRefreshing] = useState(false);
+  const [exitNodeBusyId, setExitNodeBusyId] = useState<string | null>(null);
+  const [taildropBusyId, setTaildropBusyId] = useState<string | null>(null);
+  const taildropPeerRef = useRef<string>("");
+  const taildropInputRef = useRef<HTMLInputElement | null>(null);
+  const [peerPings, setPeerPings] = useState<Record<string, { busy?: boolean; result?: TailscalePingResult; err?: string }>>({});
+  const [outageNowMs, setOutageNowMs] = useState(() => Date.now());
+
+  const outageInProgress = Boolean(status?.outage_active || status?.kill_switch_tripped);
+
+  useEffect(() => {
+    if (!isActive || (!isProxyRunning && !outageInProgress)) return;
+    const intervalMs = outageInProgress ? 5000 : 15000;
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshStatus();
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [isActive, isProxyRunning, outageInProgress, refreshStatus]);
+
+  useEffect(() => {
+    if (!isActive || !outageInProgress) return;
+    setOutageNowMs(Date.now());
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      setOutageNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isActive, outageInProgress]);
 
   const handlePingTailscalePeer = async (ip: string) => {
     if (!ip) return;
@@ -511,10 +736,25 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
     }
   })();
 
-  const activeGroup = groups.find((g) => g.id === status?.active_group_id);
-  const activeNode = nodes.find((n) => n.id === status?.active_node_id);
+  const nodeMap = useMemo(() => {
+    const m = new Map<string, (typeof nodes)[number]>();
+    for (const n of nodes) {
+      if (n.id) m.set(n.id, n);
+    }
+    return m;
+  }, [nodes]);
+  const groupMap = useMemo(() => {
+    const m = new Map<string, (typeof groups)[number]>();
+    for (const g of groups) {
+      if (g.id) m.set(g.id, g);
+    }
+    return m;
+  }, [groups]);
+
+  const activeGroup = status?.active_group_id ? groupMap.get(status.active_group_id) : undefined;
+  const activeNode = status?.active_node_id ? nodeMap.get(status.active_node_id) : undefined;
   const resolvedGroupMember =
-    activeNode || (activeGroup?.selected_node_id ? nodes.find((n) => n.id === activeGroup.selected_node_id) : undefined);
+    activeNode || (activeGroup?.selected_node_id ? nodeMap.get(activeGroup.selected_node_id) : undefined);
 
   const strategyLabel = (strategy?: string) => {
     const s = (strategy || "").trim().toLowerCase();
@@ -593,12 +833,12 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       return tr("settings.targetDirect");
     }
     if (l.target_group_id) {
-      const grp = groups.find((g) => g.id === l.target_group_id);
+      const grp = groupMap.get(l.target_group_id);
       return `${tr("settings.targetGroupPrefix")}: ${grp?.name || l.target_group_id}`;
     }
     if (l.node_ids && l.node_ids.length > 0) {
       const names = l.node_ids.map((id) => {
-        const nd = nodes.find((n) => n.id === id);
+        const nd = nodeMap.get(id);
         return nd ? nd.user_alias || nd.name : id;
       });
       if (names.length > 1) {
@@ -649,28 +889,43 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                     </span>
                     <strong className="inline-flex items-center font-semibold text-foreground">{activeGroup.name}</strong>
                     {isLoadBalanceGroup(activeGroup.strategy) ? (
-                      <span className="inline-flex items-center text-xs text-muted-foreground">
+                      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
                         →{" "}
                         {(() => {
-                          const healthyCount = activeGroup.node_ids.filter((id) => {
-                            const nd = nodes.find((item) => item.id === id);
-                            return nd && (nd.latency ?? 0) >= 0;
-                          }).length;
-                          const effCount = healthyCount > 0 ? healthyCount : activeGroup.node_ids.length;
-                          if (activeGroup.load_balance_mode === "random") {
-                            return tr("overview.lbRandomSummary", { count: effCount });
-                          }
-                          if (activeGroup.load_balance_mode === "round_robin") {
-                            return tr("overview.lbRoundRobinSummary", { count: effCount });
-                          }
-                          return tr("overview.lbShardsSummary", {
-                            count: Math.min(
-                              activeGroup.load_balance_shards && activeGroup.load_balance_shards > 0
-                                ? activeGroup.load_balance_shards
-                                : 4,
-                              effCount,
-                            ),
-                          });
+                          const pool = computeLoadBalancePool(
+                            activeGroup.node_ids || [],
+                            nodeMap,
+                            activeGroup.load_balance_shards,
+                            activeGroup.load_balance_mode,
+                            status?.capabilities?.native_load_balance !== false,
+                            status?.capabilities?.native_load_balance_v2 !== false,
+                          );
+                          const modeShort =
+                            pool.mode === "round_robin"
+                              ? tr("overview.lbModeShortRoundRobin")
+                              : pool.mode === "random"
+                                ? tr("overview.lbModeShortRandom")
+                                : tr("overview.lbModeShortDomainHash");
+                          const summary = pool.limitedTopN
+                            ? tr("overview.lbTopNNodesSummary", {
+                                mode: modeShort,
+                                active: pool.activeCount,
+                                total: pool.healthyCount > 0 ? pool.healthyCount : pool.totalCount,
+                              })
+                            : tr("overview.lbAllNodesSummary", {
+                                mode: modeShort,
+                                count: pool.activeCount,
+                              });
+                          return (
+                            <>
+                              <span>{summary}</span>
+                              {pool.degradedLegacy ? (
+                                <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300">
+                                  {tr("proxies.loadBalanceLegacyFallbackBadge")}
+                                </span>
+                              ) : null}
+                            </>
+                          );
                         })()}
                       </span>
                     ) : status?.active_resolved_node_name || resolvedGroupMember ? (
@@ -1763,172 +2018,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
       })()}
 
       {/* Live Traffic + History Chart */}
-      <Card>
-        <CardHeader className="space-y-3 pb-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Activity className="h-5 w-5 text-primary" aria-hidden="true" />
-              <CardTitle className="text-base">{tr("overview.trafficChart")}</CardTitle>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center rounded-[8px] border border-border bg-muted/40 p-0.5 text-xs">
-                {(
-                  [
-                    { id: "live", label: tr("overview.trafficLive") },
-                    { id: "24h", label: tr("overview.traffic24h") },
-                    { id: "7d", label: tr("overview.traffic7d") },
-                    { id: "30d", label: tr("overview.traffic30d") },
-                  ] as const
-                ).map((opt) => (
-                  <InlineButton
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setTrafficRange(opt.id)}
-                    className={[
-                      "rounded-[6px] px-2 py-1 text-[11px] font-medium transition-colors",
-                      trafficRange === opt.id
-                        ? "bg-background text-foreground shadow-xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    ].join(" ")}
-                  >
-                    {opt.label}
-                  </InlineButton>
-                ))}
-              </div>
-              <div className="inline-flex items-center rounded-[8px] border border-border bg-muted/40 p-0.5 text-xs">
-                {(
-                  [
-                    { id: "all", label: tr("overview.trafficFilterAll") },
-                    { id: "proxy", label: tr("overview.trafficFilterProxy") },
-                    { id: "direct", label: tr("overview.trafficFilterDirect") },
-                  ] as const
-                ).map((opt) => (
-                  <InlineButton
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setTrafficFilter(opt.id)}
-                    className={[
-                      "rounded-[6px] px-2.5 py-1 text-[11px] font-medium transition-colors",
-                      trafficFilter === opt.id
-                        ? "bg-background text-foreground shadow-xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    ].join(" ")}
-                  >
-                    {opt.label}
-                  </InlineButton>
-                ))}
-              </div>
-              {trafficRange !== "live" ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive"
-                  onClick={() => void handleClearTrafficHistory()}
-                >
-                  {tr("overview.trafficClearHistory")}
-                </Button>
-              ) : null}
-            </div>
-          </div>
-          <div className="grid gap-2 sm:grid-cols-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-primary/20 bg-primary/5 px-3 py-2 text-xs mono-num">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-primary">
-                <span className="h-2 w-2 rounded-full bg-primary" aria-hidden="true" />
-                {tr("overview.proxyTraffic")}
-                {trafficRange !== "live" ? (
-                  <span className="text-[10px] font-normal text-muted-foreground">({tr("overview.trafficHistoryTotal")})</span>
-                ) : null}
-              </span>
-              <div className="flex items-center gap-3.5">
-                <span className="inline-flex items-center gap-1" title={tr("overview.proxyUpload")}>
-                  <ArrowUp className="h-3.5 w-3.5 text-primary/70" aria-hidden="true" />
-                  <strong className="text-foreground">
-                    {trafficRange === "live"
-                      ? formatRate(trafficNow.proxy_up ?? 0)
-                      : formatBytes(historyData?.totals?.proxy_up ?? 0)}
-                  </strong>
-                </span>
-                <span className="inline-flex items-center gap-1" title={tr("overview.proxyDownload")}>
-                  <ArrowDown className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-                  <strong className="text-foreground">
-                    {trafficRange === "live"
-                      ? formatRate(trafficNow.proxy_down ?? 0)
-                      : formatBytes(historyData?.totals?.proxy_down ?? 0)}
-                  </strong>
-                </span>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs mono-num">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-500">
-                <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
-                {tr("overview.directTraffic")}
-                {trafficRange !== "live" ? (
-                  <span className="text-[10px] font-normal text-muted-foreground">({tr("overview.trafficHistoryTotal")})</span>
-                ) : null}
-              </span>
-              <div className="flex items-center gap-3.5">
-                <span className="inline-flex items-center gap-1" title={tr("overview.directUpload")}>
-                  <ArrowUp className="h-3.5 w-3.5 text-emerald-500/70" aria-hidden="true" />
-                  <strong className="text-foreground">
-                    {trafficRange === "live"
-                      ? formatRate(trafficNow.direct_up ?? 0)
-                      : formatBytes(historyData?.totals?.direct_up ?? 0)}
-                  </strong>
-                </span>
-                <span className="inline-flex items-center gap-1" title={tr("overview.directDownload")}>
-                  <ArrowDown className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
-                  <strong className="text-foreground">
-                    {trafficRange === "live"
-                      ? formatRate(trafficNow.direct_down ?? 0)
-                      : formatBytes(historyData?.totals?.direct_down ?? 0)}
-                  </strong>
-                </span>
-              </div>
-            </div>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="h-52 w-full min-w-0">
-            {isActive ? (
-              <Suspense
-                fallback={
-                  <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                    …
-                  </div>
-                }
-              >
-                {trafficRange === "live" ? (
-                  <LiveTrafficChart
-                    data={trafficHistory}
-                    trafficFilter={trafficFilter}
-                    labels={{
-                      proxyDownload: tr("overview.proxyDownload"),
-                      proxyUpload: tr("overview.proxyUpload"),
-                      directDownload: tr("overview.directDownload"),
-                      directUpload: tr("overview.directUpload"),
-                    }}
-                  />
-                ) : historyLoading ? (
-                  <div className="flex h-full items-center justify-center text-xs text-muted-foreground">…</div>
-                ) : (
-                  <TrafficHistoryChart
-                    buckets={historyData?.buckets || []}
-                    granularity={historyData?.granularity || "hour"}
-                    trafficFilter={trafficFilter}
-                    labels={{
-                      proxyDownload: tr("overview.proxyDownload"),
-                      proxyUpload: tr("overview.proxyUpload"),
-                      directDownload: tr("overview.directDownload"),
-                      directUpload: tr("overview.directUpload"),
-                    }}
-                  />
-                )}
-              </Suspense>
-            ) : null}
-          </div>
-        </CardContent>
-      </Card>
+      <OverviewTrafficCard isActive={isActive} tr={tr} notify={notify} />
 
       {/* Primary Exit & Multi-Inbound Mapping Matrix */}
       {(() => {

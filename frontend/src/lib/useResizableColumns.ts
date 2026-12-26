@@ -56,26 +56,40 @@ export function useResizableColumns<K extends string>(
   specsRef.current = specs;
 
   const [widths, setWidths] = useState<Record<K, number>>(() => loadColumnWidths(tableId, specs));
+  const widthsRef = useRef(widths);
+  widthsRef.current = widths;
   const [resizingCol, setResizingCol] = useState<K | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const persistWidths = useCallback(
+    (next: Record<K, number>) => {
+      if (typeof window === "undefined") return;
+      try {
+        window.localStorage.setItem(storageKeyFor(tableId), JSON.stringify(next));
+      } catch {
+        // Ignore storage write errors.
+      }
+    },
+    [tableId],
+  );
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      window.localStorage.setItem(storageKeyFor(tableId), JSON.stringify(widths));
-    } catch {
-      // Ignore storage write errors.
-    }
-  }, [tableId, widths]);
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const startResize = useCallback(
     (colKey: K, e: React.PointerEvent<HTMLDivElement>) => {
       e.preventDefault();
       e.stopPropagation();
+      dragCleanupRef.current?.();
       const target = e.currentTarget;
       const startX = e.clientX;
       const spec = specsRef.current[colKey];
       const thEl = target.closest("th");
-      const startWidth = thEl ? thEl.getBoundingClientRect().width : widths[colKey];
+      const startWidth = thEl ? thEl.getBoundingClientRect().width : widthsRef.current[colKey];
 
       try {
         target.setPointerCapture(e.pointerId);
@@ -87,36 +101,58 @@ export function useResizableColumns<K extends string>(
 
       const onMove = (ev: PointerEvent) => {
         const next = clampColumnWidth(startWidth + (ev.clientX - startX), spec);
-        setWidths((prev) => (prev[colKey] === next ? prev : { ...prev, [colKey]: next }));
+        setWidths((prev) => {
+          if (prev[colKey] === next) return prev;
+          const updated = { ...prev, [colKey]: next };
+          widthsRef.current = updated;
+          return updated;
+        });
       };
 
-      const onEnd = () => {
+      const cleanup = () => {
         setResizingCol(null);
         document.body.classList.remove("prismray-col-resizing");
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onEnd);
         window.removeEventListener("pointercancel", onEnd);
+        dragCleanupRef.current = null;
       };
 
+      const onEnd = () => {
+        cleanup();
+        persistWidths(widthsRef.current);
+      };
+
+      dragCleanupRef.current = cleanup;
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onEnd);
       window.addEventListener("pointercancel", onEnd);
     },
-    [widths],
+    [persistWidths],
   );
 
-  const resetColumn = useCallback((colKey: K) => {
-    const spec = specsRef.current[colKey];
-    setWidths((prev) => ({ ...prev, [colKey]: spec.defaultWidth }));
-  }, []);
+  const resetColumn = useCallback(
+    (colKey: K) => {
+      const spec = specsRef.current[colKey];
+      setWidths((prev) => {
+        const updated = { ...prev, [colKey]: spec.defaultWidth };
+        widthsRef.current = updated;
+        persistWidths(updated);
+        return updated;
+      });
+    },
+    [persistWidths],
+  );
 
   const resetAllColumns = useCallback(() => {
     const next = {} as Record<K, number>;
     (Object.keys(specsRef.current) as K[]).forEach((k) => {
       next[k] = specsRef.current[k].defaultWidth;
     });
+    widthsRef.current = next;
     setWidths(next);
-  }, []);
+    persistWidths(next);
+  }, [persistWidths]);
 
   return {
     widths,

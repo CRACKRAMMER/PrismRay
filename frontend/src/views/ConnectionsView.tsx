@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { InlineButton } from "@/components/ui/inline.tsx";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -168,7 +168,10 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     at: number;
   } | null>(null);
   const paused = frozen !== null;
-  const [manualSnapshot, setManualSnapshot] = useState<ConnectionsSnapshot | null>(null);
+  const [manualOverride, setManualOverride] = useState<{
+    snapshot: ConnectionsSnapshot;
+    baseLive: ConnectionsSnapshot;
+  } | null>(null);
   const [colMenuOpen, setColMenuOpen] = useState(false);
   const colMenuRef = useRef<HTMLDivElement>(null);
   const [sortCol, setSortCol] = useState<SortColumn>("traffic");
@@ -177,64 +180,79 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
   const [closingAll, setClosingAll] = useState(false);
   const quickRuleDisabled = !routing || routingWritePending;
   const [inspectedConnId, setInspectedConnId] = useState<string | null>(null);
+  const [closedClearSeq, setClosedClearSeq] = useState(0);
 
-  const prevSamplesRef = useRef<Map<string, { up: number; down: number; ts: number; item: ConnectionItem }>>(
-    new Map(),
-  );
-  const [liveRates, setLiveRates] = useState<ConnectionRates>({});
-  const [closedHistory, setClosedHistory] = useState<ClosedConnectionEntry[]>([]);
+  const trackerRef = useRef<{
+    lastConnections: ConnectionsSnapshot | null;
+    lastClearSeq: number;
+    prevSamples: Map<string, { up: number; down: number; ts: number; item: ConnectionItem }>;
+    liveRates: ConnectionRates;
+    closedHistory: ClosedConnectionEntry[];
+  }>({
+    lastConnections: null,
+    lastClearSeq: 0,
+    prevSamples: new Map(),
+    liveRates: {},
+    closedHistory: [],
+  });
 
-  useEffect(() => {
-    setManualSnapshot(null);
-    const now = Date.now();
-    const current = connections.connections || [];
-    const currentIds = new Set<string>();
-    const nextRates: ConnectionRates = {};
+  const { liveRates, closedHistory } = useMemo(() => {
+    const st = trackerRef.current;
+    if (st.lastClearSeq !== closedClearSeq) {
+      st.lastClearSeq = closedClearSeq;
+      st.closedHistory = [];
+    }
+    if (st.lastConnections !== connections) {
+      st.lastConnections = connections;
+      const now = Date.now();
+      const current = connections.connections || [];
+      const currentIds = new Set<string>();
+      const nextRates: ConnectionRates = {};
 
-    for (const c of current) {
-      currentIds.add(c.id);
-      const prev = prevSamplesRef.current.get(c.id);
-      if (prev) {
-        const dtSec = (now - prev.ts) / 1000;
-        if (dtSec >= 0.2) {
-          nextRates[c.id] = {
-            upRate: Math.max(0, (c.upload - prev.up) / dtSec),
-            downRate: Math.max(0, (c.download - prev.down) / dtSec),
-          };
+      for (const c of current) {
+        currentIds.add(c.id);
+        const prev = st.prevSamples.get(c.id);
+        if (prev) {
+          const dtSec = (now - prev.ts) / 1000;
+          if (dtSec >= 0.2) {
+            nextRates[c.id] = {
+              upRate: Math.max(0, (c.upload - prev.up) / dtSec),
+              downRate: Math.max(0, (c.download - prev.down) / dtSec),
+            };
+          }
         }
       }
-    }
 
-    const newlyClosed: ClosedConnectionEntry[] = [];
-    for (const [id, prev] of prevSamplesRef.current.entries()) {
-      if (!currentIds.has(id)) {
-        newlyClosed.push({ item: prev.item, closedAt: now });
+      const newlyClosed: ClosedConnectionEntry[] = [];
+      for (const [id, prev] of st.prevSamples.entries()) {
+        if (!currentIds.has(id)) {
+          newlyClosed.push({ item: prev.item, closedAt: now });
+        }
       }
-    }
 
-    const nextMap = new Map<string, { up: number; down: number; ts: number; item: ConnectionItem }>();
-    for (const c of current) {
-      nextMap.set(c.id, { up: c.upload || 0, down: c.download || 0, ts: now, item: c });
-    }
-    prevSamplesRef.current = nextMap;
+      const nextMap = new Map<string, { up: number; down: number; ts: number; item: ConnectionItem }>();
+      for (const c of current) {
+        nextMap.set(c.id, { up: c.upload || 0, down: c.download || 0, ts: now, item: c });
+      }
+      st.prevSamples = nextMap;
+      st.liveRates = nextRates;
 
-    if (newlyClosed.length > 0) {
-      setClosedHistory((prev) => {
+      if (newlyClosed.length > 0) {
         const seen = new Set<string>();
         const merged: ClosedConnectionEntry[] = [];
-        for (const entry of [...newlyClosed.reverse(), ...prev]) {
+        for (const entry of [...newlyClosed.reverse(), ...st.closedHistory]) {
           if (!seen.has(entry.item.id)) {
             seen.add(entry.item.id);
             merged.push(entry);
             if (merged.length >= MAX_CLOSED_HISTORY) break;
           }
         }
-        return merged;
-      });
+        st.closedHistory = merged;
+      }
     }
+    return { liveRates: st.liveRates, closedHistory: st.closedHistory };
+  }, [connections, closedClearSeq]);
 
-    setLiveRates(nextRates);
-  }, [connections]);
   const rates = frozen?.rates ?? liveRates;
 
   useLayer({
@@ -243,7 +261,8 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     onDismiss: () => setColMenuOpen(false),
   });
 
-  const effectiveSnapshot = frozen?.snapshot ?? manualSnapshot ?? connections;
+  const activeManualSnapshot = manualOverride && manualOverride.baseLive === connections ? manualOverride.snapshot : null;
+  const effectiveSnapshot = frozen?.snapshot ?? activeManualSnapshot ?? connections;
   const activeList = effectiveSnapshot.connections ?? [];
   const nowMs = frozen?.at ?? Date.now();
   const closedAtMap = useMemo(() => {
@@ -253,7 +272,10 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     }
     return map;
   }, [closedHistory]);
-  const displaySourceList = viewMode === "closed" ? closedHistory.map((h) => h.item) : activeList;
+  const displaySourceList = useMemo(
+    () => (viewMode === "closed" ? closedHistory.map((h) => h.item) : activeList),
+    [viewMode, closedHistory, activeList],
+  );
 
   const nodeMap = useMemo(() => {
     const map = new Map<string, (typeof nodes)[number]>();
@@ -394,7 +416,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     try {
       await api.closeAllConnections();
       const fresh = await api.getConnections();
-      setManualSnapshot(fresh);
+      setManualOverride({ snapshot: fresh, baseLive: connections });
       setFrozen((prev) => prev && { snapshot: fresh, rates: {}, at: Date.now() });
     } catch (err) {
       notify(formatApiError(err), "error");
@@ -407,7 +429,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
     try {
       await api.closeConnection(id);
       const fresh = await api.getConnections();
-      setManualSnapshot(fresh);
+      setManualOverride({ snapshot: fresh, baseLive: connections });
       setFrozen((prev) => prev && { snapshot: fresh, rates: {}, at: Date.now() });
     } catch (err) {
       notify(formatApiError(err), "error");
@@ -627,7 +649,7 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
               variant="outline"
               size="sm"
               disabled={closedHistory.length === 0}
-              onClick={() => setClosedHistory([])}
+              onClick={() => setClosedClearSeq((n) => n + 1)}
             >
               <Trash2 className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
               {tr("conns.clearClosed")}
@@ -722,12 +744,12 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
             {displaySourceList.length ? tr("conns.noMatches") : viewMode === "closed" ? tr("conns.noHistory") : tr("connections.empty")}
           </CardContent>
         </Card>
-      ) : (
-        <>
-          <div data-connection-list="" className="space-y-2 md:hidden">
+      ) : isMobile ? (
+          <div data-connection-list="" className="space-y-2">
             {sortedItems.map(({ item, dest, route, upRate, downRate }) => (
               <SwipeActionRow
                 key={item.id}
+                actionsLabel={tr("mobile.actions")}
                 className="rounded-[10px] border border-border bg-card"
                 actions={
                   viewMode === "active"
@@ -774,8 +796,8 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
               </SwipeActionRow>
             ))}
           </div>
-
-          <div data-connection-list="" tabIndex={0} role="region" aria-labelledby={headingId} className="hidden md:block table-wrapper">
+      ) : (
+          <div data-connection-list="" tabIndex={0} role="region" aria-labelledby={headingId} className="table-wrapper">
             <table className="responsive-table table-resizable [&_th]:py-1.5 [&_th]:px-2.5 [&_td]:py-1.5 [&_td]:px-2.5">
               <colgroup>
                 {visibleColumns.map((colId) => (
@@ -960,7 +982,6 @@ export function ConnectionsView({ isActive = true }: { isActive?: boolean } = {}
               </tbody>
             </table>
           </div>
-        </>
       )}
       </div>
 

@@ -93,7 +93,17 @@ class MainActivity : TauriActivity() {
     private lateinit var backPressedCallback: OnBackPressedCallback
 
     private val appIconCache = LruCache<String, String>(128)
-    private val pendingAppsResults = ConcurrentHashMap<String, String>()
+    private val pendingAppsLock = Any()
+    private val pendingAppsResults = object : LinkedHashMap<String, String>(16, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 8
+    }
+    private val pendingIconsLock = Any()
+    private val pendingIconsResults = object : LinkedHashMap<String, String>(16, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 12
+    }
+    private val iconExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "prismray-app-icons").apply { isDaemon = true }
+    }
     private val apkUpdateInFlight = AtomicBoolean(false)
 
     @Volatile
@@ -123,6 +133,9 @@ class MainActivity : TauriActivity() {
     }
 
     private fun scheduleMainDnsSync(delayMs: Long, force: Boolean = false) {
+        // ProxyVpnService maintains its own non-VPN NetworkCallback while VPN is active;
+        // avoid duplicate DNS sync bursts when VPN is running unless explicitly forced on resume.
+        if (!force && ProxyVpnService.isVpnRunning) return
         synchronized(dnsSyncLock) {
             pendingDnsSync?.cancel(false)
             try {
@@ -289,12 +302,20 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        attachedWebView = null
         unregisterMainNetworkCallback()
         synchronized(dnsSyncLock) {
             pendingDnsSync?.cancel(false)
             pendingDnsSync = null
         }
         dnsSyncExecutor.shutdownNow()
+        iconExecutor.shutdownNow()
+        synchronized(pendingAppsLock) {
+            pendingAppsResults.clear()
+        }
+        synchronized(pendingIconsLock) {
+            pendingIconsResults.clear()
+        }
         ProxyVpnService.stateListener = null
         super.onDestroy()
     }
@@ -334,6 +355,7 @@ class MainActivity : TauriActivity() {
                 }
             }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (!ready) {
                     VpnWidgetProvider.updateAllWidgets(this, running = false, connecting = false)
                     return@runOnUiThread
@@ -584,6 +606,9 @@ class MainActivity : TauriActivity() {
             val latch = CountDownLatch(1)
             runOnUiThread {
                 try {
+                    if (isFinishing || isDestroyed) {
+                        return@runOnUiThread
+                    }
                     val cm = getSystemService(ClipboardManager::class.java)
                     if (cm != null) {
                         cm.setPrimaryClip(ClipData.newPlainText("PrismRay", value))
@@ -638,9 +663,13 @@ class MainActivity : TauriActivity() {
             }
             val subtitle = reason?.takeIf { it.isNotBlank() } ?: "Confirm biometrics to protect PrismRay key"
             runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    dispatchBiometricEnrollResult(false, "Activity is no longer active")
+                    return@runOnUiThread
+                }
                 var stagedAlias: String? = null
                 try {
-                    val (alias, cipher) = AndroidBiometricCrypto.prepareStagedEncryptCipher()
+                    val (alias, cipher) = AndroidBiometricCrypto.prepareStagedEncryptCipher(this@MainActivity)
                     stagedAlias = alias
                     val executor = ContextCompat.getMainExecutor(this@MainActivity)
                     val prompt = BiometricPrompt(
@@ -699,6 +728,10 @@ class MainActivity : TauriActivity() {
         fun authenticateBiometric(reason: String?): Boolean {
             val subtitle = reason?.takeIf { it.isNotBlank() } ?: "Unlock PrismRay"
             runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    dispatchBiometricResult(false, "Activity is no longer active")
+                    return@runOnUiThread
+                }
                 try {
                     val cipher = AndroidBiometricCrypto.prepareDecryptCipher(this@MainActivity)
                     val executor = ContextCompat.getMainExecutor(this@MainActivity)
@@ -935,11 +968,16 @@ class MainActivity : TauriActivity() {
 
         @JavascriptInterface
         fun stopVpn(): Boolean {
-            val intent = Intent(this@MainActivity, ProxyVpnService::class.java).apply {
-                action = ProxyVpnService.ACTION_STOP
+            return try {
+                val intent = Intent(this@MainActivity, ProxyVpnService::class.java).apply {
+                    action = ProxyVpnService.ACTION_STOP
+                }
+                startService(intent)
+                true
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to deliver ACTION_STOP to ProxyVpnService: ${err.message}")
+                false
             }
-            startService(intent)
-            return true
         }
 
         @JavascriptInterface
@@ -1052,12 +1090,14 @@ class MainActivity : TauriActivity() {
             }
             Thread({
                 var conn: HttpURLConnection? = null
+                var tmpFile: File? = null
                 try {
                     dispatchApkUpdateEvent("downloading", 0, "")
                     val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
-                    val tmpFile = File(updatesDir, "prismray-update.apk.tmp")
+                    val staging = File(updatesDir, "prismray-update.apk.tmp")
+                    tmpFile = staging
                     val targetFile = File(updatesDir, "prismray-update.apk")
-                    if (tmpFile.exists()) tmpFile.delete()
+                    if (staging.exists()) staging.delete()
 
                     // Follow up to 5 HTTPS redirects restricted to PrismRay release / GitHub release CDN hosts.
                     val maxApkBytes = 256L * 1024L * 1024L
@@ -1103,7 +1143,7 @@ class MainActivity : TauriActivity() {
                     var lastPct = -1
                     val buf = ByteArray(32 * 1024)
                     conn!!.inputStream.use { input ->
-                        FileOutputStream(tmpFile).use { output ->
+                        FileOutputStream(staging).use { output ->
                             while (true) {
                                 val n = input.read(buf)
                                 if (n <= 0) break
@@ -1129,18 +1169,18 @@ class MainActivity : TauriActivity() {
                     dispatchApkUpdateEvent("verifying", 100, "", downloadedBytes, totalBytes)
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     if (actualSha != normalizedSha) {
-                        tmpFile.delete()
+                        staging.delete()
                         throw SecurityException("APK SHA-256 mismatch (expected $normalizedSha, got $actualSha)")
                     }
-                    val archiveInfo = packageManager.getPackageArchiveInfo(tmpFile.absolutePath, 0)
+                    val archiveInfo = packageManager.getPackageArchiveInfo(staging.absolutePath, 0)
                     if (archiveInfo == null || archiveInfo.packageName != packageName) {
-                        tmpFile.delete()
+                        staging.delete()
                         throw SecurityException("APK package mismatch (expected $packageName, got ${archiveInfo?.packageName})")
                     }
                     if (targetFile.exists()) targetFile.delete()
-                    if (!tmpFile.renameTo(targetFile)) {
-                        tmpFile.copyTo(targetFile, overwrite = true)
-                        tmpFile.delete()
+                    if (!staging.renameTo(targetFile)) {
+                        staging.copyTo(targetFile, overwrite = true)
+                        staging.delete()
                     }
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
@@ -1188,6 +1228,10 @@ class MainActivity : TauriActivity() {
                         conn?.disconnect()
                     } catch (_: Throwable) {
                     }
+                    try {
+                        tmpFile?.let { if (it.exists()) it.delete() }
+                    } catch (_: Throwable) {
+                    }
                     apkUpdateInFlight.set(false)
                 }
             }, "prismray-apk-update").apply {
@@ -1207,10 +1251,9 @@ class MainActivity : TauriActivity() {
                 } catch (_: Throwable) {
                     "[]"
                 }
-                if (pendingAppsResults.size > 8) {
-                    pendingAppsResults.clear()
+                synchronized(pendingAppsLock) {
+                    pendingAppsResults[reqId] = appsJson
                 }
-                pendingAppsResults[reqId] = appsJson
                 val payload = JSONObject()
                     .put("requestId", reqId)
                     .toString()
@@ -1232,7 +1275,9 @@ class MainActivity : TauriActivity() {
         fun takeInstalledAppsResult(requestId: String?): String {
             val reqId = requestId?.trim().orEmpty()
             if (reqId.isEmpty()) return ""
-            return pendingAppsResults.remove(reqId) ?: ""
+            return synchronized(pendingAppsLock) {
+                pendingAppsResults.remove(reqId) ?: ""
+            }
         }
 
         @JavascriptInterface
@@ -1261,6 +1306,44 @@ class MainActivity : TauriActivity() {
                 arr.put(obj)
             }
             return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun getAppIconsAsync(requestId: String?, packagesJson: String?): Boolean {
+            val reqId = requestId?.trim().orEmpty()
+            if (reqId.isEmpty()) return false
+            return try {
+                iconExecutor.execute {
+                    val iconsJson = try {
+                        getAppIcons(packagesJson)
+                    } catch (_: Throwable) {
+                        "{}"
+                    }
+                    synchronized(pendingIconsLock) {
+                        pendingIconsResults[reqId] = iconsJson
+                    }
+                    val payload = JSONObject().put("requestId", reqId).toString()
+                    val js = "window.dispatchEvent(new CustomEvent('prismray-android-app-icons',{detail:$payload}));"
+                    attachedWebView?.post {
+                        try {
+                            attachedWebView?.evaluateJavascript(js, null)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                true
+            } catch (_: RejectedExecutionException) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun takeAppIconsResult(requestId: String?): String {
+            val reqId = requestId?.trim().orEmpty()
+            if (reqId.isEmpty()) return ""
+            return synchronized(pendingIconsLock) {
+                pendingIconsResults.remove(reqId) ?: ""
+            }
         }
 
         @JavascriptInterface

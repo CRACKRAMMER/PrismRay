@@ -69,26 +69,53 @@ def _resolve_appimage_runtime_sha256(arch: str, *, allow_network: bool = True) -
     return None
 
 
-def _verify_runtime_payload(data: bytes, expected_sha256: str | None) -> None:
+class _RuntimeVerificationError(RuntimeError):
+    """Raised when an AppImage runtime fails ELF or SHA-256 verification (never retried/swallowed)."""
+
+
+def _verify_runtime_payload(
+    data: bytes,
+    expected_sha256: str | None,
+    *,
+    allow_unverified: bool = False,
+) -> None:
     if len(data) <= 100_000 or data[:4] != b"\x7fELF":
-        raise RuntimeError(f"Invalid AppImage runtime payload ({len(data)} bytes)")
+        raise _RuntimeVerificationError(f"Invalid AppImage runtime payload ({len(data)} bytes)")
     if expected_sha256:
         actual = hashlib.sha256(data).hexdigest().lower()
         if actual != expected_sha256:
-            raise RuntimeError(
+            raise _RuntimeVerificationError(
                 f"AppImage runtime SHA-256 mismatch: expected {expected_sha256}, got {actual}"
             )
+    elif not allow_unverified:
+        raise _RuntimeVerificationError(
+            "Refusing to use unverified AppImage runtime (missing SHA-256 digest; "
+            "pass --allow-unverified or set PRISMRAY_APPIMAGE_RUNTIME_SHA256)"
+        )
 
 
-def ensure_appimage_runtime(rust_target: str, *, cache_dir: Path | None = None) -> Path | None:
+def ensure_appimage_runtime(
+    rust_target: str,
+    *,
+    cache_dir: Path | None = None,
+    allow_unverified: bool = False,
+) -> Path | None:
     """Cache AppImage type2-runtime locally so appimagetool never fails on transient GitHub hiccups."""
+    arch = APPIMAGE_RUNTIME_ARCH.get(rust_target)
+    pinned_sha256 = _resolve_appimage_runtime_sha256(arch, allow_network=False) if arch else None
+
     existing = os.environ.get("LDAI_RUNTIME_FILE", "").strip()
     if existing:
         existing_path = Path(existing)
-        if existing_path.is_file() and existing_path.stat().st_size > 100_000:
-            return existing_path
+        if not existing_path.is_file() or existing_path.stat().st_size <= 100_000:
+            raise RuntimeError(f"LDAI_RUNTIME_FILE is missing or invalid: {existing_path}")
+        _verify_runtime_payload(
+            existing_path.read_bytes(),
+            pinned_sha256,
+            allow_unverified=True,
+        )
+        return existing_path
 
-    arch = APPIMAGE_RUNTIME_ARCH.get(rust_target)
     if not arch:
         return None
 
@@ -96,16 +123,20 @@ def ensure_appimage_runtime(rust_target: str, *, cache_dir: Path | None = None) 
         xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
         cache_dir = (Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")) / "tauri"
 
-    pinned_sha256 = _resolve_appimage_runtime_sha256(arch, allow_network=False)
     dest = cache_dir / f"runtime-{arch}"
     if dest.is_file() and dest.stat().st_size > 100_000:
         try:
-            _verify_runtime_payload(dest.read_bytes(), pinned_sha256)
+            _verify_runtime_payload(dest.read_bytes(), pinned_sha256, allow_unverified=True)
             return dest
         except Exception:  # noqa: BLE001
             pass
 
     expected_sha256 = pinned_sha256 or _resolve_appimage_runtime_sha256(arch, allow_network=True)
+    if not expected_sha256 and not allow_unverified:
+        raise RuntimeError(
+            f"Refusing to download AppImage runtime ({arch}) without SHA-256 digest; "
+            "set PRISMRAY_APPIMAGE_RUNTIME_SHA256 or pass --allow-unverified"
+        )
 
     url = APPIMAGE_RUNTIME_URL.format(arch=arch)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -117,7 +148,7 @@ def ensure_appimage_runtime(rust_target: str, *, cache_dir: Path | None = None) 
             req = urllib.request.Request(url, headers={"User-Agent": "PrismRay-AppImage-Builder/1.0"})
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = resp.read()
-            _verify_runtime_payload(data, expected_sha256)
+            _verify_runtime_payload(data, expected_sha256, allow_unverified=allow_unverified)
             fd, raw_tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
             tmp_path = Path(raw_tmp)
             try:
@@ -130,10 +161,14 @@ def ensure_appimage_runtime(rust_target: str, *, cache_dir: Path | None = None) 
                 if tmp_path is not None:
                     tmp_path.unlink(missing_ok=True)
             return dest
+        except _RuntimeVerificationError:
+            raise
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             if attempt < 3:
                 time.sleep(attempt * 2)
+    if not allow_unverified:
+        raise RuntimeError(f"Failed to download verified AppImage runtime from {url}: {last_err}")
     print(f"Warning: failed to pre-cache AppImage runtime from {url}: {last_err}", file=sys.stderr)
     return None
 
@@ -201,6 +236,7 @@ def build_appimage(
     clean_deps: bool = False,
     locked: bool = True,
     skip_verify: bool = False,
+    allow_unverified: bool = False,
 ) -> Path:
     """Bundle the Linux AppImage (with in-process Rust control plane), verify it, and stage output."""
     if not sys.platform.startswith("linux"):
@@ -254,7 +290,7 @@ def build_appimage(
     tauri_env = os.environ.copy()
     tauri_env["APPIMAGE_EXTRACT_AND_RUN"] = os.environ.get("APPIMAGE_EXTRACT_AND_RUN", "1")
     tauri_env["NO_STRIP"] = os.environ.get("NO_STRIP", "true")
-    runtime_file = ensure_appimage_runtime(resolved_target)
+    runtime_file = ensure_appimage_runtime(resolved_target, allow_unverified=allow_unverified)
     if runtime_file is not None:
         tauri_env["LDAI_RUNTIME_FILE"] = str(runtime_file)
 
@@ -329,6 +365,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip '--appimage-extract' Wayland client library check.",
     )
+    parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="Allow downloading the AppImage runtime without an upstream SHA-256 digest.",
+    )
     return parser.parse_args(argv)
 
 
@@ -342,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         clean_deps=args.clean_deps,
         locked=not args.unlocked,
         skip_verify=args.skip_verify,
+        allow_unverified=args.allow_unverified,
     )
     return 0
 

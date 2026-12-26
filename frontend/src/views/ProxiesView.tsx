@@ -36,11 +36,13 @@ import {
 import { type GroupConfig, type NodeConfig, type ProbeMode, androidBridge, api, formatApiError } from "../lib/api.ts";
 import {
   ALL_PROTOCOLS,
+  type LoadBalanceMode,
   type NodeFilterTab,
   type NodeHealthState,
   type NodeSortField,
   type SortDirection,
   buildNodeFilterTabs,
+  computeLoadBalancePool,
   formatLatency,
   formatSpeedMbps,
   getNodeHealthState,
@@ -48,6 +50,8 @@ import {
   nodeHasInsecureTLS,
   nodeHasTag,
   nodeMatchesFilterTabs,
+  normalizeLoadBalanceMode,
+  serializeLoadBalanceShards,
   sortNodesByMetric,
 } from "../lib/helpers.ts";
 import { duplicateNodeIds } from "../lib/nodeDedup.ts";
@@ -205,7 +209,16 @@ export function ProxiesView() {
   const [groupFailoverTrigger, setGroupFailoverTrigger] = useState<"high_latency_or_unavailable" | "unavailable_only">("high_latency_or_unavailable");
   const [groupHighLatencyInput, setGroupHighLatencyInput] = useState("");
   const [groupLoadBalanceShardsInput, setGroupLoadBalanceShardsInput] = useState("");
-  const [groupLoadBalanceMode, setGroupLoadBalanceMode] = useState<"random" | "round_robin" | "domain_hash">("random");
+  const [groupLoadBalanceMode, setGroupLoadBalanceMode] = useState<LoadBalanceMode>("round_robin");
+  const nodeMap = useMemo(() => {
+    const map = new Map<string, NodeConfig>();
+    for (const n of nodes) {
+      map.set(n.id, n);
+    }
+    return map;
+  }, [nodes]);
+  const nativeLbV1 = status?.capabilities?.native_load_balance !== false;
+  const nativeLbV2 = status?.capabilities?.native_load_balance_v2 !== false;
   const [groupDetourId, setGroupDetourId] = useState("");
   const [groupIntervalVal, setGroupIntervalVal] = useState(5);
   const [groupIntervalUnit, setGroupIntervalUnit] = useState<DurationUnit>("m");
@@ -845,7 +858,7 @@ export function ProxiesView() {
     setGroupFailoverTrigger("high_latency_or_unavailable");
     setGroupHighLatencyInput("");
     setGroupLoadBalanceShardsInput("");
-    setGroupLoadBalanceMode("random");
+    setGroupLoadBalanceMode("round_robin");
     setGroupDetourId("");
     setGroupIntervalVal(5);
     setGroupIntervalUnit("m");
@@ -891,9 +904,9 @@ export function ProxiesView() {
       g.load_balance_shards && g.load_balance_shards > 0 ? String(g.load_balance_shards) : "",
     );
     setGroupLoadBalanceMode(
-      g.load_balance_mode === "random" || g.load_balance_mode === "round_robin"
-        ? g.load_balance_mode
-        : "domain_hash",
+      strat === "loadbalance"
+        ? normalizeLoadBalanceMode(g.load_balance_mode, "domain_hash")
+        : "round_robin",
     );
     setGroupDetourId(g.detour_id || "");
     setGroupIntervalVal(parsedInt.value);
@@ -956,14 +969,9 @@ export function ProxiesView() {
         supportsTrigger && groupFailoverTrigger === "high_latency_or_unavailable" && Number.isFinite(parsedGroupHighLat) && parsedGroupHighLat > 0
           ? Math.min(10000, Math.max(100, parsedGroupHighLat))
           : 0;
-      const parsedLBShards =
-        groupLoadBalanceShardsInput.trim() === "" ? 0 : Math.round(Number(groupLoadBalanceShardsInput));
       const serializedLBShards =
-        groupStrategy === "loadbalance" &&
-        groupLoadBalanceMode === "domain_hash" &&
-        Number.isFinite(parsedLBShards) &&
-        parsedLBShards > 0
-          ? Math.min(36, Math.max(1, parsedLBShards))
+        groupStrategy === "loadbalance"
+          ? serializeLoadBalanceShards(groupLoadBalanceShardsInput, groupLoadBalanceMode, nativeLbV2)
           : 0;
       const serializedLBMode = groupStrategy === "loadbalance" ? groupLoadBalanceMode : "";
       const payload = {
@@ -1637,17 +1645,43 @@ export function ProxiesView() {
                               })}
                         </span>
                       ) : null}
-                      {strat === "loadbalance" ? (
-                        <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300 tabular-nums">
-                          {g.load_balance_mode === "random"
-                            ? tr("proxies.loadBalanceModeBadgeRandom", { count: (g.node_ids || []).length })
-                            : g.load_balance_mode === "round_robin"
-                              ? tr("proxies.loadBalanceModeBadgeRoundRobin", { count: (g.node_ids || []).length })
-                              : tr("proxies.loadBalanceShardsBadge", {
-                                  count: g.load_balance_shards && g.load_balance_shards > 0 ? Math.min(36, g.load_balance_shards) : 4,
-                                })}
-                        </span>
-                      ) : null}
+                      {strat === "loadbalance"
+                        ? (() => {
+                            const lbPool = computeLoadBalancePool(
+                              g.node_ids || [],
+                              nodeMap,
+                              g.load_balance_shards,
+                              g.load_balance_mode,
+                              nativeLbV1,
+                              nativeLbV2,
+                            );
+                            const poolTotal = lbPool.healthyCount > 0 ? lbPool.healthyCount : lbPool.totalCount;
+                            const countText = lbPool.limitedTopN
+                              ? tr("proxies.loadBalanceCountTopN", {
+                                  active: lbPool.activeCount,
+                                  total: poolTotal,
+                                })
+                              : tr("proxies.loadBalanceCountAll", { count: lbPool.activeCount });
+                            const modeBadgeText =
+                              lbPool.mode === "random"
+                                ? tr("proxies.loadBalanceModeBadgeRandom", { count: countText })
+                                : lbPool.mode === "round_robin"
+                                  ? tr("proxies.loadBalanceModeBadgeRoundRobin", { count: countText })
+                                  : tr("proxies.loadBalanceShardsBadge", { count: countText });
+                            return (
+                              <>
+                                <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300 tabular-nums">
+                                  {modeBadgeText}
+                                </span>
+                                {lbPool.degradedLegacy ? (
+                                  <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300">
+                                    {tr("proxies.loadBalanceLegacyFallbackBadge")}
+                                  </span>
+                                ) : null}
+                              </>
+                            );
+                          })()
+                        : null}
                       {g.detour_id ? (
                         <span
                           className="inline-flex shrink-0 max-w-[12rem] items-center truncate whitespace-nowrap rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[10px] font-medium leading-none text-primary"
@@ -1664,53 +1698,40 @@ export function ProxiesView() {
                           ? tr("proxies.lbRandomReadonlyHint")
                           : g.load_balance_mode === "round_robin"
                             ? tr("proxies.lbRoundRobinReadonlyHint")
-                            : tr("proxies.lbReadonlyHint", {
-                                count: Math.min(
-                                  g.load_balance_shards && g.load_balance_shards > 0 ? Math.min(36, g.load_balance_shards) : 4,
-                                  Math.max(1, (g.node_ids || []).length),
-                                ),
-                              })}
+                            : tr("proxies.lbReadonlyHint")}
                       </p>
                     ) : null}
 
                     {(() => {
                       const liveNodeId = isProxyRunning ? status?.live_group_nodes?.[g.id] : undefined;
-                      const isNativeLB =
-                        strat === "loadbalance" &&
-                        (g.load_balance_mode === "random" || g.load_balance_mode === "round_robin");
-                      const lbShardRank = new Map<string, number>();
-                      if (strat === "loadbalance") {
-                        const memberIds = g.node_ids || [];
-                        const healthy = memberIds.filter((id) => {
-                          const nd = nodes.find((item) => item.id === id);
-                          return nd && (nd.latency ?? 0) >= 0;
-                        });
-                        if (isNativeLB) {
-                          const pool = healthy.length > 0 ? healthy : memberIds;
-                          pool.forEach((id, sIdx) => lbShardRank.set(id, sIdx + 1));
-                        } else {
-                          const lbLimit =
-                            g.load_balance_shards && g.load_balance_shards > 0 ? Math.min(36, g.load_balance_shards) : 4;
-                          const activeShards = (healthy.length > 0 ? healthy : memberIds).slice(0, lbLimit);
-                          activeShards.forEach((id, sIdx) => lbShardRank.set(id, sIdx + 1));
-                        }
-                      }
+                      const lbPool =
+                        strat === "loadbalance"
+                          ? computeLoadBalancePool(
+                              g.node_ids || [],
+                              nodeMap,
+                              g.load_balance_shards,
+                              g.load_balance_mode,
+                              nativeLbV1,
+                              nativeLbV2,
+                            )
+                          : null;
                       return (
                         <div className="flex flex-wrap gap-1.5">
                           {(g.node_ids || []).map((nid, idx) => {
-                            const node = nodes.find((n) => n.id === nid);
+                            const node = nodeMap.get(nid);
                             if (!node) return null;
                             const healthState = getNodeHealthState(node.latency, highLatencyMs);
                             const health = getNodeHealthStyles(healthState);
-                            if (strat === "loadbalance") {
-                              const shardNo = lbShardRank.get(nid);
+                            if (strat === "loadbalance" && lbPool) {
+                              const activeRank = lbPool.activeRankMap.get(nid);
+                              const reserveRank = lbPool.reserveRankMap.get(nid);
                               return (
                                 <div
                                   key={nid}
                                   title={`${node.user_alias || node.name} · ${nodeHealthLabel(healthState)} (${formatLatency(node.latency)})`}
                                   className={[
                                     "inline-flex max-w-full select-none items-center gap-1.5 rounded-lg border px-2 py-1 text-left font-sans text-xs leading-none tabular-nums",
-                                    shardNo
+                                    activeRank
                                       ? "border-emerald-500/35 bg-emerald-500/8 text-foreground"
                                       : "border-border/70 bg-background/70 text-muted-foreground opacity-80",
                                   ].join(" ")}
@@ -1718,17 +1739,17 @@ export function ProxiesView() {
                                   <span
                                     className={[
                                       "inline-flex shrink-0 items-center rounded px-1 py-0.5 text-[10px] font-semibold leading-none tabular-nums",
-                                      shardNo
+                                      activeRank
                                         ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
                                         : "bg-muted text-muted-foreground",
                                     ].join(" ")}
                                   >
-                                    {isNativeLB
-                                      ? shardNo
-                                        ? "LB"
-                                        : tr("proxies.priorityRank", { rank: idx + 1 })
-                                      : shardNo
-                                        ? `S${shardNo}`
+                                    {activeRank
+                                      ? lbPool.mode === "domain_hash"
+                                        ? `S${activeRank}`
+                                        : "LB"
+                                      : reserveRank
+                                        ? tr("proxies.loadBalanceReserveRank", { rank: reserveRank })
                                         : tr("proxies.priorityRank", { rank: idx + 1 })}
                                   </span>
                                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${health.dotClass}`} aria-hidden="true" />
@@ -2117,6 +2138,7 @@ export function ProxiesView() {
               return (
                 <SwipeActionRow
                   key={n.id}
+                  actionsLabel={tr("mobile.actions")}
                   className={`rounded-[10px] border bg-card transition-colors ${
                     isInspected
                       ? "border-primary bg-accent/45 ring-1 ring-primary/40"
@@ -2448,6 +2470,7 @@ export function ProxiesView() {
             return (
               <SwipeActionRow
                 key={n.id}
+                actionsLabel={tr("mobile.actions")}
                 className="rounded-[10px]"
                 actions={[
                   {
@@ -2680,7 +2703,7 @@ export function ProxiesView() {
                       setGroupToleranceUnit("s");
                     } else if (next === "loadbalance") {
                       if (!editingGroupId) {
-                        setGroupLoadBalanceMode("random");
+                        setGroupLoadBalanceMode("round_robin");
                       }
                       setGroupIntervalVal(3);
                       setGroupIntervalUnit("m");
@@ -2700,7 +2723,7 @@ export function ProxiesView() {
                   <option value="loadbalance">loadbalance ({locale === "zh-CN" ? "负载均衡" : "Load Balance"})</option>
                 </Select>
                 {groupStrategy === "loadbalance" ? (
-                  <div className="space-y-2 pt-1">
+                  <div className="mt-1.5 space-y-2.5 rounded-[8px] border border-border/70 bg-muted/20 p-2.5">
                     <div className="space-y-1">
                       <div className="flex items-center gap-1.5">
                         <label
@@ -2718,40 +2741,50 @@ export function ProxiesView() {
                         id="group-lb-mode-select"
                         value={groupLoadBalanceMode}
                         onChange={(e) =>
-                          setGroupLoadBalanceMode(e.target.value as "random" | "round_robin" | "domain_hash")
+                          setGroupLoadBalanceMode(e.target.value as LoadBalanceMode)
                         }
                       >
-                        <option value="random">{tr("proxies.loadBalanceModeRandom")}</option>
                         <option value="round_robin">{tr("proxies.loadBalanceModeRoundRobin")}</option>
+                        <option value="random">{tr("proxies.loadBalanceModeRandom")}</option>
                         <option value="domain_hash">{tr("proxies.loadBalanceModeDomainHash")}</option>
                       </Select>
+                      <p className="text-[11px] leading-snug text-muted-foreground">
+                        {groupLoadBalanceMode === "round_robin"
+                          ? tr("proxies.loadBalanceModeDescRoundRobin")
+                          : groupLoadBalanceMode === "random"
+                            ? tr("proxies.loadBalanceModeDescRandom")
+                            : tr("proxies.loadBalanceModeDescDomainHash")}
+                      </p>
                     </div>
-                    {groupLoadBalanceMode === "domain_hash" ? (
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-1.5">
-                          <label
-                            className="text-xs font-medium text-muted-foreground"
-                            htmlFor="group-lb-shards-input"
-                          >
-                            {tr("proxies.loadBalanceShardsLabel")}
-                          </label>
-                          <HelpTip
-                            ariaLabel={tr("proxies.loadBalanceShardsLabel")}
-                            text={tr("proxies.loadBalanceShardsHint")}
-                          />
-                        </div>
-                        <Input
-                          id="group-lb-shards-input"
-                          type="number"
-                          min={1}
-                          max={36}
-                          step={1}
-                          value={groupLoadBalanceShardsInput}
-                          onChange={(e) => setGroupLoadBalanceShardsInput(e.target.value)}
-                          placeholder="4"
-                          className="font-mono text-xs"
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <label
+                          className="text-xs font-medium text-muted-foreground"
+                          htmlFor="group-lb-shards-input"
+                        >
+                          {tr("proxies.loadBalanceShardsLabel")}
+                        </label>
+                        <HelpTip
+                          ariaLabel={tr("proxies.loadBalanceShardsLabel")}
+                          text={tr("proxies.loadBalanceShardsHint")}
                         />
                       </div>
+                      <Input
+                        id="group-lb-shards-input"
+                        type="number"
+                        min={0}
+                        max={!nativeLbV2 && groupLoadBalanceMode === "domain_hash" ? 36 : 256}
+                        step={1}
+                        value={groupLoadBalanceShardsInput}
+                        onChange={(e) => setGroupLoadBalanceShardsInput(e.target.value)}
+                        placeholder={tr("proxies.loadBalanceShardsPlaceholder")}
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    {(!nativeLbV1 || (!nativeLbV2 && groupLoadBalanceMode === "domain_hash")) ? (
+                      <p className="text-[11px] leading-snug text-amber-700 dark:text-amber-300">
+                        {tr("proxies.loadBalanceLegacyCapHint")}
+                      </p>
                     ) : null}
                     <p className="text-[11px] leading-snug text-muted-foreground">
                       {groupLoadBalanceMode === "domain_hash"

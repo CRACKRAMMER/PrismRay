@@ -429,6 +429,7 @@ export function SubscriptionsView() {
               return (
                 <SwipeActionRow
                   key={sub.id}
+                  actionsLabel={tr("mobile.actions")}
                   className={`rounded-[10px] border bg-card transition-colors ${
                     isSelected ? "border-primary bg-accent/25" : "border-border"
                   }`}

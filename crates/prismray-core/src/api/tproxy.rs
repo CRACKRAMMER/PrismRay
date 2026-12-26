@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -199,7 +199,8 @@ fn normalize_router_mem_profile(raw: &str) -> String {
 }
 
 fn is_valid_fwmark(s: &str) -> bool {
-    let re = Regex::new(r"^0x[1-9a-fA-F][0-9a-fA-F]{0,7}$").unwrap();
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^0x[1-9a-fA-F][0-9a-fA-F]{0,7}$").unwrap());
     re.is_match(s.trim())
 }
 
@@ -208,7 +209,8 @@ fn parse_go_mem_limit_bytes(raw: &str) -> Result<i64, String> {
     if s.is_empty() {
         return Ok(0);
     }
-    let re = Regex::new(r"^([1-9][0-9]*)(KiB|MiB|GiB|KB|MB|GB|B)$").unwrap();
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^([1-9][0-9]*)(KiB|MiB|GiB|KB|MB|GB|B)$").unwrap());
     let Some(caps) = re.captures(s) else {
         return Err(format!(
             "无效的内存限制格式：{raw:?}（示例：32MiB、64MiB、128MiB）"
@@ -731,7 +733,40 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
     cfg: &RouterTProxyConfig,
     built_in_tailscale: bool,
     block_ipv6: bool,
-) -> String {
+) -> Result<String, String> {
+    let fwmark = cfg.fwmark.trim();
+    if !is_valid_fwmark(fwmark) {
+        return Err(format!("invalid fwmark: {:?}", cfg.fwmark));
+    }
+    if cfg.outbound_mark == 0 || cfg.outbound_mark > 0x7fff_ffff {
+        return Err(format!("invalid outbound_mark: {}", cfg.outbound_mark));
+    }
+    if cfg.mode == "tproxy" && !(1..=65535).contains(&cfg.tproxy_port) {
+        return Err(format!("invalid tproxy_port: {}", cfg.tproxy_port));
+    }
+    if cfg.dns_enabled && cfg.lan_relay_enabled && !(1..=65535).contains(&cfg.dns_port) {
+        return Err(format!("invalid dns_port: {}", cfg.dns_port));
+    }
+    let lan_iface = cfg.lan_iface.trim();
+    if cfg.lan_relay_enabled
+        && !lan_iface.is_empty()
+        && (!is_valid_interface_name(lan_iface)
+            || is_disallowed_outbound_interface(lan_iface)
+            || lan_iface.to_ascii_lowercase().starts_with("prismray"))
+    {
+        return Err(format!("invalid lan_iface: {:?}", cfg.lan_iface));
+    }
+    let lan_subnet_canon = if cfg.lan_relay_enabled && !cfg.lan_subnet.trim().is_empty() {
+        let parsed: Ipv4Net = cfg
+            .lan_subnet
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid lan_subnet: {:?}", cfg.lan_subnet))?;
+        parsed.trunc().to_string()
+    } else {
+        String::new()
+    };
+
     let out_mark_hex = format!("0x{:x}", cfg.outbound_mark);
     let mut private_cidrs: Vec<String> = vec!["0.0.0.0/8".into(), "10.0.0.0/8".into()];
     if !built_in_tailscale {
@@ -788,8 +823,7 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
     }
     if cfg.dns_enabled {
         b.push_str(&format!(
-            "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 meta mark set {} return\n",
-            cfg.fwmark
+            "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 meta mark set {fwmark} return\n"
         ));
     }
     b.push_str(&format!(
@@ -799,8 +833,7 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
     b.push_str("    udp dport { 67, 68, 9993, 41641 } return\n");
     b.push_str("    udp sport { 67, 68, 9993, 41641 } return\n");
     b.push_str(&format!(
-        "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} meta mark set {}\n",
-        cfg.fwmark
+        "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} meta mark set {fwmark}\n"
     ));
     b.push_str("  }\n");
 
@@ -809,24 +842,23 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
         b.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
         if cfg.mode == "tproxy" {
             b.push_str(&format!(
-                "    iifname \"lo\" meta mark {} meta l4proto tcp tproxy ip to 127.0.0.1:{} accept\n",
-                cfg.fwmark, cfg.tproxy_port
+                "    iifname \"lo\" meta mark {fwmark} meta l4proto tcp tproxy ip to 127.0.0.1:{} accept\n",
+                cfg.tproxy_port
             ));
             b.push_str(&format!(
-                "    iifname \"lo\" meta mark {} meta l4proto udp tproxy ip to 127.0.0.1:{} accept\n",
-                cfg.fwmark, cfg.tproxy_port
+                "    iifname \"lo\" meta mark {fwmark} meta l4proto udp tproxy ip to 127.0.0.1:{} accept\n",
+                cfg.tproxy_port
             ));
         }
-        if cfg.lan_relay_enabled && !cfg.lan_iface.is_empty() {
+        if cfg.lan_relay_enabled && !lan_iface.is_empty() {
             b.push_str(&format!(
-                "    iifname \"{}\" jump lan_prerouting\n",
-                cfg.lan_iface
+                "    iifname \"{lan_iface}\" jump lan_prerouting\n"
             ));
         }
         b.push_str("  }\n");
     }
 
-    if cfg.lan_relay_enabled && !cfg.lan_iface.is_empty() {
+    if cfg.lan_relay_enabled && !lan_iface.is_empty() {
         b.push_str("  chain lan_prerouting {\n");
         let mut all_src = cfg.bypass_src_cidrs.clone();
         all_src.extend(cfg.extra_bypass_src.iter().cloned());
@@ -842,17 +874,16 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
         if cfg.dns_enabled {
             if cfg.mode == "tproxy" {
                 b.push_str(&format!(
-                    "    meta nfproto ipv4 meta l4proto tcp th dport 53 tproxy ip to 127.0.0.1:{} meta mark set {} accept\n",
-                    cfg.tproxy_port, cfg.fwmark
+                    "    meta nfproto ipv4 meta l4proto tcp th dport 53 tproxy ip to 127.0.0.1:{} meta mark set {fwmark} accept\n",
+                    cfg.tproxy_port
                 ));
                 b.push_str(&format!(
-                    "    meta nfproto ipv4 meta l4proto udp th dport 53 tproxy ip to 127.0.0.1:{} meta mark set {} accept\n",
-                    cfg.tproxy_port, cfg.fwmark
+                    "    meta nfproto ipv4 meta l4proto udp th dport 53 tproxy ip to 127.0.0.1:{} meta mark set {fwmark} accept\n",
+                    cfg.tproxy_port
                 ));
             } else {
                 b.push_str(&format!(
-                    "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 meta mark set {} return\n",
-                    cfg.fwmark
+                    "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 meta mark set {fwmark} return\n"
                 ));
             }
         }
@@ -864,21 +895,19 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
         b.push_str("    udp sport { 67, 68, 9993, 41641 } return\n");
         if cfg.mode == "tproxy" {
             b.push_str(&format!(
-                "    meta nfproto ipv4 meta l4proto tcp socket transparent 1 meta mark set {} accept\n",
-                cfg.fwmark
+                "    meta nfproto ipv4 meta l4proto tcp socket transparent 1 meta mark set {fwmark} accept\n"
             ));
             b.push_str(&format!(
-                "    meta nfproto ipv4 meta l4proto tcp tproxy ip to 127.0.0.1:{} meta mark set {} accept\n",
-                cfg.tproxy_port, cfg.fwmark
+                "    meta nfproto ipv4 meta l4proto tcp tproxy ip to 127.0.0.1:{} meta mark set {fwmark} accept\n",
+                cfg.tproxy_port
             ));
             b.push_str(&format!(
-                "    meta nfproto ipv4 meta l4proto udp tproxy ip to 127.0.0.1:{} meta mark set {} accept\n",
-                cfg.tproxy_port, cfg.fwmark
+                "    meta nfproto ipv4 meta l4proto udp tproxy ip to 127.0.0.1:{} meta mark set {fwmark} accept\n",
+                cfg.tproxy_port
             ));
         } else {
             b.push_str(&format!(
-                "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} meta mark set {}\n",
-                cfg.fwmark
+                "    meta nfproto ipv4 meta l4proto {{ tcp, udp }} meta mark set {fwmark}\n"
             ));
         }
         b.push_str("  }\n");
@@ -887,22 +916,21 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
             b.push_str("  chain input {\n");
             b.push_str("    type filter hook input priority filter; policy accept;\n");
             b.push_str(&format!(
-                "    iifname != {{ \"lo\", \"{}\" }} meta l4proto {{ tcp, udp }} th dport {} drop\n",
-                cfg.lan_iface, cfg.dns_port
+                "    iifname != {{ \"lo\", \"{lan_iface}\" }} meta l4proto {{ tcp, udp }} th dport {} drop\n",
+                cfg.dns_port
             ));
             b.push_str("  }\n");
             b.push_str("  chain prerouting_dns_nat {\n");
             b.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
             if !all_src.is_empty() {
                 b.push_str(&format!(
-                    "    iifname \"{}\" ip saddr {{ {} }} return\n",
-                    cfg.lan_iface,
+                    "    iifname \"{lan_iface}\" ip saddr {{ {} }} return\n",
                     all_src.join(", ")
                 ));
             }
             b.push_str(&format!(
-                "    iifname \"{}\" fib daddr type local meta l4proto {{ tcp, udp }} th dport 53 redirect to :{}\n",
-                cfg.lan_iface, cfg.dns_port
+                "    iifname \"{lan_iface}\" fib daddr type local meta l4proto {{ tcp, udp }} th dport 53 redirect to :{}\n",
+                cfg.dns_port
             ));
             b.push_str("  }\n");
         }
@@ -911,92 +939,117 @@ pub fn build_desktop_tproxy_nft_ruleset_with_options(
         b.push_str("    type filter hook forward priority filter; policy accept;\n");
         if block_ipv6 {
             b.push_str(&format!(
-                "    iifname \"{}\" meta nfproto ipv6 ip6 daddr 2000::/3 reject with icmpv6 admin-prohibited\n",
-                cfg.lan_iface
+                "    iifname \"{lan_iface}\" meta nfproto ipv6 ip6 daddr 2000::/3 reject with icmpv6 admin-prohibited\n"
             ));
         }
         b.push_str("    tcp flags syn tcp option maxseg size set rt mtu\n");
         b.push_str("    ct state established,related accept\n");
-        b.push_str(&format!("    iifname \"{}\" accept\n", cfg.lan_iface));
+        b.push_str(&format!("    iifname \"{lan_iface}\" accept\n"));
         if cfg.mode != "tproxy" {
             b.push_str("    iifname \"prismray0\" accept\n");
             b.push_str("    oifname \"prismray0\" accept\n");
         }
         b.push_str("  }\n");
 
-        if !cfg.lan_subnet.is_empty() {
+        if !lan_subnet_canon.is_empty() {
             b.push_str("  chain postrouting {\n");
             b.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
             b.push_str(&format!(
-                "    oifname != {{ \"lo\", \"prismray0\" }} ip saddr {} ip daddr != {} masquerade\n",
-                cfg.lan_subnet, cfg.lan_subnet
+                "    oifname != {{ \"lo\", \"prismray0\" }} ip saddr {lan_subnet_canon} ip daddr != {lan_subnet_canon} masquerade\n"
             ));
             b.push_str("  }\n");
         }
     }
     b.push_str("}\n");
-    b
+    Ok(b)
+}
+
+fn resolve_trusted_tproxy_tools() -> Result<(String, String, String), String> {
+    let nft_bin =
+        tun::find_admin_tool("nft").ok_or_else(|| "nft 未在受信任系统路径中找到".to_string())?;
+    let ip_bin =
+        tun::find_admin_tool("ip").ok_or_else(|| "ip 未在受信任系统路径中找到".to_string())?;
+    let sysctl_bin = tun::find_admin_tool("sysctl").unwrap_or_else(|| "/sbin/sysctl".into());
+    Ok((nft_bin, ip_bin, sysctl_bin))
 }
 
 fn build_desktop_tproxy_up_script(
     cfg: &RouterTProxyConfig,
     built_in_tailscale: bool,
     block_ipv6: bool,
-) -> String {
+) -> Result<String, String> {
+    if !(10..=65000).contains(&cfg.route_table) || matches!(cfg.route_table, 253..=255) {
+        return Err(format!("invalid route_table: {}", cfg.route_table));
+    }
+    if !(100..=32760).contains(&cfg.route_pref) {
+        return Err(format!("invalid route_pref: {}", cfg.route_pref));
+    }
     let nft_rules =
-        build_desktop_tproxy_nft_ruleset_with_options(cfg, built_in_tailscale, block_ipv6);
+        build_desktop_tproxy_nft_ruleset_with_options(cfg, built_in_tailscale, block_ipv6)?;
+    let (nft_bin, ip_bin, sysctl_bin) = resolve_trusted_tproxy_tools()?;
+    let fwmark = cfg.fwmark.trim();
+    let lan_iface = cfg.lan_iface.trim();
+
     let mut b = String::new();
     b.push_str("#!/bin/sh\nset -eu\n");
     b.push_str(&format!(
-        "nft delete table inet {DESKTOP_TPROXY_TABLE_NAME} 2>/dev/null || true\n"
+        "\"{nft_bin}\" delete table inet {DESKTOP_TPROXY_TABLE_NAME} 2>/dev/null || true\n"
     ));
     b.push_str(&format!(
-        "while ip rule del fwmark {} lookup {} 2>/dev/null; do :; done\n",
-        cfg.fwmark, cfg.route_table
+        "while \"{ip_bin}\" rule del fwmark {fwmark} lookup {} 2>/dev/null; do :; done\n",
+        cfg.route_table
     ));
     b.push_str(&format!(
-        "ip route flush table {} 2>/dev/null || true\n",
+        "\"{ip_bin}\" route flush table {} 2>/dev/null || true\n",
         cfg.route_table
     ));
     if cfg.mode == "tproxy" {
         b.push_str(&format!(
-            "ip route replace local 0.0.0.0/0 dev lo table {}\n",
+            "\"{ip_bin}\" route replace local 0.0.0.0/0 dev lo table {}\n",
             cfg.route_table
         ));
     } else {
-        b.push_str("ip link set dev prismray0 up 2>/dev/null || true\n");
-        b.push_str("sysctl -w net.ipv4.conf.prismray0.rp_filter=0 >/dev/null 2>&1 || true\n");
         b.push_str(&format!(
-            "ip route replace default dev prismray0 table {}\n",
+            "\"{ip_bin}\" link set dev prismray0 up 2>/dev/null || true\n"
+        ));
+        b.push_str(&format!(
+            "\"{sysctl_bin}\" -w net.ipv4.conf.prismray0.rp_filter=0 >/dev/null 2>&1 || true\n"
+        ));
+        b.push_str(&format!(
+            "\"{ip_bin}\" route replace default dev prismray0 table {}\n",
             cfg.route_table
         ));
     }
     if cfg.lan_relay_enabled {
         b.push_str(&format!(
-            "if [ ! -f \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" ] && [ -r /proc/sys/net/ipv4/ip_forward ]; then cat /proc/sys/net/ipv4/ip_forward > \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" 2>/dev/null || true; fi\n"
+            "if [ ! -f \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" ] && [ -r /proc/sys/net/ipv4/ip_forward ]; then /bin/cat /proc/sys/net/ipv4/ip_forward > \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" 2>/dev/null || true; fi\n"
         ));
-        b.push_str("sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true\n");
-        b.push_str("sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true\n");
-        b.push_str("sysctl -w net.ipv4.conf.all.send_redirects=0 >/dev/null 2>&1 || true\n");
-        if !cfg.lan_iface.is_empty() {
+        b.push_str(&format!(
+            "\"{sysctl_bin}\" -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true\n"
+        ));
+        b.push_str(&format!(
+            "\"{sysctl_bin}\" -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true\n"
+        ));
+        b.push_str(&format!(
+            "\"{sysctl_bin}\" -w net.ipv4.conf.all.send_redirects=0 >/dev/null 2>&1 || true\n"
+        ));
+        if !lan_iface.is_empty() {
             b.push_str(&format!(
-                "sysctl -w net.ipv4.conf.{}.rp_filter=0 >/dev/null 2>&1 || true\n",
-                cfg.lan_iface
+                "\"{sysctl_bin}\" -w net.ipv4.conf.{lan_iface}.rp_filter=0 >/dev/null 2>&1 || true\n"
             ));
             b.push_str(&format!(
-                "sysctl -w net.ipv4.conf.{}.send_redirects=0 >/dev/null 2>&1 || true\n",
-                cfg.lan_iface
+                "\"{sysctl_bin}\" -w net.ipv4.conf.{lan_iface}.send_redirects=0 >/dev/null 2>&1 || true\n"
             ));
         }
     }
     b.push_str(&format!(
-        "ip rule add fwmark {} lookup {} pref {}\n",
-        cfg.fwmark, cfg.route_table, cfg.route_pref
+        "\"{ip_bin}\" rule add fwmark {fwmark} lookup {} pref {}\n",
+        cfg.route_table, cfg.route_pref
     ));
-    b.push_str("nft -f - <<'PRISMRAY_NFT_EOF'\n");
+    b.push_str(&format!("\"{nft_bin}\" -f - <<'PRISMRAY_NFT_EOF'\n"));
     b.push_str(&nft_rules);
     b.push_str("PRISMRAY_NFT_EOF\n");
-    b
+    Ok(b)
 }
 
 fn build_desktop_tproxy_down_script(fwmark_in: &str, table_in: i32) -> String {
@@ -1010,12 +1063,15 @@ fn build_desktop_tproxy_down_script(fwmark_in: &str, table_in: i32) -> String {
     } else {
         2179
     };
+    let nft_bin = tun::find_admin_tool("nft").unwrap_or_else(|| "/usr/sbin/nft".into());
+    let ip_bin = tun::find_admin_tool("ip").unwrap_or_else(|| "/usr/sbin/ip".into());
+    let sysctl_bin = tun::find_admin_tool("sysctl").unwrap_or_else(|| "/sbin/sysctl".into());
     format!(
         "#!/bin/sh\nset -eu\n\
-nft delete table inet {DESKTOP_TPROXY_TABLE_NAME} 2>/dev/null || true\n\
-while ip rule del fwmark {fwmark} lookup {table} 2>/dev/null; do :; done\n\
-ip route flush table {table} 2>/dev/null || true\n\
-if [ -f \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" ]; then prev_fwd=\"$(cat \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" 2>/dev/null || echo 0)\"; rm -f \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\"; [ \"$prev_fwd\" = \"0\" ] && sysctl -w net.ipv4.ip_forward=0 >/dev/null 2>&1 || true; fi\n"
+\"{nft_bin}\" delete table inet {DESKTOP_TPROXY_TABLE_NAME} 2>/dev/null || true\n\
+while \"{ip_bin}\" rule del fwmark {fwmark} lookup {table} 2>/dev/null; do :; done\n\
+\"{ip_bin}\" route flush table {table} 2>/dev/null || true\n\
+if [ -f \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" ]; then prev_fwd=\"$(/bin/cat \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\" 2>/dev/null || echo 0)\"; /bin/rm -f \"{DESKTOP_IP_FORWARD_BACKUP_STATE}\"; [ \"$prev_fwd\" = \"0\" ] && \"{sysctl_bin}\" -w net.ipv4.ip_forward=0 >/dev/null 2>&1 || true; fi\n"
     )
 }
 
@@ -1031,11 +1087,40 @@ async fn run_desktop_tproxy_privileged(
     script: &str,
     sudo_pass: Option<&Zeroizing<Vec<u8>>>,
 ) -> Result<String, String> {
-    let base_dir = if !script_dir.as_os_str().is_empty() {
-        script_dir.join("tproxy")
-    } else {
-        std::env::temp_dir().join(format!("prismray-tproxy-{}", std::process::id()))
-    };
+    if script_dir.as_os_str().is_empty() {
+        return Err(
+            "refusing to execute privileged tproxy script without private runtime_dir".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        let parent_meta = std::fs::symlink_metadata(script_dir)
+            .map_err(|e| format!("invalid tproxy script_dir: {e}"))?;
+        if parent_meta.file_type().is_symlink()
+            || !parent_meta.is_dir()
+            || parent_meta.uid() != my_uid
+        {
+            return Err(
+                "tproxy script_dir must be a non-symlink directory owned by current user".into(),
+            );
+        }
+    }
+    let base_dir = script_dir.join("tproxy");
+    crate::fileutil::ensure_private_dir(&base_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        let base_meta = std::fs::symlink_metadata(&base_dir)
+            .map_err(|e| format!("invalid tproxy subdir: {e}"))?;
+        if base_meta.file_type().is_symlink() || !base_meta.is_dir() || base_meta.uid() != my_uid {
+            return Err(
+                "tproxy subdir must be a non-symlink directory owned by current user".into(),
+            );
+        }
+    }
     let tmp_path = base_dir.join(format!(
         "prismray-tproxy-{}.sh",
         crate::orchestrator::random_hex_secret(8)
@@ -1482,7 +1567,18 @@ impl ApiServer {
             return;
         }
         let (built_in_ts, block_v6) = self.desktop_transparent_runtime_flags(&cfg);
-        let script = build_desktop_tproxy_up_script(&cfg, built_in_ts, block_v6);
+        let script = match build_desktop_tproxy_up_script(&cfg, built_in_ts, block_v6) {
+            Ok(s) => s,
+            Err(e) => {
+                self.ensure_orchestrator().append_log(
+                    "tproxy",
+                    "error",
+                    &format!("桌面透明代理规则校验失败，已拒绝挂载：{e}"),
+                );
+                self.desktop_tproxy_mounted.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
         let sudo = self.effective_sudo_password();
         let rt_dir = self.runtime_dir();
         match run_desktop_tproxy_privileged(&rt_dir, &script, sudo.as_ref()).await {
@@ -1991,6 +2087,14 @@ impl ApiServer {
                 ));
             }
         }
+        for lis in self.store.list_listeners() {
+            if lis.enabled && lis.port == cfg.tproxy_port {
+                return Err(format!(
+                    "TPROXY 端口 {} 与已启用监听端口 {:?} 冲突",
+                    cfg.tproxy_port, lis.name
+                ));
+            }
+        }
         cfg.extra_bypass_dst =
             normalize_ipv4_cidr_list(&cfg.extra_bypass_dst, "自定义绕过目标网段")?;
 
@@ -2059,6 +2163,14 @@ impl ApiServer {
                         return Err(format!(
                             "LAN DNS 端口 {} 与控制面/Mixed/Clash API 端口冲突",
                             cfg.dns_port
+                        ));
+                    }
+                }
+                for lis in self.store.list_listeners() {
+                    if lis.enabled && lis.port == cfg.dns_port {
+                        return Err(format!(
+                            "LAN DNS 端口 {} 与已启用监听端口 {:?} 冲突",
+                            cfg.dns_port, lis.name
                         ));
                     }
                 }
@@ -2143,12 +2255,19 @@ impl ApiServer {
 
     async fn apply_router_tproxy_config(
         &self,
+        next: RouterTProxyConfig,
+    ) -> Result<(RouterTProxyConfig, RouterTProxyStatus), ApiError> {
+        let _op = self.op_mu.lock().await;
+        self.apply_router_tproxy_config_locked(next).await
+    }
+
+    async fn apply_router_tproxy_config_locked(
+        &self,
         mut next: RouterTProxyConfig,
     ) -> Result<(RouterTProxyConfig, RouterTProxyStatus), ApiError> {
         self.validate_router_tproxy_config(&mut next)
             .map_err(ApiError::bad_request)?;
         let (script_path, conf_path) = self.router_tproxy_paths();
-        let _op = self.op_mu.lock().await;
         self.check_runtime_available()?;
 
         let prev_conf_raw = std::fs::read(&conf_path).ok();
@@ -2258,7 +2377,8 @@ impl ApiServer {
 
         let st = orch.status();
         let rs = self.runtime_state();
-        let should_start = st.running || (next.enabled && !self.store.list_nodes().is_empty());
+        let should_start =
+            st.running || (next.enabled && self.store.count_nodes().unwrap_or(0) > 0);
         let pending = if should_start {
             match self
                 .prepare_runtime(&rs.active_node_id, &rs.active_group_id, false)
@@ -2301,11 +2421,18 @@ impl ApiServer {
 
     async fn apply_desktop_transparent_config(
         &self,
+        next: RouterTProxyConfig,
+    ) -> Result<(RouterTProxyConfig, RouterTProxyStatus), ApiError> {
+        let _op = self.op_mu.lock().await;
+        self.apply_desktop_transparent_config_locked(next).await
+    }
+
+    async fn apply_desktop_transparent_config_locked(
+        &self,
         mut next: RouterTProxyConfig,
     ) -> Result<(RouterTProxyConfig, RouterTProxyStatus), ApiError> {
         self.validate_desktop_tproxy_config(&mut next)
             .map_err(ApiError::bad_request)?;
-        let _op = self.op_mu.lock().await;
         self.check_runtime_available()?;
 
         let prev_cfg = self.load_desktop_tproxy_config();
@@ -2420,7 +2547,8 @@ impl ApiServer {
 
         let orch = self.ensure_orchestrator();
         let st = orch.status();
-        let should_reconcile = st.running || (next.enabled && !self.store.list_nodes().is_empty());
+        let should_reconcile =
+            st.running || (next.enabled && self.store.count_nodes().unwrap_or(0) > 0);
         let pending = if should_reconcile {
             match self
                 .prepare_runtime(
@@ -2472,7 +2600,16 @@ impl ApiServer {
                 )));
             }
             let (built_in_ts, block_v6) = self.desktop_transparent_runtime_flags(&next);
-            let up_script = build_desktop_tproxy_up_script(&next, built_in_ts, block_v6);
+            let up_script = match build_desktop_tproxy_up_script(&next, built_in_ts, block_v6) {
+                Ok(s) => s,
+                Err(detail) => {
+                    restore_settings();
+                    self.rollback_transparent_runtime(&st, true).await;
+                    return Err(ApiError::bad_request(format!(
+                        "桌面透明代理规则校验失败，已自动回滚：{detail}"
+                    )));
+                }
+            };
             let sudo = self.effective_sudo_password();
             let rt_dir = self.runtime_dir();
             if let Err(detail) =
@@ -2569,10 +2706,11 @@ pub async fn handle_router_tproxy_toggle(
     if !cap.supported {
         return Err(ApiError::bad_request(cap.reason));
     }
+    let _op = s.op_mu.lock().await;
     if s.is_linux_desktop_tproxy_mode() {
         let mut cfg = s.load_desktop_tproxy_config();
         cfg.enabled = req.enabled;
-        let (saved, status) = s.apply_desktop_transparent_config(cfg).await?;
+        let (saved, status) = s.apply_desktop_transparent_config_locked(cfg).await?;
         return Ok(Json(json!({
             "config": saved,
             "status": status,
@@ -2581,7 +2719,7 @@ pub async fn handle_router_tproxy_toggle(
     let (_, conf_path) = s.router_tproxy_paths();
     let mut cfg = parse_tproxy_conf_file(&conf_path).map_err(ApiError::internal)?;
     cfg.enabled = req.enabled;
-    let (saved, status) = s.apply_router_tproxy_config(cfg).await?;
+    let (saved, status) = s.apply_router_tproxy_config_locked(cfg).await?;
     Ok(Json(json!({
         "config": saved,
         "status": status,
@@ -2632,16 +2770,6 @@ pub async fn handle_router_tproxy_hwnat(
         ));
     }
     let (script_path, conf_path) = s.router_tproxy_paths();
-    if req.enabled {
-        if let Ok(cfg) = parse_tproxy_conf_file(&conf_path) {
-            if cfg.enabled {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "TPROXY 透明代理运行中禁止开启闭源 mtkhnat 硬件加速（会导致分流失效与断流），请先关闭 TPROXY",
-                ));
-            }
-        }
-    }
     let action = if req.enabled {
         "hwnat-restore"
     } else {
@@ -2649,6 +2777,16 @@ pub async fn handle_router_tproxy_hwnat(
     };
     {
         let _op = s.op_mu.lock().await;
+        if req.enabled {
+            if let Ok(cfg) = parse_tproxy_conf_file(&conf_path) {
+                if cfg.enabled {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "TPROXY 透明代理运行中禁止开启闭源 mtkhnat 硬件加速（会导致分流失效与断流），请先关闭 TPROXY",
+                    ));
+                }
+            }
+        }
         exec_router_tproxy(&script_path, action)
             .await
             .map_err(|d| ApiError::bad_gateway(format!("切换硬件加速失败：{d}")))?;
@@ -2675,6 +2813,28 @@ mod tests {
         assert!(parsed.hwnat_present);
         assert!(parsed.singbox_listening);
         assert!(parsed.dns_listening);
+    }
+
+    #[test]
+    fn desktop_tproxy_ruleset_rejects_injected_iface_and_subnet() {
+        let mut cfg = default_desktop_tproxy_config("mixed");
+        cfg.mode = "tproxy".into();
+        cfg.lan_relay_enabled = true;
+        cfg.lan_iface = "eth0\"; reboot #".into();
+        cfg.lan_subnet = "192.168.1.0/24".into();
+        assert!(build_desktop_tproxy_nft_ruleset_with_options(&cfg, false, false).is_err());
+
+        cfg.lan_iface = "eth0\nreboot".into();
+        assert!(build_desktop_tproxy_nft_ruleset_with_options(&cfg, false, false).is_err());
+
+        cfg.lan_iface = "eth0".into();
+        cfg.lan_subnet = "192.168.1.0/24; drop table".into();
+        assert!(build_desktop_tproxy_nft_ruleset_with_options(&cfg, false, false).is_err());
+
+        cfg.lan_subnet = "192.168.1.0/24".into();
+        let rules = build_desktop_tproxy_nft_ruleset_with_options(&cfg, false, false).unwrap();
+        assert!(rules.contains("iifname \"eth0\" jump lan_prerouting"));
+        assert!(rules.contains("ip saddr 192.168.1.0/24"));
     }
 }
 

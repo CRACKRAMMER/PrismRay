@@ -103,6 +103,8 @@ def main() -> int:
     args = parser.parse_args()
 
     abis = [a.strip() for a in args.abis.split(',') if a.strip()]
+    if not abis:
+        raise SystemExit('At least one ABI must be specified via --abis')
     for abi in abis:
         if abi not in ABI_TO_TAURI_TARGET:
             raise SystemExit(f'Unsupported ABI {abi!r} (expected arm64-v8a or x86_64)')
@@ -131,7 +133,11 @@ def main() -> int:
 
     if args.install:
         apk_root = ANDROID_PROJECT_DIR / 'app' / 'build' / 'outputs' / 'apk'
-        apks = sorted(apk_root.rglob('*-debug.apk'))
+        apks = sorted(
+            (p for p in apk_root.rglob('*-debug.apk') if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         if not apks:
             raise SystemExit(f'No debug APK found under {apk_root}')
         apk = next((p for p in apks if 'universal' in p.name.lower()), apks[0])

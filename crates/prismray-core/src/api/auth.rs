@@ -421,7 +421,7 @@ pub async fn handle_auth_login(
     };
     let ip = client_ip_str(connect_info);
     let auth_clone = auth.clone();
-    let pw = req.password;
+    let pw = Zeroizing::new(req.password);
     let token = tokio::task::spawn_blocking(move || auth_clone.login(&pw, &ip))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -550,7 +550,7 @@ pub async fn handle_put_session_policy(
     if let Some(want_auto) = req.auto_start_proxy_when_locked {
         if auth.appliance_supported() && want_auto != auth.appliance_auto_unlock_enabled() {
             let auth_clone = auth.clone();
-            let pw = req.current_password.clone();
+            let pw = Zeroizing::new(req.current_password);
             let ip = client_ip_str(connect_info);
             tokio::task::spawn_blocking(move || {
                 auth_clone.set_appliance_auto_unlock(want_auto, &pw, &ip)
@@ -561,7 +561,11 @@ pub async fn handle_put_session_policy(
         }
         pol.auto_start_proxy_when_locked = want_auto;
     }
-    auth.set_session_policy(pol).map_err(ApiError::internal)?;
+    let auth_save = auth.clone();
+    tokio::task::spawn_blocking(move || auth_save.set_session_policy(pol))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(ApiError::internal)?;
     let updated = auth.session_policy();
     Ok(Json(json!({
         "idle_lock_minutes": updated.idle_lock_minutes,
@@ -596,8 +600,9 @@ pub async fn handle_appliance_auto_unlock(
     }
     let ip = client_ip_str(connect_info);
     let auth_clone = auth.clone();
+    let pw = Zeroizing::new(req.current_password);
     tokio::task::spawn_blocking(move || {
-        auth_clone.set_appliance_auto_unlock(req.enabled, &req.current_password, &ip)
+        auth_clone.set_appliance_auto_unlock(req.enabled, &pw, &ip)
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
@@ -631,21 +636,23 @@ pub async fn handle_password_lock(
     };
     let ip = client_ip_str(connect_info);
     let auth_clone = auth.clone();
+    let password = Zeroizing::new(req.password);
+    let current_password = Zeroizing::new(req.current_password);
     let new_token = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         if req.enabled {
             if auth_clone.password_locked() {
-                auth_clone.change_password(&req.current_password, &req.password, &ip)?;
+                auth_clone.change_password(&current_password, &password, &ip)?;
             } else {
-                auth_clone.enable_password_lock(&req.password)?;
+                auth_clone.enable_password_lock(&password)?;
             }
             Ok(auth_clone.issue_session().ok().filter(|t| !t.is_empty()))
         } else {
-            let pw = if req.password.is_empty() {
-                req.current_password
+            let pw: &str = if password.is_empty() {
+                &current_password
             } else {
-                req.password
+                &password
             };
-            auth_clone.disable_password_lock(&pw, &ip)?;
+            auth_clone.disable_password_lock(pw, &ip)?;
             Ok(None)
         }
     })
@@ -697,9 +704,10 @@ pub async fn handle_biometric_config(
     let use_hardware = req.hardware_wrap || auth.mode() == MODE_ANDROID || s.mode() == MODE_ANDROID;
     let ip = client_ip_str(connect_info);
     let auth_clone = auth.clone();
+    let current_password = Zeroizing::new(req.current_password);
     if use_hardware {
         let kek_b64 = tokio::task::spawn_blocking(move || {
-            auth_clone.set_biometric_unlock_hardware(req.enabled, &req.current_password, &ip)
+            auth_clone.set_biometric_unlock_hardware(req.enabled, &current_password, &ip)
         })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -717,7 +725,7 @@ pub async fn handle_biometric_config(
         return Ok(Json(Value::Object(out)));
     }
     tokio::task::spawn_blocking(move || {
-        auth_clone.set_biometric_unlock(req.enabled, &req.current_password, &ip)
+        auth_clone.set_biometric_unlock(req.enabled, &current_password, &ip)
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
@@ -796,7 +804,7 @@ pub async fn handle_biometric_unlock(
         || s.mode() == MODE_ANDROID
         || !req.biometric_kek.trim().is_empty()
     {
-        let kek = req.biometric_kek.trim().to_string();
+        let kek = Zeroizing::new(req.biometric_kek.trim().to_string());
         if kek.is_empty() {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,

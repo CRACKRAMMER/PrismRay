@@ -151,6 +151,49 @@ fn decode_stat_entry(buf: &[u8]) -> Option<(String, i64)> {
     Some((name, value))
 }
 
+const MAX_XRAY_STATS_BODY: usize = 8 << 20;
+
+async fn send_query_stats_on_h2(
+    send_req: &mut h2::client::SendRequest<Bytes>,
+    api_addr: &str,
+    pattern: &str,
+    reset: bool,
+) -> Result<Vec<(String, i64)>, String> {
+    let req = Request::builder()
+        .method("POST")
+        .version(Version::HTTP_2)
+        .uri(format!(
+            "http://{api_addr}/xray.app.stats.command.StatsService/QueryStats"
+        ))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .map_err(|e| format!("xray stats req build: {e}"))?;
+
+    let (resp_fut, mut send_stream) = send_req
+        .send_request(req, false)
+        .map_err(|e| format!("xray stats send_request: {e}"))?;
+    let payload = encode_query_stats_request(pattern, reset);
+    send_stream
+        .send_data(Bytes::from(payload), true)
+        .map_err(|e| format!("xray stats send_data: {e}"))?;
+
+    let resp = resp_fut
+        .await
+        .map_err(|e| format!("xray stats response: {e}"))?;
+    let mut body = resp.into_body();
+    let mut raw = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|e| format!("xray stats body read: {e}"))?;
+        if raw.len().saturating_add(chunk.len()) > MAX_XRAY_STATS_BODY {
+            return Err("xray stats response exceeds 8 MiB".into());
+        }
+        raw.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(chunk.len());
+    }
+    decode_query_stats_response(&raw)
+}
+
 /// Calls `xray.app.stats.command.StatsService/QueryStats` directly over cleartext HTTP/2 (h2c),
 /// avoiding spawning the `xray` binary every second.
 pub async fn query_stats_grpc(
@@ -166,40 +209,13 @@ pub async fn query_stats_grpc(
         let (mut send_req, conn) = h2::client::handshake(tcp)
             .await
             .map_err(|e| format!("xray stats h2 handshake: {e}"))?;
-        tokio::spawn(async move {
+        let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
-
-        let req = Request::builder()
-            .method("POST")
-            .version(Version::HTTP_2)
-            .uri(format!(
-                "http://{api_addr}/xray.app.stats.command.StatsService/QueryStats"
-            ))
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(())
-            .map_err(|e| format!("xray stats req build: {e}"))?;
-
-        let (resp_fut, mut send_stream) = send_req
-            .send_request(req, false)
-            .map_err(|e| format!("xray stats send_request: {e}"))?;
-        let payload = encode_query_stats_request(pattern, reset);
-        send_stream
-            .send_data(Bytes::from(payload), true)
-            .map_err(|e| format!("xray stats send_data: {e}"))?;
-
-        let resp = resp_fut
-            .await
-            .map_err(|e| format!("xray stats response: {e}"))?;
-        let mut body = resp.into_body();
-        let mut raw = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.map_err(|e| format!("xray stats body read: {e}"))?;
-            raw.extend_from_slice(&chunk);
-            let _ = body.flow_control().release_capacity(chunk.len());
-        }
-        decode_query_stats_response(&raw)
+        let res = send_query_stats_on_h2(&mut send_req, api_addr, pattern, reset).await;
+        drop(send_req);
+        conn_task.abort();
+        res
     })
     .await
     .map_err(|_| "xray stats query timed out".to_string())?
@@ -261,14 +277,41 @@ impl StatsClient {
         let latest = Arc::clone(&self.latest);
         let tx = self.tx.clone();
         *guard = Some(tokio::spawn(async move {
+            struct AbortOnDrop(JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
             let mut ticker = tokio::time::interval(interval);
             let mut last = Instant::now();
+            let mut persistent: Option<(h2::client::SendRequest<Bytes>, AbortOnDrop)> = None;
             loop {
                 ticker.tick().await;
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                let entries = query_stats_grpc(&addr, "", true, Duration::from_secs(3))
-                    .await
-                    .unwrap_or_default();
+                let entries = tokio::time::timeout(Duration::from_secs(3), async {
+                    if persistent.is_none() {
+                        let tcp = TcpStream::connect(&addr).await.ok()?;
+                        let (send_req, conn) = h2::client::handshake(tcp).await.ok()?;
+                        let conn_task = AbortOnDrop(tokio::spawn(async move {
+                            let _ = conn.await;
+                        }));
+                        persistent = Some((send_req, conn_task));
+                    }
+                    let (send_req, conn_task) = persistent.take()?;
+                    let mut send_req = send_req.ready().await.ok()?;
+                    match send_query_stats_on_h2(&mut send_req, &addr, "", true).await {
+                        Ok(v) => {
+                            persistent = Some((send_req, conn_task));
+                            Some(v)
+                        }
+                        Err(_) => None,
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
                 let mut snap = aggregate_outbound_stats(&entries, now_ms);
                 let now = Instant::now();
                 let elapsed = now.duration_since(last).as_secs_f64().max(0.001);

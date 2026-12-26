@@ -31,6 +31,7 @@ use super::routing::{
     sanitize_ruleset_path, sync_routing_from_preferences, validate_ruleset_url, RoutingProfileMeta,
     ACTIVE_PROFILE_SETTING_KEY,
 };
+use super::subscriptions::validate_subscription_regex;
 use super::tools::is_valid_bind_host;
 use super::{new_random_id, ApiError, ApiServer};
 
@@ -122,8 +123,8 @@ pub struct FullBackup {
 }
 
 async fn encrypt_backup_payload(
-    plaintext: Vec<u8>,
-    passphrase: String,
+    plaintext: Zeroizing<Vec<u8>>,
+    passphrase: Zeroizing<String>,
 ) -> Result<EncryptedBackupEnvelope, ApiError> {
     if passphrase.chars().count() < 8 {
         return Err(ApiError::bad_request("加密口令至少需要 8 位字符"));
@@ -180,8 +181,8 @@ async fn encrypt_backup_payload(
 
 async fn decrypt_backup_envelope(
     env: EncryptedBackupEnvelope,
-    passphrase: String,
-) -> Result<Vec<u8>, ApiError> {
+    passphrase: Zeroizing<String>,
+) -> Result<Zeroizing<Vec<u8>>, ApiError> {
     if env.format != ENCRYPTED_BACKUP_FORMAT || env.version != ENCRYPTED_BACKUP_VERSION {
         return Err(ApiError::bad_request("unsupported encrypted backup format"));
     }
@@ -244,7 +245,7 @@ async fn decrypt_backup_envelope(
         .acquire()
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+    tokio::task::spawn_blocking(move || -> Result<Zeroizing<Vec<u8>>, ApiError> {
         let key = Zeroizing::new(
             derive_argon2id(&passphrase, &salt, kdf_mem, kdf_time, kdf_threads as u8)
                 .map_err(|e| ApiError::internal(e.to_string()))?,
@@ -260,6 +261,7 @@ async fn decrypt_backup_envelope(
                     aad: aad.as_bytes(),
                 },
             )
+            .map(Zeroizing::new)
             .map_err(|_| ApiError::bad_request("口令错误或加密备份文件已损坏"))
     })
     .await
@@ -295,7 +297,7 @@ struct BackupWrapperProbe {
 async fn unwrap_backup_payload(
     raw: &[u8],
     header_passphrase: &str,
-) -> Result<(Vec<u8>, bool), ApiError> {
+) -> Result<(Zeroizing<Vec<u8>>, bool), ApiError> {
     let trimmed = raw
         .iter()
         .position(|b| !b.is_ascii_whitespace())
@@ -307,11 +309,11 @@ async fn unwrap_backup_payload(
     if let Ok(wrapper) = serde_json::from_slice::<BackupWrapperProbe>(trimmed) {
         if let Some(env) = wrapper.envelope {
             if env.format == ENCRYPTED_BACKUP_FORMAT {
-                let pass = if wrapper.passphrase.is_empty() {
+                let pass = Zeroizing::new(if wrapper.passphrase.is_empty() {
                     header_passphrase.to_string()
                 } else {
                     wrapper.passphrase
-                };
+                });
                 let plain = decrypt_backup_envelope(env, pass).await?;
                 return Ok((plain, true));
             }
@@ -329,11 +331,92 @@ async fn unwrap_backup_payload(
                 nonce: wrapper.nonce,
                 ciphertext: wrapper.ciphertext,
             };
-            let plain = decrypt_backup_envelope(env, header_passphrase.to_string()).await?;
+            let plain =
+                decrypt_backup_envelope(env, Zeroizing::new(header_passphrase.to_string())).await?;
             return Ok((plain, true));
         }
     }
-    Ok((trimmed.to_vec(), false))
+    Ok((Zeroizing::new(trimmed.to_vec()), false))
+}
+
+fn is_safe_ruleset_ident(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.contains('\0')
+}
+
+fn validate_backup_subscriptions(subs: &[SubscriptionRecord]) -> Result<(), ApiError> {
+    for sub in subs {
+        let u = url::Url::parse(sub.url.trim()).map_err(|_| {
+            ApiError::bad_request(format!("invalid subscription url {:?}", sub.url))
+        })?;
+        if u.scheme() != "http" && u.scheme() != "https" {
+            return Err(ApiError::bad_request(format!(
+                "subscription url must use http or https: {:?}",
+                sub.url
+            )));
+        }
+        validate_subscription_regex(&sub.include_regex).map_err(ApiError::bad_request)?;
+        validate_subscription_regex(&sub.exclude_regex).map_err(ApiError::bad_request)?;
+    }
+    Ok(())
+}
+
+fn validate_backup_listener_ports(
+    listeners: &[ListenConfig],
+    cfg_snap: Option<&AppConfig>,
+) -> Result<(), ApiError> {
+    let mut used_binds: HashSet<(String, i32)> = HashSet::new();
+    let mut used_enabled_ports: HashSet<i32> = HashSet::new();
+    for l in listeners {
+        if !(1..=65535).contains(&l.port) {
+            return Err(ApiError::bad_request(format!(
+                "invalid listener port {}",
+                l.port
+            )));
+        }
+        if !is_valid_bind_host(&l.address) {
+            return Err(ApiError::bad_request(format!(
+                "invalid listener bind address {:?}",
+                l.address
+            )));
+        }
+        if !used_binds.insert((l.address.trim().to_ascii_lowercase(), l.port)) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate listener bind {}:{}",
+                l.address, l.port
+            )));
+        }
+        if l.enabled {
+            if !used_enabled_ports.insert(l.port) {
+                return Err(ApiError::bad_request(format!(
+                    "duplicate enabled listener port {}",
+                    l.port
+                )));
+            }
+            if let Some(c) = cfg_snap {
+                let reserved = [
+                    c.server.port as i32,
+                    c.sing_box.mixed_port as i32,
+                    c.sing_box.clash_api_port as i32,
+                    c.xray.socks_port as i32,
+                    c.xray.stats_port as i32,
+                    c.sing_box.tproxy_port as i32,
+                    c.sing_box.dns_port as i32,
+                ];
+                if l.port > 0 && reserved.contains(&l.port) {
+                    return Err(ApiError::bad_request(format!(
+                        "listener port {} conflicts with core service port",
+                        l.port
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_full_backup(b: &mut FullBackup) -> Result<(), ApiError> {
@@ -353,6 +436,7 @@ fn validate_full_backup(b: &mut FullBackup) -> Result<(), ApiError> {
             }
         }
     }
+    validate_backup_subscriptions(&b.subscriptions)?;
     for l in &mut b.listeners {
         if let Some(ref mut pol) = l.routing_policy {
             pol.normalize_and_validate()
@@ -503,6 +587,7 @@ impl ApiServer {
             .store
             .put_setting(ACTIVE_PROFILE_SETTING_KEY, &snap.active_profile_id);
         let _ = self.save_routing_profile(snap.routing);
+        self.invalidate_routing_profile_cache();
         match snap.prefs {
             Some(v) => {
                 let _ = self.store.put_setting("app.preferences", &v);
@@ -588,8 +673,10 @@ pub async fn handle_backup_export(
         );
         return Ok(resp);
     }
-    let plain_json = serde_json::to_vec(&payload).map_err(|e| ApiError::internal(e.to_string()))?;
-    let env = encrypt_backup_payload(plain_json, req.passphrase).await?;
+    let plain_json = Zeroizing::new(
+        serde_json::to_vec(&payload).map_err(|e| ApiError::internal(e.to_string()))?,
+    );
+    let env = encrypt_backup_payload(plain_json, Zeroizing::new(req.passphrase)).await?;
     let body = serde_json::to_vec(&env).map_err(|e| ApiError::internal(e.to_string()))?;
     let mut resp = Response::new(axum::body::Body::from(body));
     *resp.status_mut() = StatusCode::OK;
@@ -676,21 +763,8 @@ pub async fn handle_post_backup(
         validate_all_detours(check_nodes, check_groups).map_err(ApiError::bad_request)?;
     }
     if has_listeners {
-        let mut used_ports: HashSet<(String, i32)> = HashSet::new();
-        for l in &b.listeners {
-            if !is_valid_bind_host(&l.address) {
-                return Err(ApiError::bad_request(format!(
-                    "invalid listener bind address {:?}",
-                    l.address
-                )));
-            }
-            if !used_ports.insert((l.address.trim().to_ascii_lowercase(), l.port)) {
-                return Err(ApiError::bad_request(format!(
-                    "duplicate listener bind {}:{}",
-                    l.address, l.port
-                )));
-            }
-        }
+        let cfg_snap = s.config_snapshot();
+        validate_backup_listener_ports(&b.listeners, cfg_snap.as_ref())?;
     }
     if has_nodes || has_listeners {
         let restore_nodes = if has_nodes { &b.nodes } else { &prev_nodes };
@@ -805,12 +879,29 @@ pub async fn handle_post_backup(
                 }
             }
         }
+        s.invalidate_routing_profile_cache();
         if has_non_null_section(&top, "rule_sets") {
             let rs_dir = s.rule_set_dir();
+            let incoming_rs_ids: HashSet<&str> = b
+                .rule_sets
+                .iter()
+                .map(|rs| rs.id.trim())
+                .filter(|id| is_safe_ruleset_ident(id))
+                .collect();
+            if let Ok(existing_rs) = s.store.list_rule_sets() {
+                for old_rs in existing_rs {
+                    if !incoming_rs_ids.contains(old_rs.id.as_str()) {
+                        if let Err(e) = s.store.delete_rule_set(&old_rs.id) {
+                            s.apply_backup_rollback(rollback);
+                            return Err(ApiError::internal(e.to_string()));
+                        }
+                    }
+                }
+            }
             for rs in &b.rule_sets {
                 let id = rs.id.trim();
                 let tag = rs.tag.trim();
-                if id.is_empty() || tag.is_empty() {
+                if !is_safe_ruleset_ident(id) || !is_safe_ruleset_ident(tag) {
                     continue;
                 }
                 let clean_path = sanitize_ruleset_path(&rs_dir, tag, &rs.local_path)
@@ -1011,41 +1102,18 @@ async fn handle_merge_backup(
         }
     }
     if !b.listeners.is_empty() {
-        let mut merged_listeners: HashMap<String, (String, i32)> = s
+        let mut merged_listeners: HashMap<String, ListenConfig> = s
             .store
             .list_listeners()
             .into_iter()
-            .map(|l| (l.id, (l.address.trim().to_ascii_lowercase(), l.port)))
+            .map(|l| (l.id.clone(), l))
             .collect();
         for l in &b.listeners {
-            merged_listeners.insert(
-                l.id.clone(),
-                (l.address.trim().to_ascii_lowercase(), l.port),
-            );
+            merged_listeners.insert(l.id.clone(), l.clone());
         }
+        let all_listeners: Vec<ListenConfig> = merged_listeners.into_values().collect();
         let cfg_snap = s.config_snapshot();
-        let mut used_ports: HashSet<(String, i32)> = HashSet::new();
-        for (addr, port) in merged_listeners.values() {
-            if !used_ports.insert((addr.clone(), *port)) {
-                return Err(ApiError::bad_request(format!(
-                    "duplicate listener bind {addr}:{port}"
-                )));
-            }
-            if let Some(ref c) = cfg_snap {
-                let reserved = [
-                    c.server.port as i32,
-                    c.sing_box.mixed_port as i32,
-                    c.sing_box.clash_api_port as i32,
-                    c.xray.socks_port as i32,
-                    c.xray.stats_port as i32,
-                ];
-                if reserved.contains(port) {
-                    return Err(ApiError::bad_request(format!(
-                        "listener port {port} conflicts with core service port"
-                    )));
-                }
-            }
-        }
+        validate_backup_listener_ports(&all_listeners, cfg_snap.as_ref())?;
     }
     for g in &b.groups {
         if g.id.trim().is_empty() || g.name.trim().is_empty() {
@@ -1352,6 +1420,47 @@ pub async fn handle_restore(
     s.store
         .restore(&b.nodes, &b.listeners)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if !existing_groups.is_empty() {
+        let valid_node_ids: HashSet<&str> = b
+            .nodes
+            .iter()
+            .filter(|n| !n.id.is_empty())
+            .map(|n| n.id.as_str())
+            .collect();
+        let valid_group_ids: HashSet<&str> = existing_groups
+            .iter()
+            .filter(|g| !g.id.is_empty())
+            .map(|g| g.id.as_str())
+            .collect();
+        let mut cleaned = Vec::with_capacity(existing_groups.len());
+        let mut changed = false;
+        for mut g in existing_groups.clone() {
+            let orig_len = g.node_ids.len();
+            g.node_ids
+                .retain(|mid| valid_node_ids.contains(mid.as_str()));
+            if g.node_ids.len() != orig_len {
+                changed = true;
+            }
+            if !g.selected_node_id.is_empty()
+                && !valid_node_ids.contains(g.selected_node_id.as_str())
+            {
+                g.selected_node_id.clear();
+                g.manual_pin = false;
+                changed = true;
+            }
+            if !g.detour_id.is_empty()
+                && !valid_node_ids.contains(g.detour_id.as_str())
+                && !valid_group_ids.contains(g.detour_id.as_str())
+            {
+                g.detour_id.clear();
+                changed = true;
+            }
+            cleaned.push(g);
+        }
+        if changed {
+            let _ = s.store.replace_groups(&cleaned);
+        }
+    }
     Ok(Json(json!({"restored": b.nodes.len()})))
 }
 

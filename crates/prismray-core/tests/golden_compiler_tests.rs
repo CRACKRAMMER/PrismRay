@@ -111,6 +111,7 @@ fn singbox_golden_31_cases_exact_parity() {
             Path::new(p).is_file().then(|| p.to_string())
         });
 
+    let update_golden = std::env::var("PRISMRAY_UPDATE_GOLDEN").as_deref() == Ok("1");
     let tmp_dir = tempfile::TempDir::new().unwrap();
 
     for path in entries {
@@ -120,6 +121,54 @@ fn singbox_golden_31_cases_exact_parity() {
 
         let res = singbox::compile(case.input)
             .unwrap_or_else(|e| panic!("singbox::compile failed for {}: {e}", case.name));
+
+        let got_json: Value = serde_json::from_slice(&res.raw).unwrap();
+
+        if let Some(ref sb) = singbox_bin {
+            if !case.skip_singbox_check {
+                let cfg_path = tmp_dir.path().join(format!("{}.json", case.name));
+                std::fs::write(&cfg_path, &res.raw).unwrap();
+                let out = Command::new(sb)
+                    .args(["check", "-c", cfg_path.to_str().unwrap()])
+                    .output()
+                    .expect("failed to execute sing-box check");
+                assert!(
+                    out.status.success(),
+                    "sing-box check failed for {}:\n{}",
+                    case.name,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+
+        if update_golden {
+            let mut doc: Value = serde_json::from_str(&raw).unwrap();
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("expected".into(), got_json.clone());
+                let mut got_tags: Vec<String> = res.included_tags.iter().cloned().collect();
+                got_tags.sort();
+                obj.insert(
+                    "included_tags".into(),
+                    serde_json::to_value(got_tags).unwrap(),
+                );
+                obj.insert("active_tag".into(), Value::String(res.active_tag.clone()));
+                if !res.lb_shard_targets.is_empty() {
+                    let ordered_lb: BTreeMap<String, Vec<String>> = res
+                        .lb_shard_targets
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    obj.insert(
+                        "lb_shard_targets".into(),
+                        serde_json::to_value(ordered_lb).unwrap(),
+                    );
+                }
+            }
+            let mut formatted = serde_json::to_string_pretty(&doc).unwrap();
+            formatted.push('\n');
+            std::fs::write(&path, formatted).unwrap();
+            continue;
+        }
 
         assert_eq!(
             res.active_tag, case.active_tag,
@@ -151,26 +200,8 @@ fn singbox_golden_31_cases_exact_parity() {
             case.name
         );
 
-        let got_json: Value = serde_json::from_slice(&res.raw).unwrap();
         if let Some(diff) = first_json_diff("$", &got_json, &case.expected) {
             panic!("JSON mismatch for {}:\n{diff}", case.name);
-        }
-
-        if let Some(ref sb) = singbox_bin {
-            if !case.skip_singbox_check {
-                let cfg_path = tmp_dir.path().join(format!("{}.json", case.name));
-                std::fs::write(&cfg_path, &res.raw).unwrap();
-                let out = Command::new(sb)
-                    .args(["check", "-c", cfg_path.to_str().unwrap()])
-                    .output()
-                    .expect("failed to execute sing-box check");
-                assert!(
-                    out.status.success(),
-                    "sing-box check failed for {}:\n{}",
-                    case.name,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
         }
     }
 }
@@ -214,5 +245,78 @@ fn xray_golden_cases_exact_parity() {
         if let Some(diff) = first_json_diff("$", &got_json, &case.expected) {
             panic!("Xray JSON mismatch for {}:\n{diff}", case.name);
         }
+    }
+}
+
+#[test]
+fn singbox_native_load_balance_v2_modes_pass_singbox_check() {
+    let singbox_bin = std::env::var("SINGBOX_TEST_BINARY")
+        .ok()
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .or_else(|| {
+            let p = "/tmp/prismray-singbox-check";
+            Path::new(p).is_file().then(|| p.to_string())
+        });
+    let Some(sb) = singbox_bin else {
+        return;
+    };
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let base_raw =
+        std::fs::read_to_string(golden_dir().join("singbox/29_group_loadbalance_affinity.json"))
+            .unwrap();
+    let base_case: SingBoxGoldenCase = serde_json::from_str(&base_raw).unwrap();
+
+    for (mode, max_nodes) in [
+        ("round_robin", 0),
+        ("random", 2),
+        ("domain_hash", 3),
+        ("domain_hash", 0),
+    ] {
+        let mut input = base_case.input.clone();
+        input.supports_native_load_balance = true;
+        input.supports_native_load_balance_v2 = true;
+        input.groups[0].load_balance_mode = mode.to_string();
+        input.groups[0].load_balance_shards = max_nodes;
+        let out = singbox::compile(input)
+            .unwrap_or_else(|e| panic!("compile v2 ({mode}, {max_nodes}) failed: {e}"));
+        assert_eq!(
+            out.lb_native_selectors.get("g-lb").map(String::as_str),
+            Some("group-g-lb-lb"),
+            "v2 native LB must wrap inner load-balance behind outer Kill-Switch selector"
+        );
+        let parsed: Value = serde_json::from_slice(&out.raw).unwrap();
+        let lb_obj = parsed["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "group-g-lb-lb")
+            .expect("missing inner native load-balance outbound");
+        assert_eq!(lb_obj["type"], "load-balance");
+        assert_eq!(lb_obj["strategy"], mode);
+        if max_nodes > 0 {
+            assert_eq!(lb_obj["max_nodes"], max_nodes);
+        } else {
+            assert!(
+                lb_obj.get("max_nodes").is_none(),
+                "max_nodes=0 should be omitted from compiled JSON"
+            );
+        }
+        assert!(lb_obj["affinity_domains"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+
+        let cfg_path = tmp_dir
+            .path()
+            .join(format!("lb_v2_{mode}_{max_nodes}.json"));
+        std::fs::write(&cfg_path, &out.raw).unwrap();
+        let check = Command::new(&sb)
+            .args(["check", "-c", cfg_path.to_str().unwrap()])
+            .output()
+            .expect("execute sing-box check");
+        assert!(
+            check.status.success(),
+            "sing-box check failed for v2 ({mode}, {max_nodes}):\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
     }
 }

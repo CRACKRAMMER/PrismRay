@@ -43,6 +43,7 @@ pub struct TrafficSplitDeltas {
 struct ConnByteCounter {
     up: i64,
     down: i64,
+    gen: u64,
 }
 
 pub struct TrafficSplitTracker {
@@ -51,6 +52,7 @@ pub struct TrafficSplitTracker {
     last_total_up: i64,
     last_total_down: i64,
     conns: HashMap<String, ConnByteCounter>,
+    conn_gen: u64,
     max_gap: Duration,
 }
 
@@ -62,6 +64,7 @@ impl TrafficSplitTracker {
             last_total_up: 0,
             last_total_down: 0,
             conns: HashMap::new(),
+            conn_gen: 0,
             max_gap: if max_gap.is_zero() {
                 Duration::from_secs(15)
             } else {
@@ -76,6 +79,7 @@ impl TrafficSplitTracker {
         self.last_total_up = 0;
         self.last_total_down = 0;
         self.conns.clear();
+        self.conn_gen = 0;
     }
 
     pub fn update(
@@ -108,6 +112,8 @@ impl TrafficSplitTracker {
 
         if stale_or_reset {
             self.conns.clear();
+            self.conn_gen = self.conn_gen.wrapping_add(1);
+            let gen = self.conn_gen;
             for c in &snap.connections {
                 if c.id.is_empty() {
                     continue;
@@ -117,6 +123,7 @@ impl TrafficSplitTracker {
                     ConnByteCounter {
                         up: c.upload.max(0),
                         down: c.download.max(0),
+                        gen,
                     },
                 );
             }
@@ -142,7 +149,8 @@ impl TrafficSplitTracker {
         let mut direct_down_delta: i64 = 0;
         let mut proxy_up_delta: i64 = 0;
         let mut proxy_down_delta: i64 = 0;
-        let mut next_conns = HashMap::with_capacity(snap.connections.len());
+        self.conn_gen = self.conn_gen.wrapping_add(1);
+        let gen = self.conn_gen;
 
         for c in &snap.connections {
             if c.id.is_empty() {
@@ -151,9 +159,22 @@ impl TrafficSplitTracker {
             let cur_up = c.upload.max(0);
             let cur_down = c.download.max(0);
             let direct = is_direct_chain(&c.chains);
-            let (du, dd) = match self.conns.get(&c.id) {
-                Some(prev) => ((cur_up - prev.up).max(0), (cur_down - prev.down).max(0)),
-                None => (cur_up, cur_down),
+            let (du, dd) = if let Some(prev) = self.conns.get_mut(&c.id) {
+                let deltas = ((cur_up - prev.up).max(0), (cur_down - prev.down).max(0));
+                prev.up = cur_up;
+                prev.down = cur_down;
+                prev.gen = gen;
+                deltas
+            } else {
+                self.conns.insert(
+                    c.id.clone(),
+                    ConnByteCounter {
+                        up: cur_up,
+                        down: cur_down,
+                        gen,
+                    },
+                );
+                (cur_up, cur_down)
             };
             if direct {
                 direct_up_delta += du;
@@ -162,13 +183,12 @@ impl TrafficSplitTracker {
                 proxy_up_delta += du;
                 proxy_down_delta += dd;
             }
-            next_conns.insert(
-                c.id.clone(),
-                ConnByteCounter {
-                    up: cur_up,
-                    down: cur_down,
-                },
-            );
+        }
+        self.conns.retain(|_, v| v.gen == gen);
+        if self.conns.capacity() > 256 && self.conns.capacity() > self.conns.len().saturating_mul(4)
+        {
+            self.conns
+                .shrink_to(self.conns.len().saturating_mul(2).max(64));
         }
 
         (direct_up_delta, proxy_up_delta) = reconcile_split_delta(
@@ -198,12 +218,17 @@ impl TrafficSplitTracker {
         out.up = out.proxy_up + out.direct_up;
         out.down = out.proxy_down + out.direct_down;
 
-        self.conns = next_conns;
         self.last_total_up = snap.upload_total.max(0);
         self.last_total_down = snap.download_total.max(0);
         self.last_at = Some(now);
         (out, deltas)
     }
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 pub fn is_direct_chain(chains: &[String]) -> bool {
@@ -217,10 +242,9 @@ pub fn is_direct_chain(chains: &[String]) -> bool {
             saw_direct = true;
             continue;
         }
-        let lower = tag.to_ascii_lowercase();
-        if lower.starts_with("node-")
-            || lower.starts_with("xray-")
-            || lower.starts_with("tailscale")
+        if starts_with_ignore_ascii_case(tag, "node-")
+            || starts_with_ignore_ascii_case(tag, "xray-")
+            || starts_with_ignore_ascii_case(tag, "tailscale")
         {
             return false;
         }
@@ -539,8 +563,12 @@ struct HubState {
     loop_gen: u64,
     stop_tx: Option<watch::Sender<bool>>,
     last_demand_at: Option<Instant>,
+    tracker: TrafficSplitTracker,
     last_rates: TrafficRates,
-    last_snap: ConnectionsSnapshot,
+    last_traffic_json: Option<Arc<str>>,
+    last_snap_json: Option<Arc<str>>,
+    last_upload_total: i64,
+    last_download_total: i64,
     last_snap_at: Option<Instant>,
     last_singbox_pid: u32,
     has_rates: bool,
@@ -548,8 +576,8 @@ struct HubState {
 
 pub struct ConnectionsHub {
     server: std::sync::Weak<ApiServer>,
-    traffic_tx: broadcast::Sender<TrafficRates>,
-    conn_tx: broadcast::Sender<ConnectionsSnapshot>,
+    traffic_tx: broadcast::Sender<Arc<str>>,
+    conn_tx: broadcast::Sender<Arc<str>>,
     state: Mutex<HubState>,
 }
 
@@ -566,8 +594,12 @@ impl ConnectionsHub {
                 loop_gen: 0,
                 stop_tx: None,
                 last_demand_at: None,
+                tracker: TrafficSplitTracker::new(Duration::from_secs(180)),
                 last_rates: TrafficRates::default(),
-                last_snap: ConnectionsSnapshot::default(),
+                last_traffic_json: None,
+                last_snap_json: None,
+                last_upload_total: 0,
+                last_download_total: 0,
                 last_snap_at: None,
                 last_singbox_pid: 0,
                 has_rates: false,
@@ -577,7 +609,7 @@ impl ConnectionsHub {
 
     pub fn subscribe_traffic(
         self: &Arc<Self>,
-    ) -> (broadcast::Receiver<TrafficRates>, Option<TrafficRates>) {
+    ) -> (broadcast::Receiver<Arc<str>>, Option<Arc<str>>) {
         let rx = self.traffic_tx.subscribe();
         let initial = {
             let mut st = self.state.lock().unwrap();
@@ -588,7 +620,11 @@ impl ConnectionsHub {
                     .map(|t| t.elapsed() < Duration::from_secs(4))
                     .unwrap_or(false)
             {
-                Some(st.last_rates.clone())
+                st.last_traffic_json.clone().or_else(|| {
+                    serde_json::to_string(&st.last_rates)
+                        .ok()
+                        .map(Arc::<str>::from)
+                })
             } else {
                 None
             };
@@ -600,10 +636,7 @@ impl ConnectionsHub {
 
     pub fn subscribe_connections(
         self: &Arc<Self>,
-    ) -> (
-        broadcast::Receiver<ConnectionsSnapshot>,
-        Option<ConnectionsSnapshot>,
-    ) {
+    ) -> (broadcast::Receiver<Arc<str>>, Option<Arc<str>>) {
         let rx = self.conn_tx.subscribe();
         let initial = {
             let mut st = self.state.lock().unwrap();
@@ -613,7 +646,7 @@ impl ConnectionsHub {
                 .map(|t| t.elapsed() < Duration::from_secs(4))
                 .unwrap_or(false)
             {
-                Some(st.last_snap.clone())
+                st.last_snap_json.clone()
             } else {
                 None
             };
@@ -640,8 +673,8 @@ impl ConnectionsHub {
             {
                 return Some((
                     st.last_rates.clone(),
-                    st.last_snap.upload_total,
-                    st.last_snap.download_total,
+                    st.last_upload_total,
+                    st.last_download_total,
                 ));
             }
         }
@@ -661,6 +694,71 @@ impl ConnectionsHub {
             guard.tracker.update(&snap, Instant::now(), default_direct)
         };
         Some((rates, snap.upload_total, snap.download_total))
+    }
+
+    /// Periodically samples `/connections` at low cadence while `sing-box` is running with no
+    /// active UI WebSocket subscribers, so 24h/7d/30d traffic history stays populated in the
+    /// background without maintaining a 1s streaming connection.
+    pub async fn sample_background_for_ledger(self: &Arc<Self>) {
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        if server.shutting_down() {
+            return;
+        }
+        let orch = server.ensure_orchestrator();
+        let orch_status = orch.status();
+        {
+            let mut st = self.state.lock().unwrap();
+            if !orch_status.running {
+                if st.last_singbox_pid != 0 {
+                    st.tracker.reset();
+                    st.last_singbox_pid = 0;
+                    st.has_rates = false;
+                }
+                return;
+            }
+            if st.running
+                || st
+                    .last_snap_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+            {
+                return;
+            }
+        }
+        let Some(client) = orch.clash_client() else {
+            return;
+        };
+        let Ok(snap) = client.get_connections(Duration::from_secs(2)).await else {
+            return;
+        };
+        let default_direct = server.is_direct_routing_mode();
+        let mut st = self.state.lock().unwrap();
+        if st.running || server.shutting_down() {
+            return;
+        }
+        if st.last_singbox_pid != orch_status.singbox_pid {
+            st.tracker.reset();
+            st.last_singbox_pid = orch_status.singbox_pid;
+        }
+        let (_, deltas) = st
+            .tracker
+            .update_with_deltas(&snap, Instant::now(), default_direct);
+        st.last_upload_total = snap.upload_total;
+        st.last_download_total = snap.download_total;
+        st.last_snap_at = Some(Instant::now());
+        if deltas.proxy_up > 0
+            || deltas.proxy_down > 0
+            || deltas.direct_up > 0
+            || deltas.direct_down > 0
+        {
+            server.ensure_traffic_ledger().record(
+                deltas.proxy_up,
+                deltas.proxy_down,
+                deltas.direct_up,
+                deltas.direct_down,
+            );
+        }
     }
 
     pub fn stop(&self) {
@@ -708,6 +806,16 @@ impl ConnectionsHub {
         pid: u32,
         deltas: TrafficSplitDeltas,
     ) {
+        let traffic_json = if self.traffic_tx.receiver_count() > 0 {
+            serde_json::to_string(&rates).ok().map(Arc::<str>::from)
+        } else {
+            None
+        };
+        let conn_json = if self.conn_tx.receiver_count() > 0 {
+            serde_json::to_string(&snap).ok().map(Arc::<str>::from)
+        } else {
+            None
+        };
         {
             let mut st = self.state.lock().unwrap();
             // stop() takes this same lock before the final ledger flush.
@@ -727,18 +835,46 @@ impl ConnectionsHub {
                     deltas.direct_down,
                 );
             }
-            st.last_rates = rates.clone();
-            st.last_snap = snap.clone();
+            st.last_rates = rates;
+            st.last_traffic_json = traffic_json.clone();
+            st.last_snap_json = conn_json.clone();
+            st.last_upload_total = snap.upload_total;
+            st.last_download_total = snap.download_total;
             st.last_snap_at = Some(Instant::now());
             st.last_singbox_pid = pid;
             st.has_rates = true;
         }
-        let _ = self.traffic_tx.send(rates);
-        let _ = self.conn_tx.send(snap);
+        if let Some(txt) = traffic_json {
+            let _ = self.traffic_tx.send(txt);
+        }
+        if let Some(txt) = conn_json {
+            let _ = self.conn_tx.send(txt);
+        }
+    }
+
+    fn update_tracker_and_publish(
+        &self,
+        server: &ApiServer,
+        gen: u64,
+        snap: ConnectionsSnapshot,
+        pid: u32,
+        default_direct: bool,
+    ) {
+        let (rates, deltas) = {
+            let mut st = self.state.lock().unwrap();
+            if !st.running || st.loop_gen != gen {
+                return;
+            }
+            if st.last_singbox_pid != pid {
+                st.tracker.reset();
+            }
+            st.tracker
+                .update_with_deltas(&snap, Instant::now(), default_direct)
+        };
+        self.publish_sample(server, gen, rates, snap, pid, deltas);
     }
 
     async fn run_loop(self: Arc<Self>, gen: u64, mut stop_rx: watch::Receiver<bool>) {
-        let mut tracker = TrafficSplitTracker::new(Duration::from_secs(15));
         let mut idle_tick = tokio::time::interval(Duration::from_secs(2));
         idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -782,8 +918,7 @@ impl ConnectionsHub {
                                     break;
                                 };
                                 let default_direct = server.is_direct_routing_mode();
-                                let (rates, deltas) = tracker.update_with_deltas(&snap, Instant::now(), default_direct);
-                                self.publish_sample(&server, gen, rates, snap, orch_status.singbox_pid, deltas);
+                                self.update_tracker_and_publish(&server, gen, snap, orch_status.singbox_pid, default_direct);
                             }
                             _ = idle_tick.tick() => {
                                 let mut st = self.state.lock().unwrap();
@@ -803,7 +938,10 @@ impl ConnectionsHub {
             if *stop_rx.borrow() {
                 break;
             }
-            tracker.reset();
+            {
+                let mut st = self.state.lock().unwrap();
+                st.tracker.reset();
+            }
             let zero_rates = TrafficRates {
                 timestamp: Utc::now().timestamp_millis(),
                 ..Default::default()
@@ -913,11 +1051,11 @@ async fn serve_logs_ws(
     }
 
     let mut last_seq = 0u64;
+    if !s.ws_auth_active(&headers, "/api/logs", query.as_deref()) {
+        send_ws_unauthorized_close(&mut socket).await;
+        return;
+    }
     for entry in orch.log_history(200) {
-        if !s.ws_auth_active(&headers, "/api/logs", query.as_deref()) {
-            send_ws_unauthorized_close(&mut socket).await;
-            return;
-        }
         last_seq = entry.seq;
         if let Ok(txt) = serde_json::to_string(&entry) {
             if socket.send(Message::Text(txt.into())).await.is_err() {
@@ -1067,15 +1205,17 @@ async fn serve_traffic_ws(
         return;
     }
 
-    if let Some(rates) = initial {
+    if let Some(txt) = initial {
         if !s.ws_auth_active(&headers, "/api/traffic", query.as_deref()) {
             send_ws_unauthorized_close(&mut socket).await;
             return;
         }
-        if let Ok(txt) = serde_json::to_string(&rates) {
-            if socket.send(Message::Text(txt.into())).await.is_err() {
-                return;
-            }
+        if socket
+            .send(Message::Text(txt.as_ref().into()))
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 
@@ -1107,15 +1247,13 @@ async fn serve_traffic_ws(
             }
             res = rx.recv() => {
                 match res {
-                    Ok(rates) => {
+                    Ok(txt) => {
                         if !s.ws_auth_active(&headers, "/api/traffic", query.as_deref()) {
                             send_ws_unauthorized_close(&mut socket).await;
                             return;
                         }
-                        if let Ok(txt) = serde_json::to_string(&rates) {
-                            if socket.send(Message::Text(txt.into())).await.is_err() {
-                                return;
-                            }
+                        if socket.send(Message::Text(txt.as_ref().into())).await.is_err() {
+                            return;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1204,15 +1342,17 @@ async fn serve_connections_ws(
         return;
     }
 
-    if let Some(snap) = initial {
+    if let Some(txt) = initial {
         if !s.ws_auth_active(&headers, "/api/connections", query.as_deref()) {
             send_ws_unauthorized_close(&mut socket).await;
             return;
         }
-        if let Ok(txt) = serde_json::to_string(&snap) {
-            if socket.send(Message::Text(txt.into())).await.is_err() {
-                return;
-            }
+        if socket
+            .send(Message::Text(txt.as_ref().into()))
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 
@@ -1244,15 +1384,13 @@ async fn serve_connections_ws(
             }
             res = rx.recv() => {
                 match res {
-                    Ok(snap) => {
+                    Ok(txt) => {
                         if !s.ws_auth_active(&headers, "/api/connections", query.as_deref()) {
                             send_ws_unauthorized_close(&mut socket).await;
                             return;
                         }
-                        if let Ok(txt) = serde_json::to_string(&snap) {
-                            if socket.send(Message::Text(txt.into())).await.is_err() {
-                                return;
-                            }
+                        if socket.send(Message::Text(txt.as_ref().into())).await.is_err() {
+                            return;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,

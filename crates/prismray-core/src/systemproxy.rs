@@ -677,7 +677,9 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
                 && matches!(
                     args[3].as_str(),
                     "mode" | "host" | "port" | "ignore-hosts" | "use-same-proxy"
-                ) =>
+                )
+                && !args[4].starts_with('-')
+                && !args[4].chars().any(|c| c.is_control()) =>
         {
             return Ok(());
         }
@@ -696,7 +698,9 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
                         | "socksProxy"
                         | "NoProxyFor"
                         | "ProxyType"
-                ) =>
+                )
+                && !args[7].starts_with('-')
+                && !args[7].chars().any(|c| c.is_control()) =>
         {
             return Ok(());
         }
@@ -705,7 +709,9 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
                 && args[1] == "--session"
                 && args[2] == "--type=signal"
                 && args[3] == "/KIO/Scheduler"
-                && args[4] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration" =>
+                && args[4] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration"
+                && args[5].starts_with("string:")
+                && !args[5].chars().any(|c| c.is_control()) =>
         {
             return Ok(());
         }
@@ -716,19 +722,27 @@ fn validate_restore_command(args: &[String]) -> Result<(), String> {
                     "org.kde.klauncher5" | "org.kde.klauncher6"
                 )
                 && args[2] == "/KIO/Scheduler"
-                && args[3] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration" =>
+                && args[3] == "org.kde.KIO.Scheduler.reparseSlaveConfiguration"
+                && !args[4].starts_with('-')
+                && !args[4].chars().any(|c| c.is_control()) =>
         {
             return Ok(());
         }
         "networksetup"
-            if args.len() >= 4
+            if (args.len() == 4
                 && matches!(
                     args[1].as_str(),
-                    "-setwebproxy"
-                        | "-setwebproxystate"
-                        | "-setsecurewebproxy"
-                        | "-setsecurewebproxystate"
-                ) =>
+                    "-setwebproxystate" | "-setsecurewebproxystate"
+                )
+                && matches!(args[3].as_str(), "on" | "off")
+                && !args[2].starts_with('-')
+                && !args[2].chars().any(|c| c.is_control()))
+                || (args.len() == 5
+                    && matches!(args[1].as_str(), "-setwebproxy" | "-setsecurewebproxy")
+                    && !args[2].starts_with('-')
+                    && !args[3].starts_with('-')
+                    && !args[4].starts_with('-')
+                    && args[2..].iter().all(|a| !a.chars().any(|c| c.is_control()))) =>
         {
             return Ok(());
         }
@@ -854,7 +868,8 @@ fn run_cmd(args: &[String]) -> Result<String, String> {
     if args.is_empty() {
         return Ok(String::new());
     }
-    let out = Command::new(&args[0])
+    let prog = resolve_trusted_restore_tool(&args[0])?;
+    let out = Command::new(&prog)
         .args(&args[1..])
         .output()
         .map_err(|e| format!("{} failed: {e}", args[0]))?;
@@ -1161,6 +1176,27 @@ mod tests {
             "--key".into(),
             "ArbitraryKey".into(),
             "1".into(),
+        ])
+        .is_err());
+
+        // Leading-dash flag injection in gsettings / kwriteconfig values must be rejected.
+        assert!(validate_restore_command(&[
+            "gsettings".into(),
+            "set".into(),
+            "org.gnome.system.proxy".into(),
+            "mode".into(),
+            "--schemadir=/tmp/evil".into(),
+        ])
+        .is_err());
+        assert!(validate_restore_command(&[
+            "kwriteconfig6".into(),
+            "--file".into(),
+            "kioslaverc".into(),
+            "--group".into(),
+            "Proxy Settings".into(),
+            "--key".into(),
+            "ProxyType".into(),
+            "--delete".into(),
         ])
         .is_err());
 

@@ -97,6 +97,7 @@ export function CommandPalette() {
   }, [commandPaletteOpen]);
 
   const entries = useMemo<CommandEntry[]>(() => {
+    if (!commandPaletteOpen) return [];
     const navGroup = tr("cmd.groupNav");
     const actGroup = tr("cmd.groupActions");
     const pgGroup = tr("cmd.groupPolicyGroups");
@@ -316,6 +317,7 @@ export function CommandPalette() {
 
     return items;
   }, [
+    commandPaletteOpen,
     tr,
     routing,
     status,
@@ -334,6 +336,7 @@ export function CommandPalette() {
   ]);
 
   const filtered = useMemo(() => {
+    if (!commandPaletteOpen) return [];
     const q = query.trim().toLowerCase();
     if (!q) {
       // Show nav, actions, policy groups, and top 8 nodes cleanly when empty
@@ -351,7 +354,7 @@ export function CommandPalette() {
         return tokens.every((tok) => hay.includes(tok));
       })
       .slice(0, 32);
-  }, [entries, query]);
+  }, [commandPaletteOpen, entries, query]);
 
   useEffect(() => {
     setActiveIdx((prev) => (filtered.length === 0 ? 0 : Math.min(prev, filtered.length - 1)));
@@ -386,6 +389,7 @@ export function CommandPalette() {
 
   // Group filtered items preserving order for visual section labels
   const sections = useMemo(() => {
+    if (!commandPaletteOpen) return [];
     const map = new Map<string, Array<{ entry: CommandEntry; index: number }>>();
     filtered.forEach((entry, index) => {
       const list = map.get(entry.group);
@@ -393,7 +397,7 @@ export function CommandPalette() {
       else map.set(entry.group, [{ entry, index }]);
     });
     return Array.from(map.entries());
-  }, [filtered]);
+  }, [commandPaletteOpen, filtered]);
 
   return (
     <dialog

@@ -12,18 +12,21 @@ use crate::singbox::dns::build_dns;
 use crate::singbox::inbounds::{build_inbounds, build_rule_sets};
 use crate::singbox::outbounds::{
     build_direct_outbound, build_secondary_direct_outbounds, compile_outbound_with_tls_timeout,
-    compile_wireguard_endpoint, group_auto_tag, group_tag, lb_shard_selector_tag, node_tag,
-    normalize_group_timing, validate_detour_target, validate_group_detour_target,
+    compile_wireguard_endpoint, group_auto_tag, group_lb_tag, group_tag, lb_shard_selector_tag,
+    node_tag, normalize_group_timing, validate_detour_target, validate_group_detour_target,
     BLOCK_OUTBOUND_TAG,
 };
-use crate::singbox::route::{build_route, prune_unreferenced_rule_sets};
+use crate::singbox::route::{
+    build_route, prune_unreferenced_rule_sets, LOAD_BALANCE_AFFINITY_DOMAINS,
+};
 use crate::singbox::system_mesh::{
     detect_system_tailscale, detect_system_zerotier, detect_tun_exclude_interfaces,
     SystemTailscaleInfo, SystemZeroTierInfo,
 };
 use crate::storage::{
     canonical_failover_trigger, canonical_group_strategy, canonical_load_balance_mode,
-    effective_group_load_balance_shards, Group,
+    effective_group_load_balance_mode, effective_group_load_balance_shards,
+    normalize_group_load_balance_shards, Group,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -164,6 +167,8 @@ pub struct CompileInput {
     pub tun_exclude_interfaces: Option<Vec<String>>,
     #[serde(default, alias = "SupportsNativeLoadBalance")]
     pub supports_native_load_balance: bool,
+    #[serde(default, alias = "SupportsNativeLoadBalanceV2")]
+    pub supports_native_load_balance_v2: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +178,9 @@ pub struct CompileOutput {
     pub included_tags: HashSet<String>,
     pub skipped_naive: Vec<String>,
     pub lb_shard_targets: HashMap<String, Vec<String>>,
+    /// Maps group_id -> inner `group-<id>-lb` tag for native load-balance groups wrapped in
+    /// an outer Kill-Switch `selector` (`group-<id>`).
+    pub lb_native_selectors: HashMap<String, String>,
 }
 
 pub fn effective_load_balance_shards(g: &Group) -> i32 {
@@ -188,6 +196,45 @@ pub fn group_uses_native_load_balance(g: &Group, supports_native_load_balance: b
         )
 }
 
+pub fn group_uses_native_load_balance_v2(g: &Group, supports_native_load_balance_v2: bool) -> bool {
+    supports_native_load_balance_v2 && canonical_group_strategy(&g.strategy) == "loadbalance"
+}
+
+pub fn group_uses_any_native_load_balance(g: &Group, supports_v1: bool, supports_v2: bool) -> bool {
+    group_uses_native_load_balance_v2(g, supports_v2)
+        || group_uses_native_load_balance(g, supports_v1)
+}
+
+/// Orders load-balance member node IDs by DB latency so cold-start Top-N picks fastest known nodes
+/// immediately at `t=0`: measured healthy (asc) < untested (`0`) < failed (`< 0`), preserving
+/// relative config order within ties and deduplicating IDs.
+fn sort_lb_member_ids_by_latency(
+    node_ids: &[String],
+    node_map: &HashMap<String, Node>,
+) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(node_ids.len());
+    let mut indexed: Vec<(usize, &String, u8, i32)> = Vec::with_capacity(node_ids.len());
+    for (idx, id) in node_ids.iter().enumerate() {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        let lat = node_map.get(id).map(|n| n.latency).unwrap_or(0);
+        let tier = if lat > 0 {
+            0
+        } else if lat == 0 {
+            1
+        } else {
+            2
+        };
+        indexed.push((idx, id, tier, lat));
+    }
+    indexed.sort_by_key(|&(idx, _, tier, lat)| (tier, if tier == 0 { lat } else { 0 }, idx));
+    indexed
+        .into_iter()
+        .map(|(_, id, _, _)| id.clone())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_group_outbound(
     g: &Group,
@@ -200,6 +247,7 @@ fn build_group_outbound(
     android_mode: bool,
     connect_timeout_str: &str,
     supports_native_load_balance: bool,
+    supports_native_load_balance_v2: bool,
 ) -> Map<String, Value> {
     let strategy = canonical_group_strategy(&g.strategy);
     match strategy.as_str() {
@@ -265,10 +313,18 @@ fn build_group_outbound(
             ob
         }
         "loadbalance" => {
-            if group_uses_native_load_balance(g, supports_native_load_balance) {
-                let (interval, _, _) =
-                    normalize_group_timing(&g.interval, "3m", g.tolerance_ms, 150, android_mode);
-                let lb_strategy = canonical_load_balance_mode(&g.load_balance_mode);
+            if group_uses_any_native_load_balance(
+                g,
+                supports_native_load_balance,
+                supports_native_load_balance_v2,
+            ) {
+                let (interval, idle_timeout, tol) =
+                    normalize_group_timing(&g.interval, "3m", g.tolerance_ms, 50, android_mode);
+                let lb_strategy = if supports_native_load_balance_v2 {
+                    effective_group_load_balance_mode(&g.load_balance_mode)
+                } else {
+                    canonical_load_balance_mode(&g.load_balance_mode)
+                };
                 let mut ob = Map::new();
                 ob.insert("type".into(), json!("load-balance"));
                 ob.insert("tag".into(), json!(tag));
@@ -281,6 +337,20 @@ fn build_group_outbound(
                 }
                 ob.insert("failure_cooldown".into(), json!("30s"));
                 ob.insert("max_retries".into(), json!(2));
+                if supports_native_load_balance_v2 {
+                    let max_nodes = normalize_group_load_balance_shards(g.load_balance_shards);
+                    if max_nodes > 0 {
+                        ob.insert("max_nodes".into(), json!(max_nodes));
+                    }
+                    ob.insert("tolerance".into(), json!(tol));
+                    if !idle_timeout.is_empty() {
+                        ob.insert("idle_timeout".into(), json!(idle_timeout));
+                    }
+                    ob.insert(
+                        "affinity_domains".into(),
+                        json!(LOAD_BALANCE_AFFINITY_DOMAINS),
+                    );
+                }
                 return ob;
             }
             let (interval, idle_timeout, tol) =
@@ -338,6 +408,8 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         HashSet::from(["direct".to_string(), BLOCK_OUTBOUND_TAG.to_string()]);
     let mut skipped_naive: Vec<String> = Vec::new();
     let mut lb_shard_targets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut lb_native_selectors: HashMap<String, String> = HashMap::new();
+    let lb_allow_direct_fallback = input.routing.effective_outage_policy() == "direct_fallback";
 
     let node_map: HashMap<String, Node> = input
         .nodes
@@ -359,12 +431,18 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         5
     };
     let connect_timeout_str = format!("{connect_timeout_sec}s");
-    // Only emit TLS handshake_timeout when connect_timeout_seconds was explicitly provided
-    // (runtime sets it from HealthSettings; legacy golden fixtures leave it at 0).
-    let tls_handshake_timeout_str = if (2..=30).contains(&input.connect_timeout_seconds) {
-        connect_timeout_str.as_str()
+    // Floor direct TLS handshake_timeout at 5s (and +3s headroom for multi-hop clones)
+    // so jittery mobile/high-RTT links do not prematurely time out and trigger failover storms.
+    let tls_handshake_timeout_owned = if (2..=30).contains(&input.connect_timeout_seconds) {
+        format!("{}s", connect_timeout_sec.max(5))
     } else {
-        ""
+        String::new()
+    };
+    let tls_handshake_timeout_str = tls_handshake_timeout_owned.as_str();
+    let chained_tls_handshake_timeout_owned = if (2..=30).contains(&input.connect_timeout_seconds) {
+        format!("{}s", (connect_timeout_sec.max(5) + 3).min(30))
+    } else {
+        String::new()
     };
     let probe_url = if input.probe_url.trim().is_empty() {
         "https://www.gstatic.com/generate_204".to_string()
@@ -373,8 +451,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
     };
 
     let mut selectable_tags: Vec<String> = Vec::new();
+    let mut seen_node_ids: HashSet<String> = HashSet::new();
     for n in &input.nodes {
-        if n.id.is_empty() {
+        if n.id.is_empty() || !seen_node_ids.insert(n.id.clone()) {
             continue;
         }
         if n.protocol == Protocol::Naive && !input.include_naive {
@@ -440,11 +519,22 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
     // Track indices into `outbounds` for mutation during group detour scoping.
     let mut group_ob_idx: HashMap<String, usize> = HashMap::new();
     let mut group_auto_idx: HashMap<String, usize> = HashMap::new();
+    let mut group_lb_idx: HashMap<String, usize> = HashMap::new();
     let mut lb_shards: HashMap<String, Vec<String>> = HashMap::new();
 
     for g in &input.groups {
-        let members: Vec<String> = g
-            .node_ids
+        let strat = canonical_group_strategy(&g.strategy);
+        let ordered_ids: Vec<String> = if strat == "loadbalance" {
+            sort_lb_member_ids_by_latency(&g.node_ids, &node_map)
+        } else {
+            let mut seen = HashSet::with_capacity(g.node_ids.len());
+            g.node_ids
+                .iter()
+                .filter(|id| seen.insert(id.as_str()))
+                .cloned()
+                .collect()
+        };
+        let members: Vec<String> = ordered_ids
             .iter()
             .map(|id| node_tag(id))
             .filter(|t| included_tags.contains(t))
@@ -460,7 +550,6 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         } else {
             String::new()
         };
-        let strat = canonical_group_strategy(&g.strategy);
         if strat == "urltest" || strat == "failover" {
             let auto_tag = group_auto_tag(&g.id);
             let auto_ob = build_group_outbound(
@@ -474,6 +563,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 input.android_mode,
                 &connect_timeout_str,
                 input.supports_native_load_balance,
+                input.supports_native_load_balance_v2,
             );
             let a_idx = outbounds.len();
             outbounds.push(auto_ob);
@@ -509,6 +599,53 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             continue;
         }
 
+        if strat == "loadbalance"
+            && group_uses_any_native_load_balance(
+                g,
+                input.supports_native_load_balance,
+                input.supports_native_load_balance_v2,
+            )
+        {
+            let lb_inner_tag = group_lb_tag(&g.id);
+            let lb_ob = build_group_outbound(
+                g,
+                &lb_inner_tag,
+                &members,
+                "",
+                &probe_url,
+                default_auto_interval,
+                input.high_latency_ms,
+                input.android_mode,
+                &connect_timeout_str,
+                input.supports_native_load_balance,
+                input.supports_native_load_balance_v2,
+            );
+            let lb_idx = outbounds.len();
+            outbounds.push(lb_ob);
+            group_lb_idx.insert(g.id.clone(), lb_idx);
+            included_tags.insert(lb_inner_tag.clone());
+
+            // Wrap native load-balance behind a thin selector so Kill Switch / direct_fallback
+            // applies even to custom rules and listeners pointing directly to `group-<id>`.
+            let mut sel_members = vec![lb_inner_tag.clone(), BLOCK_OUTBOUND_TAG.to_string()];
+            if lb_allow_direct_fallback {
+                sel_members.push("direct".to_string());
+            }
+            let mut sel_ob = Map::new();
+            sel_ob.insert("type".into(), json!("selector"));
+            sel_ob.insert("tag".into(), json!(gtag));
+            sel_ob.insert("outbounds".into(), json!(sel_members));
+            sel_ob.insert("default".into(), json!(lb_inner_tag));
+            sel_ob.insert("interrupt_exist_connections".into(), json!(true));
+            let s_idx = outbounds.len();
+            outbounds.push(sel_ob);
+            group_ob_idx.insert(g.id.clone(), s_idx);
+            included_tags.insert(gtag.clone());
+            group_tag_map.insert(gtag);
+            lb_native_selectors.insert(g.id.clone(), lb_inner_tag);
+            continue;
+        }
+
         let gob = build_group_outbound(
             g,
             &gtag,
@@ -520,6 +657,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             input.android_mode,
             &connect_timeout_str,
             input.supports_native_load_balance,
+            input.supports_native_load_balance_v2,
         );
         let g_idx = outbounds.len();
         outbounds.push(gob);
@@ -527,11 +665,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         included_tags.insert(gtag.clone());
         group_tag_map.insert(gtag.clone());
 
-        if strat == "loadbalance"
-            && !group_uses_native_load_balance(g, input.supports_native_load_balance)
-        {
+        if strat == "loadbalance" {
             let mut healthy: Vec<String> = Vec::new();
-            for id in &g.node_ids {
+            for id in &ordered_ids {
                 let tag = node_tag(id);
                 if !included_tags.contains(&tag) {
                     continue;
@@ -701,6 +837,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                         self.android_mode,
                         self.connect_timeout_str,
                         false,
+                        false,
                     );
                     self.outbounds.push(auto_ob);
                     self.included_tags.insert(auto_tag.clone());
@@ -733,6 +870,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                         self.high_latency_ms,
                         self.android_mode,
                         self.connect_timeout_str,
+                        false,
                         false,
                     );
                     self.outbounds.push(sub_ob);
@@ -812,7 +950,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             high_latency_ms: input.high_latency_ms,
             android_mode: input.android_mode,
             connect_timeout_str: &connect_timeout_str,
-            tls_handshake_timeout_str,
+            tls_handshake_timeout_str: chained_tls_handshake_timeout_owned.as_str(),
         };
 
         for g in &input.groups {
@@ -831,9 +969,19 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 continue;
             }
             let scope = format!("--via-{}", g.id);
+            let ordered_ids = if canonical_group_strategy(&g.strategy) == "loadbalance" {
+                sort_lb_member_ids_by_latency(&g.node_ids, &node_map)
+            } else {
+                let mut seen = HashSet::with_capacity(g.node_ids.len());
+                g.node_ids
+                    .iter()
+                    .filter(|id| seen.insert(id.as_str()))
+                    .cloned()
+                    .collect()
+            };
             let mut scoped_members = Vec::new();
             let mut scoped_by_member_id: HashMap<String, String> = HashMap::new();
-            for mid in &g.node_ids {
+            for mid in &ordered_ids {
                 let mtag = sctx.ensure_scoped_target(mid, &scope, &relay_tag, 1);
                 if !mtag.is_empty() {
                     scoped_members.push(mtag.clone());
@@ -866,9 +1014,13 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 } else {
                     sctx.outbounds[g_idx].insert("default".into(), json!(auto_tag));
                 }
+            } else if let Some(&lb_idx) = group_lb_idx.get(&g.id) {
+                sctx.outbounds[lb_idx].insert("outbounds".into(), json!(scoped_members));
             } else {
                 sctx.outbounds[g_idx].insert("outbounds".into(), json!(scoped_members));
-                if !g.selected_node_id.is_empty() {
+                let is_selector =
+                    sctx.outbounds[g_idx].get("type").and_then(Value::as_str) == Some("selector");
+                if is_selector && !g.selected_node_id.is_empty() {
                     if let Some(def_scoped) = scoped_by_member_id.get(&g.selected_node_id) {
                         sctx.outbounds[g_idx].insert("default".into(), json!(def_scoped));
                     }
@@ -877,7 +1029,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             let gtag = group_tag(&g.id);
             if let std::collections::hash_map::Entry::Occupied(mut e) = lb_shards.entry(gtag) {
                 let mut remapped = Vec::new();
-                for id in &g.node_ids {
+                for id in &ordered_ids {
                     if let Some(st) = scoped_by_member_id.get(id) {
                         if node_map.get(id).is_some_and(|n| n.latency >= 0) {
                             remapped.push(st.clone());
@@ -901,7 +1053,6 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
     }
 
     // Wrap every active load-balance shard in its own selector (<tag> -> [memberTag, block-out(, direct)])
-    let lb_allow_direct_fallback = input.routing.effective_outage_policy() == "direct_fallback";
     for g in &input.groups {
         let gtag = group_tag(&g.id);
         let Some(orig_members) = lb_shards.get(&gtag).cloned() else {
@@ -1195,11 +1346,13 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             "access_control_allow_private_network": true,
         }),
     );
-    if input.routing.fake_ip && input.routing.mode != "direct" {
+    let cp = input.cache_file_path.trim();
+    if (input.routing.fake_ip && input.routing.mode != "direct") || !cp.is_empty() {
         let mut cache_cfg = Map::new();
         cache_cfg.insert("enabled".into(), json!(true));
-        cache_cfg.insert("store_fakeip".into(), json!(true));
-        let cp = input.cache_file_path.trim();
+        if input.routing.fake_ip && input.routing.mode != "direct" {
+            cache_cfg.insert("store_fakeip".into(), json!(true));
+        }
         if !cp.is_empty() {
             cache_cfg.insert("path".into(), json!(cp));
         }
@@ -1240,6 +1393,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         included_tags,
         skipped_naive,
         lb_shard_targets,
+        lb_native_selectors,
     })
 }
 
@@ -1387,7 +1541,7 @@ mod tests {
 
     #[test]
     fn native_load_balance_compiles_and_falls_back_when_unsupported() {
-        let mk = |supports_native: bool, mode: &str| {
+        let mk = |supports_v1: bool, supports_v2: bool, mode: &str, max_nodes: i32| {
             compile(CompileInput {
                 nodes: vec![
                     dummy_trojan("n1", "198.51.100.1"),
@@ -1398,6 +1552,7 @@ mod tests {
                     name: "LB".into(),
                     strategy: "loadbalance".into(),
                     load_balance_mode: mode.into(),
+                    load_balance_shards: max_nodes,
                     node_ids: vec!["n1".into(), "n2".into()],
                     ..Default::default()
                 }],
@@ -1408,32 +1563,62 @@ mod tests {
                 clash_api_port: 9090,
                 clash_api_secret: "sec".into(),
                 connect_timeout_seconds: 5,
-                supports_native_load_balance: supports_native,
+                supports_native_load_balance: supports_v1,
+                supports_native_load_balance_v2: supports_v2,
                 force_remote_rules: true,
                 ..Default::default()
             })
             .unwrap()
         };
 
-        let native = mk(true, "random");
-        assert!(native.lb_shard_targets.is_empty());
-        let doc: Value = serde_json::from_slice(&native.raw).unwrap();
-        let grp = doc["outbounds"]
+        // v2: all 3 strategies (including domain_hash) compile to inner load-balance + outer Kill-Switch selector.
+        let native_v2 = mk(true, true, "domain_hash", 2);
+        assert!(native_v2.lb_shard_targets.is_empty());
+        assert_eq!(
+            native_v2.lb_native_selectors.get("glb").map(String::as_str),
+            Some("group-glb-lb")
+        );
+        let doc: Value = serde_json::from_slice(&native_v2.raw).unwrap();
+        let outer = doc["outbounds"]
             .as_array()
             .unwrap()
             .iter()
             .find(|o| o["tag"] == "group-glb")
-            .expect("missing group-glb");
-        assert_eq!(grp["type"], "load-balance");
-        assert_eq!(grp["strategy"], "random");
-        assert_eq!(grp["max_retries"], 2);
-        assert!(doc["outbounds"]
+            .expect("missing outer selector group-glb");
+        assert_eq!(outer["type"], "selector");
+        assert_eq!(outer["default"], "group-glb-lb");
+        let inner = doc["outbounds"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|o| o["tag"] != "lb-shard-glb-0"));
+            .find(|o| o["tag"] == "group-glb-lb")
+            .expect("missing inner load-balance group-glb-lb");
+        assert_eq!(inner["type"], "load-balance");
+        assert_eq!(inner["strategy"], "domain_hash");
+        assert_eq!(inner["max_nodes"], 2);
+        assert!(inner.get("affinity_domains").is_some());
 
-        let fallback = mk(false, "random");
+        // v1 only: random compiles without v2-only fields; domain_hash falls back to regex shards.
+        let native_v1 = mk(true, false, "random", 2);
+        let v1_doc: Value = serde_json::from_slice(&native_v1.raw).unwrap();
+        let v1_inner = v1_doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "group-glb-lb")
+            .expect("missing v1 inner load-balance");
+        assert_eq!(v1_inner["type"], "load-balance");
+        assert_eq!(v1_inner["strategy"], "random");
+        assert!(v1_inner.get("max_nodes").is_none());
+        assert!(v1_inner.get("affinity_domains").is_none());
+
+        let v1_hash_fb = mk(true, false, "domain_hash", 0);
+        assert_eq!(
+            v1_hash_fb.lb_shard_targets.get("glb"),
+            Some(&vec!["node-n1".to_string(), "node-n2".to_string()])
+        );
+
+        let fallback = mk(false, false, "random", 0);
         assert_eq!(
             fallback.lb_shard_targets.get("glb"),
             Some(&vec!["node-n1".to_string(), "node-n2".to_string()])

@@ -209,6 +209,7 @@
     "lb-shard-g-lb-1",
     "lb-shard-g-lb-2",
     "lb-shard-g-lb-3",
+    "lb-shard-g-lb-4",
     "node-lb1",
     "node-lb2",
     "node-lb3",
@@ -221,7 +222,8 @@
       "node-lb1",
       "node-lb2",
       "node-lb3",
-      "node-lb4"
+      "node-lb4",
+      "node-lb5"
     ]
   },
   "expected": {
@@ -341,7 +343,9 @@
           "type": "https"
         }
       ],
-      "strategy": "ipv4_only"
+      "strategy": "ipv4_only",
+      "cache_capacity": 4096,
+      "optimistic": true
     },
     "experimental": {
       "clash_api": {
@@ -349,6 +353,10 @@
         "default_mode": "Rule",
         "external_controller": "127.0.0.1:9090",
         "secret": "golden-clash-secret"
+      },
+      "cache_file": {
+        "enabled": true,
+        "path": "/tmp/golden-cache.db"
       }
     },
     "inbounds": [
@@ -508,6 +516,16 @@
         "type": "selector"
       },
       {
+        "default": "node-lb5",
+        "interrupt_exist_connections": true,
+        "outbounds": [
+          "node-lb5",
+          "block-out"
+        ],
+        "tag": "lb-shard-g-lb-4",
+        "type": "selector"
+      },
+      {
         "default": "group-g-lb",
         "interrupt_exist_connections": true,
         "outbounds": [
@@ -584,14 +602,6 @@
           ]
         },
         {
-          "action": "sniff",
-          "timeout": "100ms"
-        },
-        {
-          "action": "hijack-dns",
-          "protocol": "dns"
-        },
-        {
           "ip_cidr": [
             "100.64.0.0/10",
             "fd7a:115c:a1e0::/48"
@@ -605,6 +615,14 @@
         {
           "ip_is_private": true,
           "outbound": "direct"
+        },
+        {
+          "action": "sniff",
+          "timeout": "100ms"
+        },
+        {
+          "action": "hijack-dns",
+          "protocol": "dns"
         },
         {
           "network": [
@@ -745,7 +763,7 @@
             },
             {
               "domain_regex": [
-                "(?:^|\\.)[safruwz26][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+                "(?:^|\\.)[stgewx49][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
               ]
             }
           ],
@@ -760,7 +778,7 @@
             },
             {
               "domain_regex": [
-                "(?:^|\\.)[ctlniyx37][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+                "(?:^|\\.)[cbhuy05][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
               ]
             }
           ],
@@ -775,7 +793,7 @@
             },
             {
               "domain_regex": [
-                "(?:^|\\.)[mbgovj048][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+                "(?:^|\\.)[mdrij16][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
               ]
             }
           ],
@@ -790,7 +808,22 @@
             },
             {
               "domain_regex": [
-                "(?:^|\\.)[pdhekq159][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+                "(?:^|\\.)[pfnvq27][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+              ]
+            }
+          ],
+          "type": "logical"
+        },
+        {
+          "mode": "and",
+          "outbound": "lb-shard-g-lb-4",
+          "rules": [
+            {
+              "clash_mode": "Global"
+            },
+            {
+              "domain_regex": [
+                "(?:^|\\.)[alokz38][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
               ]
             }
           ],
@@ -895,27 +928,33 @@
         },
         {
           "domain_regex": [
-            "(?:^|\\.)[safruwz26][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+            "(?:^|\\.)[stgewx49][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
           "outbound": "lb-shard-g-lb-0"
         },
         {
           "domain_regex": [
-            "(?:^|\\.)[ctlniyx37][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+            "(?:^|\\.)[cbhuy05][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
           "outbound": "lb-shard-g-lb-1"
         },
         {
           "domain_regex": [
-            "(?:^|\\.)[mbgovj048][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+            "(?:^|\\.)[mdrij16][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
           "outbound": "lb-shard-g-lb-2"
         },
         {
           "domain_regex": [
-            "(?:^|\\.)[pdhekq159][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+            "(?:^|\\.)[pfnvq27][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
           "outbound": "lb-shard-g-lb-3"
+        },
+        {
+          "domain_regex": [
+            "(?:^|\\.)[alokz38][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
+          ],
+          "outbound": "lb-shard-g-lb-4"
         }
       ]
     }

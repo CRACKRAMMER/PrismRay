@@ -25,7 +25,7 @@ fn find_trusted_system_bin(bin: &str) -> Option<std::path::PathBuf> {
         if let Ok(meta) = std::fs::metadata(&canon) {
             let mode = meta.permissions().mode();
             if meta.is_file() && meta.uid() == 0 && (mode & 0o022) == 0 && (mode & 0o111) != 0 {
-                return Some(cand);
+                return Some(canon);
             }
         }
     }
@@ -112,11 +112,11 @@ fn biometric_status_blocking() -> BiometricStatus {
                 };
             }
         }
-        return BiometricStatus {
+        BiometricStatus {
             available: false,
             kind: "unavailable".into(),
             detail: "No fprintd or Polkit authentication agent detected".into(),
-        };
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -187,7 +187,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {
@@ -294,7 +294,7 @@ pub async fn biometric_authenticate(
     } else {
         reason.trim().to_string()
     };
-    let hmac_key = crate::backend::biometric_hmac_key_bytes(state.inner());
+    let hmac_key = crate::backend::biometric_hmac_key_bytes(state.inner())?;
     let challenge_trimmed = challenge.unwrap_or_default().trim().to_string();
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -336,7 +336,7 @@ fn authenticate_blocking(reason: &str) -> Result<(), String> {
             }
             return Err("系统认证已取消或验证失败".into());
         }
-        return Err("当前系统未检测到可用的指纹服务 (fprintd) 或 Polkit 认证代理".into());
+        Err("当前系统未检测到可用的指纹服务 (fprintd) 或 Polkit 认证代理".into())
     }
 
     #[cfg(target_os = "macos")]
@@ -464,11 +464,54 @@ mod macos_la {
         CStr::from_ptr(utf8).to_string_lossy().into_owned()
     }
 
+    struct AutoreleasePoolGuard(*mut c_void);
+
+    impl AutoreleasePoolGuard {
+        unsafe fn new() -> Self {
+            Self(objc_autoreleasePoolPush())
+        }
+    }
+
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { objc_autoreleasePoolPop(self.0) };
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    struct ObjcObjectGuard(*mut c_void);
+
+    impl ObjcObjectGuard {
+        fn ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for ObjcObjectGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { release_obj(self.0) };
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    unsafe fn invalidate_la_context(ctx: *mut c_void) {
+        if !ctx.is_null() {
+            let msg_send_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            msg_send_void(ctx, sel_registerName(c"invalidate".as_ptr()));
+        }
+    }
+
     unsafe extern "C" fn reply_invoke(
         blk: *mut ReplyBlock,
         success: std::ffi::c_schar,
         err_obj: *mut c_void,
     ) {
+        let _cb_pool = AutoreleasePoolGuard::new();
         let state = &*(*blk).state;
         let outcome = if success != 0 {
             Ok(())
@@ -505,10 +548,9 @@ mod macos_la {
 
     pub fn biometric_status() -> BiometricStatus {
         unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let ctx = alloc_init_la_context();
-            if ctx.is_null() {
-                objc_autoreleasePoolPop(pool);
+            let _pool = AutoreleasePoolGuard::new();
+            let ctx = ObjcObjectGuard(alloc_init_la_context());
+            if ctx.ptr().is_null() {
                 return BiometricStatus {
                     available: false,
                     kind: "unavailable".into(),
@@ -523,15 +565,13 @@ mod macos_la {
             ) -> std::ffi::c_schar = std::mem::transmute(objc_msgSend as *const ());
             let sel = sel_registerName(c"canEvaluatePolicy:error:".as_ptr());
             let mut err_ptr: *mut c_void = ptr::null_mut();
-            let bio_ok = can_eval(ctx, sel, LA_POLICY_BIOMETRICS, &mut err_ptr) != 0;
+            let bio_ok = can_eval(ctx.ptr(), sel, LA_POLICY_BIOMETRICS, &mut err_ptr) != 0;
             let owner_ok = if !bio_ok {
                 err_ptr = ptr::null_mut();
-                can_eval(ctx, sel, LA_POLICY_DEVICE_OWNER, &mut err_ptr) != 0
+                can_eval(ctx.ptr(), sel, LA_POLICY_DEVICE_OWNER, &mut err_ptr) != 0
             } else {
                 false
             };
-            release_obj(ctx);
-            objc_autoreleasePoolPop(pool);
 
             if bio_ok {
                 BiometricStatus {
@@ -557,10 +597,9 @@ mod macos_la {
 
     pub fn authenticate(reason: &str) -> Result<(), String> {
         unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let ctx = alloc_init_la_context();
-            if ctx.is_null() {
-                objc_autoreleasePoolPop(pool);
+            let _pool = AutoreleasePoolGuard::new();
+            let ctx = ObjcObjectGuard(alloc_init_la_context());
+            if ctx.ptr().is_null() {
                 return Err("macOS LocalAuthentication 不可用".into());
             }
             let ns_string_cls = objc_getClass(c"NSString".as_ptr());
@@ -598,14 +637,14 @@ mod macos_la {
                 *mut ReplyBlock,
             ) = std::mem::transmute(objc_msgSend as *const ());
             eval_fn(
-                ctx,
+                ctx.ptr(),
                 sel_registerName(c"evaluatePolicy:localizedReason:reply:".as_ptr()),
                 LA_POLICY_DEVICE_OWNER,
                 ns_reason,
                 &mut block,
             );
 
-            let result = {
+            let (result, timed_out) = {
                 let mut guard = state
                     .done
                     .lock()
@@ -625,13 +664,18 @@ mod macos_la {
                         break;
                     }
                 }
-                guard
-                    .take()
-                    .unwrap_or_else(|| Err("Touch ID authentication timed out or failed".into()))
+                match guard.take() {
+                    Some(outcome) => (outcome, false),
+                    None => (
+                        Err("Touch ID authentication timed out or failed".into()),
+                        true,
+                    ),
+                }
             };
 
-            release_obj(ctx);
-            objc_autoreleasePoolPop(pool);
+            if timed_out {
+                invalidate_la_context(ctx.ptr());
+            }
             result
         }
     }

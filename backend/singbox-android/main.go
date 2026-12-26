@@ -125,7 +125,13 @@ func printVersion() {
 	fmt.Printf("sing-box version %s (prismray-core)\n", ver)
 	fmt.Printf("Environment: go%s %s/%s\n", runtime.Version()[2:], runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("Tags: %s\n", tags)
-	fmt.Printf("Features: load-balance\n")
+	fmt.Printf("Features: load-balance,load-balance-v2\n")
+}
+
+func closePlatformInterface(p adapter.PlatformInterface) {
+	if c, ok := p.(io.Closer); ok && c != nil {
+		_ = c.Close()
+	}
 }
 
 func parseConfigFlags(args []string) (configPath string, workDir string, disableColor bool, err error) {
@@ -236,6 +242,7 @@ func runCheck(args []string) error {
 	var platform adapter.PlatformInterface
 	if androidBridge {
 		platform = newAndroidPlatformWithTun(protectPath, netIfPath, ownerPath, -1)
+		defer closePlatformInterface(platform)
 	}
 	ctx, cancel := context.WithCancel(service.ExtendContext(baseContext(platform)))
 	defer cancel()
@@ -303,12 +310,6 @@ func runService(args []string) error {
 	signal.Notify(osSignals, serviceSignals()...)
 	defer signal.Stop(osSignals)
 
-	closePlatform := func(p adapter.PlatformInterface) {
-		if c, ok := p.(io.Closer); ok && c != nil {
-			_ = c.Close()
-		}
-	}
-
 	for {
 		var platform adapter.PlatformInterface
 		if androidBridge {
@@ -318,7 +319,7 @@ func runService(args []string) error {
 		options, loadErr := loadOptions(ctx, cfgPath, disableColor, androidBridge)
 		if loadErr != nil {
 			cancel()
-			closePlatform(platform)
+			closePlatformInterface(platform)
 			return loadErr
 		}
 		instance, newErr := box.New(box.Options{
@@ -327,7 +328,7 @@ func runService(args []string) error {
 		})
 		if newErr != nil {
 			cancel()
-			closePlatform(platform)
+			closePlatformInterface(platform)
 			return E.Cause(newErr, "create service")
 		}
 
@@ -352,7 +353,7 @@ func runService(args []string) error {
 		if startErr != nil {
 			cancel()
 			_ = instance.Close()
-			closePlatform(platform)
+			closePlatformInterface(platform)
 			if earlySig != nil && isReloadSignal(earlySig) {
 				continue
 			}
@@ -364,7 +365,7 @@ func runService(args []string) error {
 		if earlySig != nil {
 			cancel()
 			_ = instance.Close()
-			closePlatform(platform)
+			closePlatformInterface(platform)
 			if isReloadSignal(earlySig) {
 				continue
 			}
@@ -382,12 +383,6 @@ func runService(args []string) error {
 		if tsStatusPath != "" && !isReloadSignal(sig) {
 			_ = os.Remove(tsStatusPath)
 		}
-		if tsStateDir != "" {
-			chownTreeToSudoInvoker(tsStateDir)
-		}
-		if cacheDBPath != "" {
-			chownPathToSudoInvoker(cacheDBPath)
-		}
 		closeDone := make(chan struct{})
 		go func() {
 			select {
@@ -397,14 +392,14 @@ func runService(args []string) error {
 			}
 		}()
 		closeErr := instance.Close()
-		close(closeDone)
-		closePlatform(platform)
+		closePlatformInterface(platform)
 		if tsStateDir != "" {
 			chownTreeToSudoInvoker(tsStateDir)
 		}
 		if cacheDBPath != "" {
 			chownPathToSudoInvoker(cacheDBPath)
 		}
+		close(closeDone)
 		if !isReloadSignal(sig) {
 			if closeErr != nil {
 				log.Error(E.Cause(closeErr, "sing-box did not close properly"))

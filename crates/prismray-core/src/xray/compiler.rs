@@ -217,17 +217,27 @@ fn build_proxy_outbound(node: &Node, tag: &str) -> Result<OutboundConfig, String
             } else {
                 node.address.clone()
             };
+            let raw_fp = node.fingerprint.trim();
+            let fp = if raw_fp.eq_ignore_ascii_case("none") || raw_fp.eq_ignore_ascii_case("off") {
+                String::new()
+            } else {
+                raw_fp.to_string()
+            };
             ss.tls_settings = Some(TLSConfig {
                 server_name: sni,
-                fingerprint: node.fingerprint.clone(),
+                fingerprint: fp,
                 allow_insecure: node.allow_insecure,
                 alpn: node.alpn.clone(),
             });
         } else if security == "reality" {
-            let fp = if node.fingerprint.trim().is_empty() {
+            let raw_fp = node.fingerprint.trim();
+            let fp = if raw_fp.is_empty()
+                || raw_fp.eq_ignore_ascii_case("none")
+                || raw_fp.eq_ignore_ascii_case("off")
+            {
                 "chrome".to_string()
             } else {
-                node.fingerprint.clone()
+                raw_fp.to_string()
             };
             ss.reality_settings = Some(RealityConfig {
                 fingerprint: fp,

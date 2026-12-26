@@ -22,11 +22,11 @@ use crate::ruleset::{
     simulate_with_bypass_targets, ProxyNodeBypassTarget, RoutingProfile, RuleSetSpec,
     SimulationInput, SimulationResult,
 };
-use crate::singbox::compiler::{effective_load_balance_shards, group_uses_native_load_balance};
+use crate::singbox::compiler::{effective_load_balance_shards, group_uses_any_native_load_balance};
 use crate::singbox::route::{domain_hash_shard_index, is_load_balance_affinity_domain};
 use crate::storage::{
-    canonical_group_strategy, canonical_load_balance_mode, RoutingProfileRecord, RuleSetRecord,
-    StorageError,
+    canonical_group_strategy, effective_group_load_balance_mode,
+    normalize_group_load_balance_shards, RoutingProfileRecord, RuleSetRecord, StorageError,
 };
 use crate::xray::preferences::Preferences;
 
@@ -92,6 +92,37 @@ fn profile_outbounds(profile: &RoutingProfile) -> Vec<String> {
     targets
 }
 
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends any non-existent
+/// trailing components so symlinked directories are resolved even when the leaf file does
+/// not exist yet.
+fn canonicalize_deepest_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let mut cur = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+    let mut resolved = if cur.exists() {
+        std::fs::canonicalize(&cur)
+            .map_err(|e| format!("failed to canonicalize {}: {e}", cur.display()))?
+    } else {
+        clean_lexical(&cur)
+    };
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 pub fn sanitize_ruleset_path(
     base_dir: &Path,
     tag_or_id: &str,
@@ -123,8 +154,34 @@ pub fn sanitize_ruleset_path(
         std::path::absolute(&candidate).map_err(|e| format!("invalid rule set path: {e}"))?;
     let clean_base = clean_lexical(&abs_base);
     let clean_cand = clean_lexical(&abs_cand);
-    match clean_cand.strip_prefix(&clean_base) {
-        Ok(rel) if !rel.as_os_str().is_empty() => Ok(clean_cand.to_string_lossy().into_owned()),
+    let rel = match clean_cand.strip_prefix(&clean_base) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+        _ => {
+            return Err(format!(
+                "rule set local_path must stay inside {}",
+                clean_base.display()
+            ));
+        }
+    };
+    // Reject any symlink component inside base_dir (including an existing symlink leaf or subdir).
+    let mut walk = clean_base.clone();
+    for comp in rel.components() {
+        walk.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&walk) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "rule set local_path must not traverse symlinks: {}",
+                    walk.display()
+                ));
+            }
+        }
+    }
+    let canon_base = canonicalize_deepest_ancestor(&clean_base)?;
+    let canon_cand = canonicalize_deepest_ancestor(&clean_cand)?;
+    match canon_cand.strip_prefix(&canon_base) {
+        Ok(canon_rel) if !canon_rel.as_os_str().is_empty() => {
+            Ok(clean_cand.to_string_lossy().into_owned())
+        }
         _ => Err(format!(
             "rule set local_path must stay inside {}",
             clean_base.display()
@@ -403,6 +460,10 @@ impl ApiServer {
         }
     }
 
+    pub fn invalidate_routing_profile_cache(&self) {
+        *self.routing_cache_mu.write().unwrap() = None;
+    }
+
     pub fn set_active_routing_profile_id(&self, id: &str) {
         let clean = id.trim();
         let next = if clean.is_empty() {
@@ -411,6 +472,7 @@ impl ApiServer {
             clean
         };
         self.state_mu.write().unwrap().active_profile_id = next.to_string();
+        self.invalidate_routing_profile_cache();
     }
 
     pub fn routing_profile_by_id(&self, id: &str) -> Result<RoutingProfile, String> {
@@ -444,6 +506,15 @@ impl ApiServer {
 
     pub fn routing_profile(&self) -> Result<RoutingProfile, String> {
         let id = self.active_routing_profile_id();
+        let rev = self.store.change_counter();
+        {
+            let cache = self.routing_cache_mu.read().unwrap();
+            if let Some((cached_rev, ref cached_id, ref cached_profile)) = *cache {
+                if cached_rev == rev && cached_id == &id {
+                    return Ok(cached_profile.clone());
+                }
+            }
+        }
         let mut profile = RoutingProfile::default_profile();
         if self.is_android_power_mode() {
             profile.log_level = "warn".into();
@@ -454,10 +525,14 @@ impl ApiServer {
             .map_err(|e| e.to_string())?;
         let Some(rec) = rec else {
             self.set_cached_routing_mode(&profile.mode);
+            *self.routing_cache_mu.write().unwrap() =
+                Some((self.store.change_counter(), id, profile.clone()));
             return Ok(profile);
         };
         if rec.document.is_null() {
             self.set_cached_routing_mode(&profile.mode);
+            *self.routing_cache_mu.write().unwrap() =
+                Some((self.store.change_counter(), id, profile.clone()));
             return Ok(profile);
         }
         let mut parsed: RoutingProfile =
@@ -465,25 +540,36 @@ impl ApiServer {
         parsed.normalize();
 
         // One-time migration: legacy dns.google -> literal-IP 1.1.1.1
-        let migrated: Option<bool> = self
-            .store
-            .get_setting("migrations.remote_dns_cf_v1")
-            .ok()
-            .flatten();
-        if !migrated.unwrap_or(false) {
-            if parsed
-                .remote_dns
-                .trim()
-                .eq_ignore_ascii_case("https://dns.google/dns-query")
-            {
-                parsed.remote_dns = "https://1.1.1.1/dns-query".into();
-                let _ = self.save_routing_profile(parsed.clone());
+        if !self
+            .migrated_remote_dns_once
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let migrated: Option<bool> = self
+                .store
+                .get_setting("migrations.remote_dns_cf_v1")
+                .ok()
+                .flatten();
+            if !migrated.unwrap_or(false) {
+                if parsed
+                    .remote_dns
+                    .trim()
+                    .eq_ignore_ascii_case("https://dns.google/dns-query")
+                {
+                    parsed.remote_dns = "https://1.1.1.1/dns-query".into();
+                    let _ = self.save_routing_profile(parsed.clone());
+                }
+                let _ = self.store.put_setting("migrations.remote_dns_cf_v1", &true);
             }
-            let _ = self.store.put_setting("migrations.remote_dns_cf_v1", &true);
+            self.migrated_remote_dns_once
+                .store(true, std::sync::atomic::Ordering::Release);
         }
 
         // One-time Android battery migration: info -> warn
-        if self.is_android_power_mode() {
+        if self.is_android_power_mode()
+            && !self
+                .migrated_android_power_once
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             let power_mig: Option<bool> = self
                 .store
                 .get_setting("migrations.android_power_v1")
@@ -496,9 +582,13 @@ impl ApiServer {
                 }
                 let _ = self.store.put_setting("migrations.android_power_v1", &true);
             }
+            self.migrated_android_power_once
+                .store(true, std::sync::atomic::Ordering::Release);
         }
 
         self.set_cached_routing_mode(&parsed.mode);
+        *self.routing_cache_mu.write().unwrap() =
+            Some((self.store.change_counter(), id, parsed.clone()));
         Ok(parsed)
     }
 
@@ -513,9 +603,6 @@ impl ApiServer {
             id.trim()
         };
         profile.normalize();
-        if clean == self.active_routing_profile_id() {
-            self.set_cached_routing_mode(&profile.mode);
-        }
         let val = serde_json::to_value(&profile).map_err(|e| e.to_string())?;
         self.store
             .save_routing_profile(&RoutingProfileRecord {
@@ -523,7 +610,15 @@ impl ApiServer {
                 document: val,
                 updated_at: String::new(),
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if clean == self.active_routing_profile_id() {
+            self.set_cached_routing_mode(&profile.mode);
+            *self.routing_cache_mu.write().unwrap() =
+                Some((self.store.change_counter(), clean.to_string(), profile));
+        } else {
+            self.invalidate_routing_profile_cache();
+        }
+        Ok(())
     }
 
     pub fn save_routing_profile(&self, profile: RoutingProfile) -> Result<(), String> {
@@ -1154,6 +1249,24 @@ impl ApiServer {
                     Some((dom_clone, addrs))
                 }));
             }
+            // Hoist FakeIP CIDR parsing out of the per-node/per-IP resolution loop.
+            let fake_ip_nets: Option<(Option<Ipv4Net>, Option<Ipv6Net>)> =
+                self.routing_profile().ok().map(|p| {
+                    (
+                        p.fake_ip_v4_range.trim().parse::<Ipv4Net>().ok(),
+                        p.fake_ip_v6_range.trim().parse::<Ipv6Net>().ok(),
+                    )
+                });
+            let is_fake_ip = |ip: IpAddr| -> bool {
+                if let Some((v4_net, v6_net)) = fake_ip_nets {
+                    match ip {
+                        IpAddr::V4(v4) => v4_net.is_some_and(|n| n.contains(&v4)),
+                        IpAddr::V6(v6) => v6_net.is_some_and(|n| n.contains(&v6)),
+                    }
+                } else {
+                    super::ssrf::is_fake_ip_default(ip)
+                }
+            };
             for t in tasks {
                 if let Ok(Some((dom, addrs))) = t.await {
                     let mut seen = HashSet::new();
@@ -1179,7 +1292,7 @@ impl ApiServer {
                                 continue;
                             }
                         }
-                        if self.is_fake_ip_addr_runtime(ip) {
+                        if is_fake_ip(ip) {
                             continue;
                         }
                         let s = ip.to_string();
@@ -1525,16 +1638,36 @@ pub async fn handle_routing_simulate(
                     if healthy.is_empty() {
                         healthy = g.node_ids.clone();
                     }
-                    if group_uses_native_load_balance(
+                    let core_meta = super::capabilities::detect_core_meta(&s.singbox_binary());
+                    if group_uses_any_native_load_balance(
                         &g,
-                        super::capabilities::detect_core_meta(&s.singbox_binary()).has_load_balance,
+                        core_meta.has_load_balance,
+                        core_meta.has_load_balance_v2,
                     ) {
-                        let mode_name = canonical_load_balance_mode(&g.load_balance_mode);
-                        res.matched_rule = format!(
-                            "{} -> load-balance ({mode_name}, {} nodes)",
-                            res.matched_rule,
+                        let mode_name = effective_group_load_balance_mode(&g.load_balance_mode);
+                        let cap_setting =
+                            normalize_group_load_balance_shards(g.load_balance_shards);
+                        let active_cap = if cap_setting > 0 {
+                            healthy.len().min(cap_setting as usize)
+                        } else {
                             healthy.len()
-                        );
+                        };
+                        let pool_label = if active_cap < healthy.len() {
+                            format!("{active_cap}/{} nodes", healthy.len())
+                        } else {
+                            format!("{active_cap} nodes")
+                        };
+                        if is_load_balance_affinity_domain(&input.domain) {
+                            res.matched_rule = format!(
+                                "{} -> load-balance ({mode_name}, affinity, {pool_label})",
+                                res.matched_rule
+                            );
+                        } else {
+                            res.matched_rule = format!(
+                                "{} -> load-balance ({mode_name}, {pool_label})",
+                                res.matched_rule
+                            );
+                        }
                         break;
                     }
                     let limit = effective_load_balance_shards(&g) as usize;
@@ -1736,18 +1869,43 @@ pub async fn handle_delete_profile(
 
     let mut switched = false;
     if s.active_routing_profile_id() == id {
+        let prev_ipv6 = s
+            .routing_profile()
+            .map(|p| p.ipv6_enabled())
+            .unwrap_or(false);
         let fallback_id = metas[0].id.clone();
         s.set_active_routing_profile_id(&fallback_id);
         let _ = self_store_put_active(&s, &fallback_id);
-        if let Ok(doc) = s.routing_profile_by_id(&fallback_id) {
+        let next_doc = s.routing_profile().ok();
+        if let Some(ref doc) = next_doc {
             s.set_cached_routing_mode(&doc.mode);
         }
         switched = true;
         if s.ensure_orchestrator().status().running {
             let rs = s.runtime_state();
-            let _ = s
-                .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-                .await;
+            if s.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+                .await
+                .is_ok()
+            {
+                if let Some(ref doc) = next_doc {
+                    if prev_ipv6 != doc.ipv6_enabled() {
+                        s.resync_transparent_firewall_on_routing_change().await;
+                    }
+                }
+            }
+        }
+        if let Some(ref doc) = next_doc {
+            if doc.effective_outage_policy() != "kill_switch" || doc.mode == "direct" {
+                let (tripped, _, intended) = s.kill_switch_snapshot();
+                if tripped {
+                    let orch = s.ensure_orchestrator();
+                    if !intended.is_empty() {
+                        let _ = orch.hot_switch("proxy", &intended).await;
+                    }
+                    orch.restore_all_lb_shards().await;
+                    s.clear_kill_switch();
+                }
+            }
         }
     }
     let (profiles, active_id) = s.profile_summaries().map_err(ApiError::internal)?;
@@ -1777,6 +1935,10 @@ pub async fn handle_activate_profile(
     };
 
     let prev_profile_id = s.active_routing_profile_id();
+    let prev_ipv6 = s
+        .routing_profile()
+        .map(|p| p.ipv6_enabled())
+        .unwrap_or(false);
     let prev_state = s.runtime_state();
     let prev_ts = s.tailscale_config(true).ok();
 
@@ -1851,10 +2013,24 @@ pub async fn handle_activate_profile(
             return Err(err);
         }
         reloaded = true;
+        if prev_ipv6 != routing.ipv6_enabled() || ts_changed {
+            s.resync_transparent_firewall_on_routing_change().await;
+        }
     } else if next_node_id != prev_state.active_node_id
         || next_group_id != prev_state.active_group_id
     {
         s.persist_runtime_selection(&next_node_id, &next_group_id, prev_state.tun_enabled);
+    }
+    if routing.effective_outage_policy() != "kill_switch" || routing.mode == "direct" {
+        let (tripped, _, intended) = s.kill_switch_snapshot();
+        if tripped {
+            let orch = s.ensure_orchestrator();
+            if !intended.is_empty() {
+                let _ = orch.hot_switch("proxy", &intended).await;
+            }
+            orch.restore_all_lb_shards().await;
+            s.clear_kill_switch();
+        }
     }
 
     let (profiles, active_id) = s.profile_summaries().unwrap_or_default();
@@ -1920,6 +2096,7 @@ pub async fn handle_post_rulesets(
             ));
         }
     }
+    let _op = s.op_mu.lock().await;
     s.store
         .save_rule_set(RuleSetRecord {
             id: spec.id.clone(),
@@ -1979,6 +2156,7 @@ pub async fn handle_delete_ruleset(
     if id.is_empty() {
         return Err(ApiError::bad_request("rule set id is required"));
     }
+    let _op = s.op_mu.lock().await;
     let specs = s.effective_rule_sets().map_err(ApiError::internal)?;
     let Some(target) = specs.into_iter().find(|sp| sp.id == id) else {
         return Err(ApiError::not_found("rule set not found"));
@@ -2005,14 +2183,11 @@ pub async fn handle_delete_ruleset(
             let _ = std::fs::remove_file(safe);
         }
     }
-    {
-        let _op = s.op_mu.lock().await;
-        if s.ensure_orchestrator().status().running {
-            let rs = s.runtime_state();
-            let _ = s
-                .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-                .await;
-        }
+    if s.ensure_orchestrator().status().running {
+        let rs = s.runtime_state();
+        let _ = s
+            .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+            .await;
     }
     let updated = s.effective_rule_sets().map_err(ApiError::internal)?;
     Ok(Json(updated))
@@ -2021,16 +2196,14 @@ pub async fn handle_delete_ruleset(
 pub async fn handle_restore_builtin_rulesets(
     State(s): State<Arc<ApiServer>>,
 ) -> Result<Json<Vec<RuleSetSpec>>, ApiError> {
+    let _op = s.op_mu.lock().await;
     s.set_deleted_builtin_ruleset_ids(&HashSet::new())
         .map_err(ApiError::internal)?;
-    {
-        let _op = s.op_mu.lock().await;
-        if s.ensure_orchestrator().status().running {
-            let rs = s.runtime_state();
-            let _ = s
-                .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-                .await;
-        }
+    if s.ensure_orchestrator().status().running {
+        let rs = s.runtime_state();
+        let _ = s
+            .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+            .await;
     }
     let updated = s.effective_rule_sets().map_err(ApiError::internal)?;
     Ok(Json(updated))
@@ -2130,5 +2303,24 @@ mod summary_tests {
             })
             .unwrap();
         assert!(other().referenced_outbounds.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitize_ruleset_path_blocks_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("rulesets");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = base.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert!(sanitize_ruleset_path(&base, "ok", "ok.srs").is_ok());
+        assert!(sanitize_ruleset_path(&base, "bad", "../outside/evil.srs").is_err());
+        assert!(sanitize_ruleset_path(&base, "sym", "escape/evil.srs").is_err());
+        let file_link = base.join("leaf.srs");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), &file_link).unwrap();
+        assert!(sanitize_ruleset_path(&base, "leaf", "leaf.srs").is_err());
     }
 }

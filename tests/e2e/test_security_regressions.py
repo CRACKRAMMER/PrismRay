@@ -149,6 +149,112 @@ class SecurityRegressionsE2ETests(unittest.TestCase):
             self.assertEqual(st_g, 200)
             self.assertEqual([g["id"] for g in groups], ["g-locked"])
 
+    def test_health_settings_rejects_ssrf_probe_and_speed_urls(self) -> None:
+        with PrismRayStack(with_pki=False) as stack:
+            for bad_url in (
+                "https://127.0.0.1/generate_204",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://localhost.localdomain/generate_204",
+                "https://metadata.google.internal/computeMetadata/v1/",
+                "http://example.com/generate_204",
+            ):
+                st, body = stack.api(
+                    "PUT",
+                    "/health-settings",
+                    {
+                        "url": bad_url,
+                        "interval_seconds": 120,
+                        "connect_timeout_seconds": 5,
+                    },
+                )
+                self.assertEqual(
+                    st,
+                    400,
+                    f"Expected 400 for SSRF/non-HTTPS probe URL {bad_url}, got {st}: {body}",
+                )
+
+            st_speed, body_speed = stack.api(
+                "PUT",
+                "/health-settings",
+                {
+                    "url": "https://www.gstatic.com/generate_204",
+                    "speed_down_url": "https://169.254.169.254/down",
+                    "interval_seconds": 120,
+                    "connect_timeout_seconds": 5,
+                },
+            )
+            self.assertEqual(st_speed, 400, f"Expected 400 for SSRF speed_down_url: {body_speed}")
+
+            st_up, body_up = stack.api(
+                "PUT",
+                "/health-settings",
+                {
+                    "url": "https://www.gstatic.com/generate_204",
+                    "speed_up_url": "https://[::1]/up",
+                    "interval_seconds": 120,
+                    "connect_timeout_seconds": 5,
+                },
+            )
+            self.assertEqual(st_up, 400, f"Expected 400 for IPv6 loopback speed_up_url: {body_up}")
+
+    def test_ruleset_rejects_path_traversal_and_symlink_escape(self) -> None:
+        with PrismRayStack(with_pki=False) as stack:
+            assert stack.workdir is not None
+            outside_file = stack.workdir / "outside-secret.srs"
+            outside_file.write_bytes(b"secret")
+
+            st_trav, body_trav = stack.api(
+                "POST",
+                "/rulesets",
+                {
+                    "id": "rs-trav",
+                    "tag": "rs-trav",
+                    "format": "binary",
+                    "source_type": "local",
+                    "local_path": "../outside-secret.srs",
+                    "enabled": True,
+                },
+            )
+            self.assertEqual(st_trav, 400, f"Expected 400 for path traversal ruleset: {body_trav}")
+
+            # PrismRayStack runs with cwd=stack.workdir so rule_set_dir() is stack.workdir/rulesets
+            rs_dir = stack.workdir / "rulesets"
+            rs_dir.mkdir(parents=True, exist_ok=True)
+            escape_link = rs_dir / "escape.srs"
+            escape_link.symlink_to(outside_file)
+
+            st_sym, body_sym = stack.api(
+                "POST",
+                "/rulesets",
+                {
+                    "id": "rs-sym",
+                    "tag": "rs-sym",
+                    "format": "binary",
+                    "source_type": "local",
+                    "local_path": str(escape_link),
+                    "enabled": True,
+                },
+            )
+            self.assertEqual(st_sym, 400, f"Expected 400 for symlink escape ruleset: {body_sym}")
+            self.assertIn("symlink", str(body_sym).lower(), f"Expected symlink rejection message, got: {body_sym}")
+
+            # Positive control: regular file inside rule_set_dir must be accepted.
+            valid_file = rs_dir / "valid.srs"
+            valid_file.write_bytes(b"SRS")
+            st_ok, body_ok = stack.api(
+                "POST",
+                "/rulesets",
+                {
+                    "id": "rs-valid",
+                    "tag": "rs-valid",
+                    "format": "binary",
+                    "source_type": "local",
+                    "local_path": str(valid_file),
+                    "enabled": True,
+                },
+            )
+            self.assertEqual(st_ok, 200, f"Expected 200 for valid local ruleset inside rule_set_dir: {body_ok}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Layer 2 E2E: Real per-connection load balancing (random & round-robin), chunked download acceleration, retry, custom rules, and legacy domain_hash eviction."""
+"""Layer 2 E2E: Real per-connection load balancing (random, round-robin, native v2 domain-hash), dynamic Top-N fastest pool, reserve spillover, retry, custom rules, and Kill Switch."""
 
 from __future__ import annotations
 
 import concurrent.futures
 import hashlib
 import json
+import time
 import unittest
 
 from harness import (
@@ -15,6 +16,7 @@ from harness import (
     PrismRayStack,
     RangeDownloadServer,
     socks5_http_get,
+    wait_until,
 )
 
 
@@ -86,13 +88,17 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     self.assertEqual(st, 200, grp)
                     stack.start_group("g-lb-rand")
 
-                    # Verify compiled outbound uses native type="load-balance", strategy="random"
+                    # Verify compiled outbound uses outer thin selector wrapping native load-balance
                     st_cfg, cfg_resp = stack.api("GET", "/config/compiled")
                     self.assertEqual(st_cfg, 200, cfg_resp)
                     compiled = json.loads(cfg_resp["config"])
-                    lb_ob = next(o for o in compiled["outbounds"] if o.get("tag") == "group-g-lb-rand")
+                    outer_ob = next(o for o in compiled["outbounds"] if o.get("tag") == "group-g-lb-rand")
+                    self.assertEqual(outer_ob["type"], "selector")
+                    self.assertEqual(outer_ob["default"], "group-g-lb-rand-lb")
+                    lb_ob = next(o for o in compiled["outbounds"] if o.get("tag") == "group-g-lb-rand-lb")
                     self.assertEqual(lb_ob["type"], "load-balance")
                     self.assertEqual(lb_ob["strategy"], "random")
+                    self.assertNotIn("max_nodes", lb_ob)
 
                     # Download 512 KiB in 18 concurrent Range chunks to the EXACT SAME host
                     reassembled = _download_chunked(
@@ -146,6 +152,19 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     )
                     self.assertEqual(st, 200, grp)
                     stack.start_group("g-lb-rr")
+
+                    # Wait for startup health probe to finish so rebuildActivePool() cannot reorder mid-loop.
+                    self.assertTrue(
+                        wait_until(
+                            lambda: all(n.snapshot_stats()["probe_completed"] >= 1 for n in nodes),
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"Startup probe did not complete for all 3 nodes\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.25)
+                    for n in nodes:
+                        n.reset_stats()
 
                     for _ in range(12):
                         code, _, _ = socks5_http_get(
@@ -262,6 +281,18 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     )
                     stack.start_group("g-lb-iso")
 
+                    self.assertTrue(
+                        wait_until(
+                            lambda: all(n.snapshot_stats()["probe_completed"] >= 1 for n in lb_nodes),
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"Startup probe did not complete for LB nodes\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.25)
+                    for n in (*lb_nodes, pinned_node):
+                        n.reset_stats()
+
                     for _ in range(6):
                         code, _, body = socks5_http_get(
                             stack.mixed_port, CUSTOM_DOMAIN, 80, "/whoami", timeout=8.0
@@ -296,18 +327,24 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
             origin_dl.close()
             origin_custom.close()
 
-    def test_legacy_domain_hash_evicts_dead_shard_on_probe(self) -> None:
-        origin = RangeDownloadServer("dh-origin", payload_size=4096)
+    def test_native_v2_domain_hash_rendezvous_affinity_and_failover(self) -> None:
+        origin = RangeDownloadServer("dh-v2-origin", payload_size=4096)
         try:
             with PrismRayStack(with_pki=True) as stack:
                 assert stack.pki is not None
-                host_map = {DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port)}
-                n1 = MockProxyNode("dh-1", pki=stack.pki, host_map=host_map)
-                n2 = MockProxyNode("dh-2", pki=stack.pki, host_map=host_map)
-                n3 = MockProxyNode("dh-3", pki=stack.pki, host_map=host_map)
+                distinct_domains = [f"site{i}.test" for i in range(1, 13)]
+                affinity_subdomains = ["sub1.alpha.test", "sub2.alpha.test", "api.alpha.test"]
+                host_map = {
+                    d: ("127.0.0.1", origin.port)
+                    for d in (*distinct_domains, *affinity_subdomains)
+                }
+                nodes = [
+                    MockProxyNode(f"dh-{i}", pki=stack.pki, host_map=host_map)
+                    for i in range(1, 4)
+                ]
                 try:
                     stack.configure_e2e_defaults(connect_timeout_seconds=2)
-                    for n in (n1, n2, n3):
+                    for n in nodes:
                         st, _ = stack.api("POST", "/nodes", n.as_prismray_node())
                         self.assertEqual(st, 200)
 
@@ -316,50 +353,333 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                         "/groups",
                         {
                             "id": "g-dh",
-                            "name": "DomainHashLB",
+                            "name": "DomainHashV2",
                             "strategy": "loadbalance",
                             "load_balance_mode": "domain_hash",
-                            "load_balance_shards": 3,
-                            "node_ids": [n1.node_id, n2.node_id, n3.node_id],
+                            "load_balance_shards": 0,
+                            "node_ids": [n.node_id for n in nodes],
                         },
                     )
                     self.assertEqual(st, 200)
                     stack.start_group("g-dh")
 
-                    def shard_defaults() -> list[str]:
-                        st_c, resp = stack.api("GET", "/config/compiled")
-                        self.assertEqual(st_c, 200, resp)
-                        doc = json.loads(resp["config"])
-                        return [
-                            o["default"]
-                            for o in doc["outbounds"]
-                            if str(o.get("tag", "")).startswith("lb-shard-g-dh-")
-                        ]
+                    # Verify native v2 Rendezvous domain-hash wrapped by thin outer selector
+                    st_c, resp = stack.api("GET", "/config/compiled")
+                    self.assertEqual(st_c, 200, resp)
+                    doc = json.loads(resp["config"])
+                    outer = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-dh")
+                    self.assertEqual(outer["type"], "selector")
+                    self.assertEqual(outer["default"], "group-g-dh-lb")
+                    inner = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-dh-lb")
+                    self.assertEqual(inner["type"], "load-balance")
+                    self.assertEqual(inner["strategy"], "domain_hash")
+                    self.assertNotIn("max_nodes", inner)
 
-                    self.assertEqual(len(shard_defaults()), 3)
-                    self.assertIn("node-dh-1", shard_defaults())
+                    # Wait for startup health probe so all 3 healthy nodes are in active pool
+                    self.assertTrue(
+                        wait_until(
+                            lambda: all(n.snapshot_stats()["probe_completed"] >= 1 for n in nodes),
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"Startup probe did not visit all 3 nodes\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.25)
+                    for n in nodes:
+                        n.reset_stats()
 
-                    # Reproduce LB-1: n1 fails and its DB latency becomes -1 BEFORE group probe runs
-                    n1.set_mode("blackhole")
+                    # 1. Subdomains of alpha.test (same eTLD+1) must pin 100% to a single node
+                    for _ in range(2):
+                        for host in affinity_subdomains:
+                            code, _, _ = socks5_http_get(
+                                stack.mixed_port, host, 80, "/whoami", timeout=8.0
+                            )
+                            self.assertEqual(code, 200)
+
+                    alpha_hits = [
+                        sum(n.snapshot_stats()["host_connects"].get(h, 0) for h in affinity_subdomains)
+                        for n in nodes
+                    ]
+                    self.assertEqual(sum(alpha_hits), 6, f"Expected 6 alpha.test hits, got {alpha_hits}")
+                    self.assertEqual(
+                        sum(1 for c in alpha_hits if c > 0),
+                        1,
+                        f"Expected all alpha.test subdomains to stick to 1 node, got {alpha_hits}",
+                    )
+                    alpha_owner_idx = alpha_hits.index(6)
+
+                    # 2. Distinct second-level domains distribute across >=2 nodes
+                    for n in nodes:
+                        n.reset_stats()
+                    for host in distinct_domains:
+                        code, _, _ = socks5_http_get(
+                            stack.mixed_port, host, 80, "/whoami", timeout=8.0
+                        )
+                        self.assertEqual(code, 200)
+                    spread_hits = [
+                        sum(n.snapshot_stats()["host_connects"].get(h, 0) for h in distinct_domains)
+                        for n in nodes
+                    ]
+                    self.assertEqual(sum(spread_hits), len(distinct_domains))
+                    self.assertGreaterEqual(
+                        sum(1 for c in spread_hits if c > 0),
+                        2,
+                        f"Expected distinct domains to spread across >=2 nodes, got {spread_hits}",
+                    )
+
+                    # 3. Blackholing alpha.test's owner fails over transparently to a healthy node
+                    nodes[alpha_owner_idx].set_mode("blackhole")
+                    for n in nodes:
+                        n.reset_stats()
+                    code, _, _ = socks5_http_get(
+                        stack.mixed_port, "sub1.alpha.test", 80, "/whoami", timeout=10.0
+                    )
+                    self.assertEqual(code, 200)
+                    surviving_hits = [
+                        nodes[i].snapshot_stats()["host_connects"].get("sub1.alpha.test", 0)
+                        for i in range(len(nodes))
+                        if i != alpha_owner_idx
+                    ]
+                    self.assertEqual(
+                        sum(surviving_hits),
+                        1,
+                        f"Expected transparent failover to healthy node, got {surviving_hits}",
+                    )
+                finally:
+                    for n in nodes:
+                        n.close()
+        finally:
+            origin.close()
+
+    def test_native_v2_dynamic_top_n_fastest_pool_and_reserve_spillover(self) -> None:
+        origin = RangeDownloadServer("topn-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                host_map = {DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port)}
+                n_slow = MockProxyNode("topn-slow-3", pki=stack.pki, host_map=host_map, delay_ms=350)
+                n_fast_1 = MockProxyNode("topn-fast-1", pki=stack.pki, host_map=host_map, delay_ms=0)
+                n_fast_2 = MockProxyNode("topn-fast-2", pki=stack.pki, host_map=host_map, delay_ms=0)
+                try:
+                    stack.configure_e2e_defaults(connect_timeout_seconds=2)
+                    # Register slow node FIRST to prove Top-N selection is latency-ranked, not list order
+                    for n in (n_slow, n_fast_1, n_fast_2):
+                        st, _ = stack.api("POST", "/nodes", n.as_prismray_node())
+                        self.assertEqual(st, 200)
+
+                    st, _ = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "g-topn",
+                            "name": "Top2Fastest",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "round_robin",
+                            "load_balance_shards": 2,
+                            "tolerance_ms": 50,
+                            "node_ids": [n_slow.node_id, n_fast_1.node_id, n_fast_2.node_id],
+                        },
+                    )
+                    self.assertEqual(st, 200)
+                    stack.start_group("g-topn")
+
+                    st_c, resp = stack.api("GET", "/config/compiled")
+                    self.assertEqual(st_c, 200, resp)
+                    doc = json.loads(resp["config"])
+                    lb_ob = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-topn-lb")
+                    self.assertEqual(lb_ob["type"], "load-balance")
+                    self.assertEqual(lb_ob["strategy"], "round_robin")
+                    self.assertEqual(lb_ob.get("max_nodes"), 2)
+
+                    # Wait for automatic startup probe to measure RTT and rank Top-2 fastest
+                    self.assertTrue(
+                        wait_until(
+                            lambda: all(
+                                n.snapshot_stats()["probe_completed"] >= 1
+                                for n in (n_slow, n_fast_1, n_fast_2)
+                            ),
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"Startup probe did not finish across all 3 nodes\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.35)
+                    for n in (n_slow, n_fast_1, n_fast_2):
+                        n.reset_stats()
+
+                    for _ in range(10):
+                        code, _, _ = socks5_http_get(
+                            stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                        )
+                        self.assertEqual(code, 200)
+
+                    fast_1_hits = n_fast_1.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0)
+                    fast_2_hits = n_fast_2.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0)
+                    slow_hits = n_slow.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0)
+                    self.assertEqual(
+                        (fast_1_hits, fast_2_hits, slow_hits),
+                        (5, 5, 0),
+                        f"Expected Top-2 active pool [5, 5] and reserve slow node [0], got {(fast_1_hits, fast_2_hits, slow_hits)}",
+                    )
+
+                    # Blackhole active fast_1 -> reserve slow node #3 must automatically spill into active Top-2
+                    n_fast_1.set_mode("blackhole")
+                    for n in (n_slow, n_fast_1, n_fast_2):
+                        n.reset_stats()
+
+                    for _ in range(14):
+                        code, _, _ = socks5_http_get(
+                            stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=10.0
+                        )
+                        self.assertEqual(code, 200)
+
+                    fast_2_after = n_fast_2.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0)
+                    slow_after = n_slow.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0)
+                    self.assertEqual(fast_2_after + slow_after, 14)
+                    self.assertGreaterEqual(
+                        slow_after,
+                        4,
+                        f"Expected reserve node to take spillover traffic after fast_1 blackholed, got fast_2={fast_2_after}, slow={slow_after}",
+                    )
+                finally:
+                    n_slow.close()
+                    n_fast_1.close()
+                    n_fast_2.close()
+        finally:
+            origin.close()
+
+    def test_native_lb_direct_custom_rule_obeys_kill_switch(self) -> None:
+        origin = RangeDownloadServer("lb-ks-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                host_map = {CUSTOM_DOMAIN: ("127.0.0.1", origin.port)}
+                n1 = MockProxyNode("lbks-1", pki=stack.pki, host_map=host_map)
+                n2 = MockProxyNode("lbks-2", pki=stack.pki, host_map=host_map)
+                try:
+                    for n in (n1, n2):
+                        st, _ = stack.api("POST", "/nodes", n.as_prismray_node())
+                        self.assertEqual(st, 200)
+
+                    st, _ = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "g-lb-ks",
+                            "name": "KillSwitchLB",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "random",
+                            "node_ids": [n1.node_id, n2.node_id],
+                        },
+                    )
+                    self.assertEqual(st, 200)
+
+                    # Route CUSTOM_DOMAIN directly to group-g-lb-ks (bypassing top-level "proxy")
+                    stack.configure_e2e_defaults(
+                        connect_timeout_seconds=2,
+                        outage_policy="kill_switch",
+                        custom_rules=[
+                            {
+                                "id": "rule-direct-lb-group",
+                                "name": "DirectToLBGroup",
+                                "enabled": True,
+                                "domain_suffix": [CUSTOM_DOMAIN],
+                                "outbound": "g-lb-ks",
+                            }
+                        ],
+                    )
+                    stack.start_group("g-lb-ks")
+
+                    st_c, resp = stack.api("GET", "/config/compiled")
+                    self.assertEqual(st_c, 200, resp)
+                    doc = json.loads(resp["config"])
+                    outer = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-lb-ks")
+                    self.assertEqual(outer["type"], "selector")
+                    self.assertIn("group-g-lb-ks-lb", outer["outbounds"])
+                    self.assertIn("block-out", outer["outbounds"])
+
+                    code, _, _ = socks5_http_get(
+                        stack.mixed_port, CUSTOM_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code, 200)
+
+                    # Take down BOTH LB nodes and drive Kill Switch until group-g-lb-ks switches to block-out
+                    n1.set_mode("reset")
+                    n2.set_mode("reset")
+
+                    def ks_tripped_and_blocked() -> bool:
+                        st_s, status_doc = stack.api("GET", "/process/status")
+                        if st_s != 200 or not isinstance(status_doc, dict):
+                            return False
+                        if not status_doc.get("kill_switch_tripped"):
+                            return False
+                        st_cl, grp_state = stack.clash_api_get("/proxies/group-g-lb-ks")
+                        return st_cl == 200 and isinstance(grp_state, dict) and grp_state.get("now") == "block-out"
+
+                    for _ in range(6):
+                        if ks_tripped_and_blocked():
+                            break
+                        with self.assertRaises(Exception):
+                            socks5_http_get(
+                                stack.mixed_port, CUSTOM_DOMAIN, 80, "/whoami", timeout=4.0
+                            )
+                        stack.api("POST", "/groups/g-lb-ks/probe", {"mode": "urltest"}, timeout=10.0)
+                        if wait_until(ks_tripped_and_blocked, timeout=3.0, interval=0.25):
+                            break
+
+                    self.assertTrue(
+                        ks_tripped_and_blocked(),
+                        f"Expected Kill Switch to switch outer selector group-g-lb-ks to block-out\n{stack.dump_diagnostics()}",
+                    )
+
+                    # Even after n2 becomes healthy, direct custom-rule traffic to group-g-lb-ks must stay
+                    # blocked by block-out (0 connections hitting n2) until recovery probes clear Kill Switch!
+                    n2.set_mode("healthy")
+                    n2.reset_stats()
+                    with self.assertRaises(Exception):
+                        socks5_http_get(
+                            stack.mixed_port, CUSTOM_DOMAIN, 80, "/whoami", timeout=4.0
+                        )
+                    self.assertEqual(
+                        n2.snapshot_stats()["host_connects"].get(CUSTOM_DOMAIN, 0),
+                        0,
+                        "Kill Switch must block CUSTOM_DOMAIN at outer selector group-g-lb-ks without hitting n2",
+                    )
+
+                    # Run recovery probe -> outer thin selector restores group-g-lb-ks-lb
                     st_np, _ = stack.api(
-                        "POST", "/nodes/probe", {"node_ids": [n1.node_id], "mode": "urltest"}, timeout=15.0
+                        "POST",
+                        "/nodes/probe",
+                        {"node_ids": [n2.node_id], "mode": "urltest"},
+                        timeout=15.0,
                     )
                     self.assertEqual(st_np, 200)
-
-                    # Now group probe must still detect live_lb_shards mismatch and evict node-dh-1!
-                    st_gp, gp_resp = stack.api(
-                        "POST", "/groups/g-dh/probe", {"mode": "urltest"}, timeout=20.0
+                    st_gp, _ = stack.api(
+                        "POST", "/groups/g-lb-ks/probe", {"mode": "urltest"}, timeout=15.0
                     )
-                    self.assertEqual(st_gp, 200, gp_resp)
+                    self.assertEqual(st_gp, 200)
 
-                    after_shards = shard_defaults()
-                    self.assertEqual(len(after_shards), 2, f"Expected 2 surviving shards, got {after_shards}")
-                    self.assertNotIn("node-dh-1", after_shards)
-                    self.assertCountEqual(after_shards, ["node-dh-2", "node-dh-3"])
+                    def restored() -> bool:
+                        st_cl, grp_state = stack.clash_api_get("/proxies/group-g-lb-ks")
+                        if st_cl != 200 or not isinstance(grp_state, dict):
+                            return False
+                        if grp_state.get("now") != "group-g-lb-ks-lb":
+                            return False
+                        try:
+                            c, _, _ = socks5_http_get(
+                                stack.mixed_port, CUSTOM_DOMAIN, 80, "/whoami", timeout=6.0
+                            )
+                            return c == 200
+                        except Exception:
+                            return False
+
+                    self.assertTrue(
+                        wait_until(restored, timeout=12.0, interval=0.4),
+                        f"Expected CUSTOM_DOMAIN via group-g-lb-ks to recover after n2 restored\n{stack.dump_diagnostics()}",
+                    )
                 finally:
                     n1.close()
                     n2.close()
-                    n3.close()
         finally:
             origin.close()
 

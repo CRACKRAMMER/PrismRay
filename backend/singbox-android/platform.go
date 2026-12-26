@@ -403,8 +403,8 @@ func (p *androidPlatform) FindConnectionOwner(req *adapter.FindConnectionOwnerRe
 	if p.ownerClient == nil || req == nil {
 		return nil, os.ErrInvalid
 	}
-	// Skip owner lookup for hijacked DNS queries (UDP port 53) to avoid adding latency to DNS.
-	if req.IpProtocol == syscall.IPPROTO_UDP && req.DestinationPort == 53 {
+	// Skip owner lookup for hijacked DNS queries (UDP/TCP port 53) to avoid adding latency to DNS.
+	if (req.IpProtocol == syscall.IPPROTO_UDP || req.IpProtocol == syscall.IPPROTO_TCP) && req.DestinationPort == 53 {
 		return &adapter.ConnectionOwner{}, nil
 	}
 	pkg := p.ownerClient.LookupCached(
@@ -464,6 +464,10 @@ type androidInterfaceMonitor struct {
 
 func (m *androidInterfaceMonitor) Start() error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
 	m.stopCh = make(chan struct{})
 	stopCh := m.stopCh
 	m.mu.Unlock()

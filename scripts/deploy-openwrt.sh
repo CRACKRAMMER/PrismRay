@@ -17,6 +17,7 @@ ROUTER_SSH="${ROUTER_SSH:-root@192.168.1.1}"
 ROUTER_LAN_IP="${ROUTER_LAN_IP:-192.168.1.1}"
 WEB_PORT="${WEB_PORT:-2178}"
 MIXED_PORT="${MIXED_PORT:-10808}"
+XRAY_SOCKS_PORT="${XRAY_SOCKS_PORT:-10809}"
 CLASH_PORT="${CLASH_PORT:-9090}"
 TPROXY_PORT="${TPROXY_PORT:-12345}"
 DNS_PORT="${DNS_PORT:-1053}"
@@ -58,26 +59,100 @@ while [[ $# -gt 0 ]]; do
     --build-only) BUILD_ONLY=1; shift ;;
     --skip-web) SKIP_WEB=1; shift ;;
     --no-restart) NO_RESTART=1; shift ;;
-    --host) ROUTER_SSH="$2"; shift 2 ;;
-    --lan-ip) ROUTER_LAN_IP="$2"; shift 2 ;;
-    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --host)
+      [[ $# -ge 2 ]] || { echo "ERROR: --host requires an argument" >&2; exit 2; }
+      ROUTER_SSH="$2"; shift 2
+      ;;
+    --lan-ip)
+      [[ $# -ge 2 ]] || { echo "ERROR: --lan-ip requires an argument" >&2; exit 2; }
+      ROUTER_LAN_IP="$2"; shift 2
+      ;;
+    --install-dir)
+      [[ $# -ge 2 ]] || { echo "ERROR: --install-dir requires an argument" >&2; exit 2; }
+      INSTALL_DIR="$2"; shift 2
+      ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
 
-# Strictly validate interpolated path, SSH host, and IPv4 parameters before SSH/JSON generation.
+validate_port() {
+  local name="$1" val="$2"
+  if [[ ! "$val" =~ ^[1-9][0-9]*$ ]] || (( 10#$val < 1 || 10#$val > 65535 )); then
+    echo "ERROR: Invalid port ${name}=${val} (expected 1..65535)" >&2
+    exit 2
+  fi
+}
+
+validate_ipv4() {
+  local ip="$1"
+  if [[ ! "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    return 1
+  fi
+  local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}"
+  (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
+}
+
+# Strictly validate interpolated path, SSH host, IPv4, ports, and env parameters before SSH/JSON generation.
 INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | sed -E 's#/+#/#g; s#/$##')"
 if [[ -z "$INSTALL_DIR" || "$INSTALL_DIR" == "/" || ! "$INSTALL_DIR" =~ ^/[A-Za-z0-9._/-]+$ || "$INSTALL_DIR" == *".."* ]]; then
   echo "ERROR: Invalid --install-dir: $INSTALL_DIR" >&2
   exit 2
 fi
-if [[ -z "$ROUTER_SSH" || "$ROUTER_SSH" == -* || "$ROUTER_SSH" =~ [[:space:]] ]]; then
+if [[ -z "$ROUTER_SSH" || "$ROUTER_SSH" == -* || "$ROUTER_SSH" =~ [[:space:]] || ! "$ROUTER_SSH" =~ ^[A-Za-z0-9._@:-]+$ ]]; then
   echo "ERROR: Invalid --host: $ROUTER_SSH" >&2
   exit 2
 fi
-if [[ ! "$ROUTER_LAN_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+if ! validate_ipv4 "$ROUTER_LAN_IP"; then
   echo "ERROR: Invalid IPv4 --lan-ip: $ROUTER_LAN_IP" >&2
+  exit 2
+fi
+validate_port WEB_PORT "$WEB_PORT"
+validate_port MIXED_PORT "$MIXED_PORT"
+validate_port XRAY_SOCKS_PORT "$XRAY_SOCKS_PORT"
+validate_port CLASH_PORT "$CLASH_PORT"
+validate_port TPROXY_PORT "$TPROXY_PORT"
+validate_port DNS_PORT "$DNS_PORT"
+if [[ "$XRAY_SOCKS_PORT" == "$MIXED_PORT" ]]; then
+  echo "ERROR: XRAY_SOCKS_PORT ($XRAY_SOCKS_PORT) must not collide with MIXED_PORT ($MIXED_PORT)" >&2
+  exit 2
+fi
+if [[ ! "$MEM_PROFILE" =~ ^(auto|low|balanced|performance|custom)$ ]]; then
+  echo "ERROR: Invalid MEM_PROFILE: $MEM_PROFILE" >&2
+  exit 2
+fi
+for kv in "SERVER_GOMEMLIMIT:$SERVER_GOMEMLIMIT" "CORE_GOMEMLIMIT:$CORE_GOMEMLIMIT"; do
+  k="${kv%%:*}"; v="${kv#*:}"
+  if [[ -n "$v" && ! "$v" =~ ^[0-9]+(KiB|MiB|GiB|B)?$ ]]; then
+    echo "ERROR: Invalid ${k}: ${v}" >&2
+    exit 2
+  fi
+done
+if [[ -n "$GO_GC" && ! "$GO_GC" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: Invalid GO_GC: $GO_GC" >&2
+  exit 2
+fi
+for kv in "SERVER_OOM_SCORE_ADJ:$SERVER_OOM_SCORE_ADJ" "CORE_OOM_SCORE_ADJ:$CORE_OOM_SCORE_ADJ"; do
+  k="${kv%%:*}"; v="${kv#*:}"
+  if [[ ! "$v" =~ ^(0|-?[1-9][0-9]*)$ ]] || (( v < -1000 || v > 1000 )); then
+    echo "ERROR: Invalid ${k}: ${v} (expected -1000..1000)" >&2
+    exit 2
+  fi
+done
+if [[ ! "$ROUTER_TZ" =~ ^[A-Za-z0-9_+.,:/\<\>-]+$ ]]; then
+  echo "ERROR: Invalid ROUTER_TZ: $ROUTER_TZ" >&2
+  exit 2
+fi
+if [[ ! "$ROUTER_TZ_NAME" =~ ^[A-Za-z0-9_./+-]+$ ]]; then
+  echo "ERROR: Invalid ROUTER_TZ_NAME: $ROUTER_TZ_NAME" >&2
+  exit 2
+fi
+if [[ ! "$ROUTER_TZ_OFFSET_SEC" =~ ^-?[0-9]+$ ]]; then
+  echo "ERROR: Invalid ROUTER_TZ_OFFSET_SEC: $ROUTER_TZ_OFFSET_SEC" >&2
+  exit 2
+fi
+if [[ ! "$SINGBOX_TAGS" =~ ^[A-Za-z0-9_,]+$ ]]; then
+  echo "ERROR: Invalid SINGBOX_TAGS: $SINGBOX_TAGS" >&2
   exit 2
 fi
 
@@ -188,7 +263,7 @@ cat > "$STAGE_DIR/settings.default.json" <<EOF
   },
   "xray": {
     "config_path": "xray-sidecar.json",
-    "socks_port": ${MIXED_PORT},
+    "socks_port": ${XRAY_SOCKS_PORT},
     "stats_port": 10085,
     "auto_update": false
   },
@@ -436,6 +511,7 @@ tar --owner=0 --group=0 --numeric-owner -C "$STAGE_DIR" -czf - \
   uninstall.sh | ssh "${SSH_OPTS[@]}" -- "$ROUTER_SSH" "
   set -eu
   TMP_EXTRACT='${INSTALL_DIR}/.upload_tmp'
+  trap 'rm -rf \"\${TMP_EXTRACT}\"' EXIT
   rm -rf \"\${TMP_EXTRACT}\"
   mkdir -p \"\${TMP_EXTRACT}\"
   tar -xzf - -C \"\${TMP_EXTRACT}\"
@@ -445,8 +521,16 @@ tar --owner=0 --group=0 --numeric-owner -C "$STAGE_DIR" -czf - \
   mv -f \"\${TMP_EXTRACT}/tproxy.sh\" '${INSTALL_DIR}/tproxy.sh'
   chmod 0755 '${INSTALL_DIR}/prismray-server' '${INSTALL_DIR}/sing-box' '${INSTALL_DIR}/tproxy.sh'
 
-  rm -rf '${INSTALL_DIR}/web'
-  mv \"\${TMP_EXTRACT}/web\" '${INSTALL_DIR}/web'
+  rm -rf '${INSTALL_DIR}/web.old'
+  if [ -d '${INSTALL_DIR}/web' ]; then
+    mv '${INSTALL_DIR}/web' '${INSTALL_DIR}/web.old'
+  fi
+  if mv \"\${TMP_EXTRACT}/web\" '${INSTALL_DIR}/web'; then
+    rm -rf '${INSTALL_DIR}/web.old'
+  else
+    [ -d '${INSTALL_DIR}/web.old' ] && mv '${INSTALL_DIR}/web.old' '${INSTALL_DIR}/web' || true
+    exit 1
+  fi
 
   mv -f \"\${TMP_EXTRACT}/uninstall.sh\" '${INSTALL_DIR}/uninstall.sh'
   chmod 0755 '${INSTALL_DIR}/uninstall.sh'

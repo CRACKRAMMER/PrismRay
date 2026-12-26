@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useLayer } from "@crackrammer/prism-design-react";
 import { swallowNextClickAfterDismiss } from "../lib/overlayDismiss.ts";
 
@@ -124,40 +124,27 @@ export function HoverPopover({
         closeTimerRef.current = null;
       }
       if (pinned) pinnedRef.current = true;
-      const pop = popRef.current as (HTMLDivElement & { showPopover?: () => void }) | null;
-      if (!pop) return;
-      try {
-        if (typeof pop.showPopover === "function") {
-          if (!pop.matches(":popover-open")) {
-            pop.showPopover();
-          }
-        } else {
-          pop.setAttribute("data-open", "true");
-        }
-      } catch {
-        pop.setAttribute("data-open", "true");
-      }
       setOpen(true);
-      window.requestAnimationFrame(positionPopover);
     },
-    [positionPopover, shouldOpen],
+    [shouldOpen],
   );
 
   const closePopover = useCallback(() => {
     clearTimers();
     pinnedRef.current = false;
     const pop = popRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null;
-    if (!pop) return;
-    try {
-      if (typeof pop.hidePopover === "function") {
-        if (pop.matches(":popover-open")) {
-          pop.hidePopover();
+    if (pop) {
+      try {
+        if (typeof pop.hidePopover === "function") {
+          if (pop.matches(":popover-open")) {
+            pop.hidePopover();
+          }
+        } else {
+          pop.removeAttribute("data-open");
         }
-      } else {
+      } catch {
         pop.removeAttribute("data-open");
       }
-    } catch {
-      pop.removeAttribute("data-open");
     }
     setOpen(false);
   }, [clearTimers]);
@@ -170,19 +157,46 @@ export function HoverPopover({
     }, 140);
   }, [closePopover]);
 
-  useEffect(() => {
-    const pop = popRef.current;
+  useLayoutEffect(() => {
+    if (!open) return;
+    const pop = popRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
     if (!pop) return;
+    try {
+      if (typeof pop.showPopover === "function") {
+        if (!pop.matches(":popover-open")) {
+          pop.showPopover();
+        }
+      } else {
+        pop.setAttribute("data-open", "true");
+      }
+    } catch {
+      pop.setAttribute("data-open", "true");
+    }
+    positionPopover();
+    const raf = window.requestAnimationFrame(positionPopover);
     const onToggle = (ev: Event) => {
       const toggleEv = ev as Event & { newState?: string };
       const isOpen = toggleEv.newState === "open";
-      setOpen(isOpen);
-      if (isOpen) window.requestAnimationFrame(positionPopover);
-      else pinnedRef.current = false;
+      if (!isOpen) {
+        pinnedRef.current = false;
+        setOpen(false);
+      } else {
+        window.requestAnimationFrame(positionPopover);
+      }
     };
     pop.addEventListener("toggle", onToggle);
-    return () => pop.removeEventListener("toggle", onToggle);
-  }, [positionPopover]);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      pop.removeEventListener("toggle", onToggle);
+      try {
+        if (typeof pop.hidePopover === "function" && pop.matches(":popover-open")) {
+          pop.hidePopover();
+        }
+      } catch {
+        // Ignore teardown mismatch.
+      }
+    };
+  }, [open, positionPopover]);
 
   // Handle Esc/back as the top layer. Outside clicks still depend on pointer type.
   useLayer({ open, panel: popRef, modal: true, onDismiss: closePopover });
@@ -211,18 +225,34 @@ export function HoverPopover({
 
   useEffect(() => () => clearTimers(), [clearTimers]);
 
+  const isInteractiveTrigger = Boolean(stopPropagationOnTap || ariaLabel);
+
   return (
     <>
       <span
         ref={triggerRef}
-        tabIndex={0}
-        aria-label={ariaLabel}
-        aria-expanded={open}
-        aria-controls={popId}
+        tabIndex={isInteractiveTrigger ? 0 : undefined}
+        role={isInteractiveTrigger ? "button" : undefined}
+        aria-label={isInteractiveTrigger ? ariaLabel : undefined}
+        aria-expanded={isInteractiveTrigger ? open : undefined}
+        aria-controls={isInteractiveTrigger && open ? popId : undefined}
+        aria-describedby={!isInteractiveTrigger && open ? popId : undefined}
         onMouseEnter={() => openPopover(false)}
         onMouseLeave={scheduleClose}
-        onFocus={() => openPopover(false)}
-        onBlur={scheduleClose}
+        onFocus={isInteractiveTrigger ? () => openPopover(false) : undefined}
+        onBlur={isInteractiveTrigger ? scheduleClose : undefined}
+        onKeyDown={
+          isInteractiveTrigger
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  if (stopPropagationOnTap) e.stopPropagation();
+                  if (open && pinnedRef.current) closePopover();
+                  else openPopover(true);
+                }
+              }
+            : undefined
+        }
         onPointerDown={(e) => {
           longPressedRef.current = false;
           if (e.pointerType === "touch" || e.pointerType === "pen") {
@@ -253,7 +283,7 @@ export function HoverPopover({
             longPressedRef.current = false;
             return;
           }
-          if (stopPropagationOnTap) {
+          if (isInteractiveTrigger) {
             if (open && pinnedRef.current) closePopover();
             else openPopover(true);
           }
@@ -262,23 +292,25 @@ export function HoverPopover({
       >
         {children}
       </span>
-      <div
-        ref={popRef}
-        id={popId}
-        role="tooltip"
-        {...({ popover: "hint" } as Record<string, string>)}
-        style={{ maxWidth: `min(${maxWidthPx}px, calc(100vw - 20px))` }}
-        onMouseEnter={() => {
-          if (closeTimerRef.current !== null) {
-            window.clearTimeout(closeTimerRef.current);
-            closeTimerRef.current = null;
-          }
-        }}
-        onMouseLeave={scheduleClose}
-        className="hover-popover"
-      >
-        {content}
-      </div>
+      {open ? (
+        <div
+          ref={popRef}
+          id={popId}
+          role="tooltip"
+          {...({ popover: "hint" } as Record<string, string>)}
+          style={{ maxWidth: `min(${maxWidthPx}px, calc(100vw - 20px))` }}
+          onMouseEnter={() => {
+            if (closeTimerRef.current !== null) {
+              window.clearTimeout(closeTimerRef.current);
+              closeTimerRef.current = null;
+            }
+          }}
+          onMouseLeave={scheduleClose}
+          className="hover-popover"
+        >
+          {content}
+        </div>
+      ) : null}
     </>
   );
 }
@@ -295,8 +327,8 @@ export interface TruncateTipProps {
 }
 
 /**
- * Strict single-line ellipsis text (`...`) that reveals the full string on hover,
- * keyboard focus, or touch press-hold without ever wrapping into multiple lines.
+ * Strict single-line ellipsis text (`...`) that reveals the full string on hover
+ * or touch press-hold without ever wrapping into multiple lines.
  */
 export function TruncateTip({
   text,

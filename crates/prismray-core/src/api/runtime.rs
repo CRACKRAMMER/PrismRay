@@ -586,6 +586,7 @@ impl ApiServer {
         );
         let (android_native_tun, android_tun_fd, android_tun_mtu, android_tun_generation) =
             self.active_android_native_tun();
+        let sb_meta = super::capabilities::detect_core_meta(&self.singbox_binary());
         let input = ApplyInput {
             nodes,
             groups,
@@ -629,10 +630,8 @@ impl ApiServer {
             system_tailscale: sys_ts,
             system_zerotier: sys_zt,
             tun_exclude_interfaces: tun_exclude_ifaces,
-            supports_native_load_balance: super::capabilities::detect_core_meta(
-                &self.singbox_binary(),
-            )
-            .has_load_balance,
+            supports_native_load_balance: sb_meta.has_load_balance,
+            supports_native_load_balance_v2: sb_meta.has_load_balance_v2,
         };
 
         let was_running = orch.status().running;
@@ -736,7 +735,7 @@ impl ApiServer {
                 running,
             )
         };
-        if !want || already_running || self.store.list_nodes().is_empty() {
+        if !want || already_running || self.store.count_nodes().unwrap_or(0) == 0 {
             self.maybe_seed_common_rules();
             return;
         }
@@ -1225,7 +1224,10 @@ pub async fn handle_compiled_config(
     let mut effective_default_interface = default_interface.clone();
     let mut secondary_nic_subnets = Vec::new();
     if !android_mode && cfg!(any(target_os = "linux", target_os = "macos")) {
-        let (ifaces, primary_default, phys_count) = inspect_network_interfaces();
+        let (ifaces, primary_default, phys_count) =
+            tokio::task::spawn_blocking(inspect_network_interfaces)
+                .await
+                .unwrap_or_default();
         let resolved = resolve_effective_multi_nic_routing(
             &default_interface,
             &ifaces,
@@ -1243,6 +1245,7 @@ pub async fn handle_compiled_config(
         HashMap::new()
     };
 
+    let sb_meta = super::capabilities::detect_core_meta(&s.singbox_binary());
     let compiled = compile_singbox(CompileInput {
         nodes,
         groups,
@@ -1277,8 +1280,8 @@ pub async fn handle_compiled_config(
         resolved_node_ips,
         tailscale: ts_cfg_opt,
         tailscale_state_dir: ts_state_dir,
-        supports_native_load_balance: super::capabilities::detect_core_meta(&s.singbox_binary())
-            .has_load_balance,
+        supports_native_load_balance: sb_meta.has_load_balance,
+        supports_native_load_balance_v2: sb_meta.has_load_balance_v2,
         ..Default::default()
     })
     .map_err(ApiError::bad_request)?;
@@ -1337,7 +1340,7 @@ pub async fn handle_put_system_proxy(
         }
         let st = {
             let cur = s.ensure_orchestrator().status();
-            if !cur.running && !s.store.list_nodes().is_empty() {
+            if !cur.running && s.store.count_nodes().unwrap_or(0) > 0 {
                 let rs = s.runtime_state();
                 s.reconcile_runtime(&rs.active_node_id, &rs.active_group_id, false)
                     .await?
@@ -1434,12 +1437,32 @@ pub async fn handle_tun_authorize(
             "拒绝为受管目录之外的可执行文件授予网络权限",
         ));
     }
-    let sb_clone = sb_bin.clone();
+    let sb_canon = std::fs::canonicalize(&sb_bin)
+        .map_err(|e| ApiError::bad_request(format!("无法规范化 sing-box 路径：{e}")))?
+        .to_string_lossy()
+        .into_owned();
+    if !s.is_managed_singbox_path(&sb_canon) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "拒绝为受管目录之外的可执行文件授予网络权限",
+        ));
+    }
     let xray_managed = s
         .ensure_orchestrator()
         .resolve_xray_binary()
         .ok()
-        .filter(|p| !p.trim().is_empty() && s.is_managed_core_path(p, "xray"));
+        .and_then(|p| {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let canon = std::fs::canonicalize(trimmed)
+                .ok()?
+                .to_string_lossy()
+                .into_owned();
+            s.is_managed_core_path(&canon, "xray").then_some(canon)
+        });
+    let sb_clone = sb_canon.clone();
     tokio::task::spawn_blocking(move || {
         tun::authorize_binaries_with_pkexec(&sb_clone, xray_managed.as_deref().unwrap_or(""))
     })
@@ -1456,7 +1479,7 @@ pub async fn handle_tun_authorize(
         let rs = s.runtime_state();
         let should_enable_tun =
             rs.tun_enabled && ((st.running && !st.tun_enabled) || (!st.running && rs.want_running));
-        if should_enable_tun && !s.store.list_nodes().is_empty() {
+        if should_enable_tun && s.store.count_nodes().unwrap_or(0) > 0 {
             match s
                 .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, true)
                 .await

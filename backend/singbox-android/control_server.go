@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,8 +88,13 @@ func sanitizeTaildropFileName(raw string) (string, error) {
 	if name == "" || name == "." || name == ".." {
 		return "", fmt.Errorf("invalid file name")
 	}
-	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || strings.ContainsRune(name, 0) {
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
 		return "", fmt.Errorf("invalid file name")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid file name")
+		}
 	}
 	if filepath.Base(name) != name {
 		return "", fmt.Errorf("invalid file name")
@@ -367,51 +373,120 @@ func (c *coreControlServer) handleTaildropInbox(w http.ResponseWriter, _ *http.R
 	writeCtrlJSON(w, http.StatusOK, inbox)
 }
 
+type taildropCountingReader struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (cr *taildropCountingReader) Read(p []byte) (int, error) {
+	n, err := cr.r.Read(p)
+	if n > 0 {
+		cr.n.Add(int64(n))
+	}
+	return n, err
+}
+
 func (c *coreControlServer) handleTaildropSend(w http.ResponseWriter, r *http.Request) {
 	if c.tsEp == nil {
 		http.Error(w, "tailscale endpoint inactive", http.StatusServiceUnavailable)
 		return
 	}
-	// Cap upload size to 512 MiB.
+	// Stream multipart upload directly without buffering 512 MiB into /tmp tmpfs on low-RAM routers.
 	r.Body = http.MaxBytesReader(w, r.Body, 512<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	mr, err := r.MultipartReader()
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
+
+	peerStableID := strings.TrimSpace(r.URL.Query().Get("peer_stable_id"))
+	var declaredSize int64 = -1
+	var cleanName string
+	var sentBytes atomic.Int64
+	var readCount int64
+	sent := false
+
+	for {
+		part, pErr := mr.NextPart()
+		if errors.Is(pErr, io.EOF) {
+			break
+		}
+		if pErr != nil {
+			http.Error(w, pErr.Error(), http.StatusBadRequest)
+			return
+		}
+		switch part.FormName() {
+		case "peer_stable_id":
+			raw, rErr := io.ReadAll(io.LimitReader(part, 4<<10))
+			_ = part.Close()
+			if rErr != nil {
+				http.Error(w, rErr.Error(), http.StatusBadRequest)
+				return
+			}
+			peerStableID = strings.TrimSpace(string(raw))
+		case "file_size":
+			raw, rErr := io.ReadAll(io.LimitReader(part, 64))
+			_ = part.Close()
+			if rErr == nil {
+				if parsed, nErr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); nErr == nil && parsed >= 0 {
+					declaredSize = parsed
+				}
+			}
+		case "file":
+			if peerStableID == "" {
+				_ = part.Close()
+				http.Error(w, "peer_stable_id is required before file", http.StatusBadRequest)
+				return
+			}
+			var nErr error
+			cleanName, nErr = sanitizeTaildropFileName(filepath.Base(part.FileName()))
+			if nErr != nil {
+				_ = part.Close()
+				http.Error(w, nErr.Error(), http.StatusBadRequest)
+				return
+			}
+			cr := &taildropCountingReader{r: part}
+			sendErr := c.tsEp.SendTaildropFile(r.Context(), peerStableID, cleanName, declaredSize, cr, func(n int64) {
+				sentBytes.Store(n)
+			})
+			_ = part.Close()
+			if sendErr != nil {
+				http.Error(w, sendErr.Error(), http.StatusBadGateway)
+				return
+			}
+			readCount = cr.n.Load()
+			sent = true
+		default:
+			_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<20))
+			_ = part.Close()
+		}
+		if sent {
+			break
+		}
 	}
-	peerStableID := strings.TrimSpace(r.FormValue("peer_stable_id"))
-	if peerStableID == "" {
-		http.Error(w, "peer_stable_id is required", http.StatusBadRequest)
-		return
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
+
+	if !sent {
+		if peerStableID == "" {
+			http.Error(w, "peer_stable_id is required", http.StatusBadRequest)
+			return
+		}
 		http.Error(w, "file is required", http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
-
-	cleanName, err := sanitizeTaildropFileName(filepath.Base(header.Filename))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+	reportedSize := readCount
+	if declaredSize >= 0 {
+		reportedSize = declaredSize
 	}
-
-	var sentBytes atomic.Int64
-	if err := c.tsEp.SendTaildropFile(r.Context(), peerStableID, cleanName, header.Size, file, func(n int64) {
-		sentBytes.Store(n)
-	}); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
+	reportedSent := sentBytes.Load()
+	if reportedSent == 0 && readCount > 0 {
+		reportedSent = readCount
 	}
 	writeCtrlJSON(w, http.StatusOK, map[string]any{
 		"sent":           true,
 		"file_name":      cleanName,
 		"peer_stable_id": peerStableID,
-		"size":           header.Size,
-		"sent_bytes":     sentBytes.Load(),
+		"size":           reportedSize,
+		"sent_bytes":     reportedSent,
 	})
 }
 
@@ -443,7 +518,7 @@ func (c *coreControlServer) handleTaildropFile(w http.ResponseWriter, r *http.Re
 	defer rc.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, cleanName))
-	if size > 0 {
+	if size >= 0 {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
 	}
 	_, _ = io.Copy(w, rc)

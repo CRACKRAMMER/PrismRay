@@ -205,15 +205,20 @@ def download_xray(target: str, version: str, dest: Path, allow_unverified: bool 
     print(f'Downloading Xray for {target}: {zip_url}')
     raw = download_bytes(zip_url)
     expected_sha = None
+    dgst_err: Exception | None = None
     try:
         dgst_text = download_bytes(dgst_url).decode('utf-8', errors='replace')
         expected_sha = parse_dgst_sha256(dgst_text)
     except urllib.error.URLError as exc:
+        dgst_err = exc
+    if not expected_sha:
         try:
             expected_sha = fetch_github_asset_sha256('XTLS/Xray-core', f'v{version}', asset)
-        except urllib.error.URLError:
+        except urllib.error.URLError as exc:
             if not allow_unverified:
-                raise RuntimeError(f'Failed to fetch Xray SHA-256 digest ({dgst_url}): {exc}') from exc
+                raise RuntimeError(
+                    f'Failed to fetch Xray SHA-256 digest ({dgst_url}): {dgst_err or exc}'
+                ) from exc
     verify_sha256(raw, expected_sha, asset, allow_unverified=allow_unverified)
 
     want_name = f'xray{ext}'

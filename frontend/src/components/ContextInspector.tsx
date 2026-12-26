@@ -2,7 +2,7 @@
 
 import { InlineButton } from "@/components/ui/inline.tsx";
 import { dialogClosedBy, portalRoot, useDialogLayer } from "./ui/layers.ts";
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useAppStore } from "../store/appStore.ts";
@@ -30,22 +30,53 @@ function loadStoredDrawerWidth(): number {
   return DEFAULT_DRAWER_WIDTH;
 }
 
+interface SharedMediaStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => boolean;
+}
+
+const sharedMediaStores = new Map<number, SharedMediaStore>();
+
+function getMediaStore(breakpointPx: number): SharedMediaStore {
+  const existing = sharedMediaStores.get(breakpointPx);
+  if (existing) return existing;
+  const listeners = new Set<() => void>();
+  let mq: MediaQueryList | null = null;
+  const onChange = () => {
+    for (const l of listeners) l();
+  };
+  const ensureMq = () => {
+    if (!mq && typeof window !== "undefined") {
+      mq = window.matchMedia(`(max-width: ${breakpointPx - 1}px)`);
+    }
+    return mq;
+  };
+  const store: SharedMediaStore = {
+    subscribe(listener) {
+      const m = ensureMq();
+      if (m && listeners.size === 0) {
+        m.addEventListener("change", onChange);
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+        if (m && listeners.size === 0) {
+          m.removeEventListener("change", onChange);
+        }
+      };
+    },
+    getSnapshot() {
+      const m = ensureMq();
+      return m ? m.matches : false;
+    },
+  };
+  sharedMediaStores.set(breakpointPx, store);
+  return store;
+}
+
 export function useIsMobile(breakpointPx = 768): boolean {
-  const [mobile, setMobile] = useState<boolean>(() => {
-    if (typeof window === "undefined") return false;
-    return window.matchMedia(`(max-width: ${breakpointPx - 1}px)`).matches;
-  });
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia(`(max-width: ${breakpointPx - 1}px)`);
-    const update = () => setMobile(mq.matches);
-    update();
-    mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
-  }, [breakpointPx]);
-
-  return mobile;
+  const store = getMediaStore(breakpointPx);
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, () => false);
 }
 
 export interface ContextInspectorProps {
@@ -79,16 +110,26 @@ export function ContextInspector({
   useDialogLayer(open, dlgRef, pointerDownOutsideRef, onClose);
   const headingId = useId();
   const [drawerWidth, setDrawerWidth] = useState<number>(() => loadStoredDrawerWidth());
+  const drawerWidthRef = useRef(drawerWidth);
+  drawerWidthRef.current = drawerWidth;
   const [isResizing, setIsResizing] = useState(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
+  const persistDrawerWidth = useCallback((w: number) => {
     if (typeof window === "undefined") return;
     try {
-      window.localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(drawerWidth));
+      window.localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(w));
     } catch {
       // Ignore storage write errors.
     }
-  }, [drawerWidth]);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const dlg = dlgRef.current;
@@ -112,9 +153,10 @@ export function ContextInspector({
       if (isMobile) return;
       e.preventDefault();
       e.stopPropagation();
+      dragCleanupRef.current?.();
       const handle = e.currentTarget;
       const startX = e.clientX;
-      const startWidth = dlgRef.current?.getBoundingClientRect().width || drawerWidth;
+      const startWidth = dlgRef.current?.getBoundingClientRect().width || drawerWidthRef.current;
 
       try {
         handle.setPointerCapture(e.pointerId);
@@ -129,22 +171,30 @@ export function ContextInspector({
         const next = Math.round(
           Math.min(maxAllowed, Math.max(MIN_DRAWER_WIDTH, startWidth + (startX - ev.clientX))),
         );
+        drawerWidthRef.current = next;
         setDrawerWidth(next);
       };
 
-      const onEnd = () => {
+      const cleanup = () => {
         setIsResizing(false);
         document.body.classList.remove("prismray-col-resizing");
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onEnd);
         window.removeEventListener("pointercancel", onEnd);
+        dragCleanupRef.current = null;
       };
 
+      const onEnd = () => {
+        cleanup();
+        persistDrawerWidth(drawerWidthRef.current);
+      };
+
+      dragCleanupRef.current = cleanup;
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onEnd);
       window.addEventListener("pointercancel", onEnd);
     },
-    [drawerWidth, isMobile],
+    [isMobile, persistDrawerWidth],
   );
 
   if (!open) return null;
@@ -223,7 +273,11 @@ export function ContextInspector({
           aria-label={tr("inspector.resizeHint")}
           title={tr("inspector.resizeHint")}
           onPointerDown={startDrawerResize}
-          onDoubleClick={() => setDrawerWidth(DEFAULT_DRAWER_WIDTH)}
+          onDoubleClick={() => {
+            drawerWidthRef.current = DEFAULT_DRAWER_WIDTH;
+            setDrawerWidth(DEFAULT_DRAWER_WIDTH);
+            persistDrawerWidth(DEFAULT_DRAWER_WIDTH);
+          }}
           className={`drawer-resize-handle ${isResizing ? "is-active" : ""}`}
         />
       ) : null}

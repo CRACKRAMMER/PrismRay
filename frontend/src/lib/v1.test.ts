@@ -34,11 +34,12 @@ import { normalizeThemeMode, resolveColorScheme } from "./theme.ts";
 import { isPointOutsideRect, swallowNextClickAfterDismiss } from "./overlayDismiss.ts";
 import {
   ALL_PROTOCOLS,
-  splitInputLayoutClasses,
   buildApiUrl,
+  buildDisableIpv6Patch,
   buildNodeFilterTabs,
   buildWsUrl,
   computeIPv4RangeCIDRs,
+  computeLoadBalancePool,
   formatBytes,
   formatDurationShort,
   formatExpiryDays,
@@ -51,12 +52,17 @@ import {
   getNodeHealthStyles,
   isRoutingProfileEqual,
   isRuleSetReady,
+  mergeLogBatch,
   nodeHasInsecureTLS,
   nodeMatchesFilterTab,
   nodeMatchesFilterTabs,
   nodeNeedsXray,
+  normalizeLoadBalanceMode,
   resolveConnectionRoute,
+  resolveDisableIpv6,
+  serializeLoadBalanceShards,
   sortNodesByMetric,
+  splitInputLayoutClasses,
 } from "./helpers.ts";
 
 describe("v1.0.0 frontend modules", () => {
@@ -641,5 +647,110 @@ describe("v1.0.0 frontend modules", () => {
       wrapperClass: "w-full sm:flex-1",
       inputClass: "font-mono text-xs",
     });
+  });
+
+  it("serializes unified LB node counts, computes Top-N pools, and flags legacy fallback", () => {
+    assert.equal(normalizeLoadBalanceMode("", "round_robin"), "round_robin");
+    assert.equal(normalizeLoadBalanceMode("RANDOM"), "random");
+    assert.equal(normalizeLoadBalanceMode("domain_hash"), "domain_hash");
+
+    // Empty / 0 / negative serialize to 0 (all healthy nodes) across all 3 modes
+    for (const mode of ["round_robin", "random", "domain_hash"] as const) {
+      assert.equal(serializeLoadBalanceShards("", mode, true), 0);
+      assert.equal(serializeLoadBalanceShards("0", mode, true), 0);
+      assert.equal(serializeLoadBalanceShards("-3", mode, true), 0);
+      assert.equal(serializeLoadBalanceShards("300", mode, true), 256);
+      assert.equal(serializeLoadBalanceShards("5", mode, true), 5);
+    }
+    // Legacy core caps domain_hash at 36 shards
+    assert.equal(serializeLoadBalanceShards("64", "domain_hash", false), 36);
+    assert.equal(serializeLoadBalanceShards("64", "round_robin", false), 64);
+
+    const nodeMap = new Map([
+      ["n-slow", { id: "n-slow", name: "Slow", latency: 210 }],
+      ["n-dead", { id: "n-dead", name: "Dead", latency: -1 }],
+      ["n-fast", { id: "n-fast", name: "Fast", latency: 45 }],
+      ["n-mid", { id: "n-mid", name: "Mid", latency: 110 }],
+      ["n-new", { id: "n-new", name: "Untested", latency: 0 }],
+    ]);
+    const memberIds = ["n-slow", "n-dead", "n-fast", "n-mid", "n-new"];
+
+    // 0 -> all healthy nodes ordered by positive latency ascending, untested last, dead excluded
+    const allPool = computeLoadBalancePool(memberIds, nodeMap, 0, "round_robin", true, true);
+    assert.deepEqual(allPool.activeIds, ["n-fast", "n-mid", "n-slow", "n-new"]);
+    assert.deepEqual(allPool.reserveIds, []);
+    assert.equal(allPool.limitedTopN, false);
+    assert.equal(allPool.degradedLegacy, false);
+
+    // Top-2 -> fastest 2 active, remaining 2 healthy in reserve
+    const top2 = computeLoadBalancePool(memberIds, nodeMap, 2, "domain_hash", true, true);
+    assert.deepEqual(top2.activeIds, ["n-fast", "n-mid"]);
+    assert.deepEqual(top2.reserveIds, ["n-slow", "n-new"]);
+    assert.equal(top2.activeRankMap.get("n-fast"), 1);
+    assert.equal(top2.activeRankMap.get("n-mid"), 2);
+    assert.equal(top2.reserveRankMap.get("n-slow"), 3);
+    assert.equal(top2.reserveRankMap.get("n-new"), 4);
+    assert.equal(top2.limitedTopN, true);
+    assert.equal(top2.degradedLegacy, false);
+
+    // Legacy v1 kernel (no load-balance-v2) marks domain_hash degraded
+    const legacyHash = computeLoadBalancePool(memberIds, nodeMap, 0, "domain_hash", true, false);
+    assert.equal(legacyHash.degradedLegacy, true);
+  });
+
+  it("aligns IPv6 disable resolution and toggle patch semantics across views", () => {
+    assert.equal(resolveDisableIpv6({ domain_strategy: "prefer_ipv4" }), true);
+    assert.equal(resolveDisableIpv6({ domain_strategy: "prefer_ipv6" }), false);
+    assert.equal(resolveDisableIpv6({ disable_ipv6: false, domain_strategy: "prefer_ipv4" }), false);
+    assert.deepEqual(buildDisableIpv6Patch(true, "prefer_ipv6"), {
+      disable_ipv6: true,
+      domain_strategy: "prefer_ipv4",
+    });
+    assert.deepEqual(buildDisableIpv6Patch(true, "ipv4_only"), {
+      disable_ipv6: true,
+      domain_strategy: "ipv4_only",
+    });
+    assert.deepEqual(buildDisableIpv6Patch(false, "ipv4_only"), {
+      disable_ipv6: false,
+      domain_strategy: "prefer_ipv6",
+    });
+    assert.deepEqual(buildDisableIpv6Patch(false, "as_is"), {
+      disable_ipv6: false,
+      domain_strategy: "as_is",
+    });
+  });
+
+  it("resets log ring buffer cleanly when backend restarts and seq rolls back", () => {
+    const before = [
+      { seq: 1, timestamp: "10:00:01", message: "old boot 1" },
+      { seq: 2, timestamp: "10:00:02", message: "old boot 2" },
+    ];
+    // Replaying identical entries from the same process does not duplicate or reset
+    const sameReplay = mergeLogBatch(before, [
+      { seq: 1, timestamp: "10:00:01", message: "old boot 1" },
+      { seq: 3, timestamp: "10:00:03", message: "old boot 3" },
+    ]);
+    assert.deepEqual(
+      sameReplay.map((e) => e.seq),
+      [1, 2, 3],
+    );
+
+    // Restarted backend emits seq=1 with a new timestamp/message -> buffer resets cleanly
+    const afterRestart = mergeLogBatch(sameReplay, [
+      { seq: 1, timestamp: "10:05:00", message: "new boot 1" },
+      { seq: 2, timestamp: "10:05:01", message: "new boot 2" },
+    ]);
+    assert.deepEqual(afterRestart, [
+      { seq: 1, timestamp: "10:05:00", message: "new boot 1" },
+      { seq: 2, timestamp: "10:05:01", message: "new boot 2" },
+    ]);
+
+    // Rollback below oldest retained seq (after previous buffer truncated to 500..999)
+    const truncatedPrev = [
+      { seq: 500, timestamp: "10:01:00", message: "msg 500" },
+      { seq: 501, timestamp: "10:01:01", message: "msg 501" },
+    ];
+    const rolledBack = mergeLogBatch(truncatedPrev, [{ seq: 1, timestamp: "10:10:00", message: "fresh 1" }]);
+    assert.deepEqual(rolledBack, [{ seq: 1, timestamp: "10:10:00", message: "fresh 1" }]);
   });
 });

@@ -273,22 +273,34 @@ impl ApiServer {
         if deleted_id.is_empty() {
             return;
         }
+        self.clear_detour_references_batch(&[deleted_id.to_string()]);
+    }
+
+    pub fn clear_detour_references_batch(&self, deleted_ids: &[String]) {
+        let targets: HashSet<&str> = deleted_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
         for mut n in self.store.list_nodes() {
-            if n.detour_id.trim() == deleted_id {
+            if targets.contains(n.detour_id.trim()) {
                 n.detour_id.clear();
                 let _ = self.store.update_node(&n);
             }
         }
         if let Ok(groups) = self.store.list_groups() {
             for mut g in groups {
-                if g.detour_id.trim() == deleted_id {
+                if targets.contains(g.detour_id.trim()) {
                     g.detour_id.clear();
                     let _ = self.store.save_group(g);
                 }
             }
         }
         if let Ok(mut ts_cfg) = self.tailscale_config(false) {
-            if ts_cfg.detour_id.trim() == deleted_id {
+            if targets.contains(ts_cfg.detour_id.trim()) {
                 ts_cfg.detour_id.clear();
                 ts_cfg.auth_key.clear();
                 ts_cfg.has_auth_key = false;
@@ -737,6 +749,7 @@ pub async fn handle_batch_nodes(
         individual_ids = &[];
     }
     let mut seen = HashSet::with_capacity(individual_ids.len());
+    let mut deleted_ids = Vec::new();
     for raw_id in individual_ids {
         let id = raw_id.trim();
         if id.is_empty() || !seen.insert(id.to_string()) {
@@ -744,7 +757,7 @@ pub async fn handle_batch_nodes(
         }
         if action == "delete" {
             if s.store.delete_node(id).is_ok() {
-                s.clear_detour_references(id);
+                deleted_ids.push(id.to_string());
                 if s.runtime_state().active_node_id == id {
                     deleted_active = true;
                     s.set_active_node_id("");
@@ -789,12 +802,15 @@ pub async fn handle_batch_nodes(
         }
     }
 
+    if !deleted_ids.is_empty() {
+        s.clear_detour_references_batch(&deleted_ids);
+    }
     if deleted_active {
         let rs = s.runtime_state();
         s.persist_runtime_selection("", &rs.active_group_id, rs.tun_enabled);
     }
     if (updated > 0 || deleted > 0) && s.ensure_orchestrator().status().running {
-        if deleted > 0 && s.store.list_nodes().is_empty() {
+        if deleted > 0 && s.store.count_nodes().map(|c| c == 0).unwrap_or(false) {
             let _ = s.stop_core_and_cleanup_routes(true).await;
             s.persist_want_running(false);
         } else {
@@ -824,7 +840,7 @@ pub async fn handle_delete_node(
         rs.active_node_id.clear();
     }
     if s.ensure_orchestrator().status().running {
-        if s.store.list_nodes().is_empty() {
+        if s.store.count_nodes().map(|c| c == 0).unwrap_or(false) {
             let _ = s.stop_core_and_cleanup_routes(true).await;
             s.persist_want_running(false);
         } else {

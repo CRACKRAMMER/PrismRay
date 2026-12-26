@@ -56,13 +56,25 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           PKGVER="${VERSION//-/.}"
           FILES="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.size > 0) | .name')"
-          REQUIRED=("prismray-$PKGVER-1-x86_64.pkg.tar.zst" "prismray-server-$PKGVER-1-x86_64.pkg.tar.zst" ARCH-SHA256SUMS.txt)
+          MATCHED_REL="$(printf '%s\n' "$FILES" | awk -v p="prismray-${PKGVER}-" -v s="-x86_64.pkg.tar.zst" '
+            index($0, p) == 1 && substr($0, length($0) - length(s) + 1) == s {
+              rel = substr($0, length(p) + 1, length($0) - length(p) - length(s))
+              if (rel ~ /^[0-9]+(\.[0-9]+)*$/) { print rel }
+            }' | sort -V | tail -n1)"
+          [ -n "$MATCHED_REL" ] || exit 0
+          REQUIRED=("prismray-$PKGVER-$MATCHED_REL-x86_64.pkg.tar.zst" "prismray-server-$PKGVER-$MATCHED_REL-x86_64.pkg.tar.zst" ARCH-SHA256SUMS.txt)
           if [ "$SIGNED" = true ]; then
             REQUIRED+=("${REQUIRED[0]}.sig" "${REQUIRED[1]}.sig" "$REPO_NAME.gpg")
           fi
           for asset in "${REQUIRED[@]}"; do
             grep -Fxq "$asset" <<< "$FILES" || exit 0
           done
+          TMP_SUMS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_SUMS"' EXIT
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern "ARCH-SHA256SUMS.txt" --dir "$TMP_SUMS" --clobber >/dev/null 2>&1 || exit 0
+          grep -Fq "  prismray-$PKGVER-$MATCHED_REL-x86_64.pkg.tar.zst" "$TMP_SUMS/ARCH-SHA256SUMS.txt" || exit 0
+          grep -Fq "  prismray-server-$PKGVER-$MATCHED_REL-x86_64.pkg.tar.zst" "$TMP_SUMS/ARCH-SHA256SUMS.txt" || exit 0
           echo "attached=true" >> "$GITHUB_OUTPUT"
 
   build-arch:
@@ -246,6 +258,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.attach_release_tag || '' }}
           PKGVER: ${{ needs.build-arch.outputs.pkgver }}
+          PKGREL: ${{ needs.build-arch.outputs.pkgrel }}
           REPO_NAME: ${{ needs.build-arch.outputs.repo_name }}
         run: |
           if [ -n "$INPUT_TAG" ]; then
@@ -256,6 +269,18 @@ jobs:
             TARGET_TAG="v${PKGVER}"
           fi
           if gh release view "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Remove any stale Arch package assets from earlier pkgrel builds on this release.
+            EXISTING_ASSETS="$(gh release view "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            while IFS= read -r existing; do
+              case "$existing" in
+                "prismray-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst"|"prismray-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst.sig"|"prismray-server-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst"|"prismray-server-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst.sig")
+                  ;;
+                prismray-"${PKGVER}"-*-x86_64.pkg.tar.zst|prismray-"${PKGVER}"-*-x86_64.pkg.tar.zst.sig|prismray-server-"${PKGVER}"-*-x86_64.pkg.tar.zst|prismray-server-"${PKGVER}"-*-x86_64.pkg.tar.zst.sig)
+                  echo "==> Removing stale Arch asset $existing from release $TARGET_TAG"
+                  gh release delete-asset "$TARGET_TAG" "$existing" --repo "${GITHUB_REPOSITORY}" --yes || true
+                  ;;
+              esac
+            done <<< "$EXISTING_ASSETS"
             shopt -s nullglob
             FILES=(arch-packages/*.pkg.tar.zst arch-packages/*.pkg.tar.zst.sig arch-packages/ARCH-SHA256SUMS.txt)
             if [ -f "arch-packages/${REPO_NAME}.gpg" ]; then

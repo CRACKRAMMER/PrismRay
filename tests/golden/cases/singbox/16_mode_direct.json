@@ -185,7 +185,9 @@
           "type": "udp"
         }
       ],
-      "strategy": "ipv4_only"
+      "strategy": "ipv4_only",
+      "cache_capacity": 4096,
+      "optimistic": true
     },
     "experimental": {
       "clash_api": {
@@ -193,6 +195,10 @@
         "default_mode": "Direct",
         "external_controller": "127.0.0.1:9090",
         "secret": "golden-clash-secret"
+      },
+      "cache_file": {
+        "enabled": true,
+        "path": "/tmp/golden-cache.db"
       }
     },
     "inbounds": [
@@ -285,14 +291,6 @@
           ]
         },
         {
-          "action": "sniff",
-          "timeout": "100ms"
-        },
-        {
-          "action": "hijack-dns",
-          "protocol": "dns"
-        },
-        {
           "ip_cidr": [
             "100.64.0.0/10",
             "fd7a:115c:a1e0::/48"
@@ -306,6 +304,14 @@
         {
           "ip_is_private": true,
           "outbound": "direct"
+        },
+        {
+          "action": "sniff",
+          "timeout": "100ms"
+        },
+        {
+          "action": "hijack-dns",
+          "protocol": "dns"
         },
         {
           "clash_mode": "Global",

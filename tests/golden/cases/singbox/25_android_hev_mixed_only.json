@@ -276,7 +276,9 @@
           "type": "https"
         }
       ],
-      "strategy": "ipv4_only"
+      "strategy": "ipv4_only",
+      "cache_capacity": 2048,
+      "optimistic": true
     },
     "experimental": {
       "clash_api": {
@@ -284,6 +286,10 @@
         "default_mode": "Rule",
         "external_controller": "127.0.0.1:9090",
         "secret": "golden-clash-secret"
+      },
+      "cache_file": {
+        "enabled": true,
+        "path": "/tmp/golden-cache.db"
       }
     },
     "inbounds": [
@@ -403,20 +409,20 @@
           ]
         },
         {
-          "action": "sniff",
-          "timeout": "100ms"
-        },
-        {
-          "action": "hijack-dns",
-          "protocol": "dns"
-        },
-        {
           "clash_mode": "Direct",
           "outbound": "direct"
         },
         {
           "ip_is_private": true,
           "outbound": "direct"
+        },
+        {
+          "action": "sniff",
+          "timeout": "100ms"
+        },
+        {
+          "action": "hijack-dns",
+          "protocol": "dns"
         },
         {
           "action": "reject",

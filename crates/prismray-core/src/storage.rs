@@ -19,6 +19,7 @@ pub const DEFAULT_DB_PATH: &str = "prismray.db";
 pub const SCHEMA_VERSION: i64 = 100;
 pub const DEFAULT_LOAD_BALANCE_SHARDS: i32 = 4;
 pub const MAX_LOAD_BALANCE_SHARDS_LIMIT: i32 = 36;
+pub const MAX_LOAD_BALANCE_NODES_LIMIT: i32 = 256;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -510,6 +511,17 @@ impl Store {
         Ok(res)
     }
 
+    pub fn count_nodes(&self) -> Result<usize, StorageError> {
+        let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
+        let n: i64 = guard
+            .conn
+            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
     pub fn list_nodes(&self) -> Vec<Node> {
         self.try_list_nodes().unwrap_or_default()
     }
@@ -550,6 +562,10 @@ impl Store {
             if tx.execute("DELETE FROM nodes WHERE id=?1", params![id])? != 1 {
                 return Ok(false);
             }
+            tx.execute(
+                "UPDATE groups SET selected_node_id='', manual_pin=0 WHERE selected_node_id=?1",
+                params![id],
+            )?;
         }
         tx.commit()?;
         Ok(true)
@@ -671,6 +687,10 @@ impl Store {
         if affected == 0 {
             return Err(StorageError::NotFound);
         }
+        let _ = guard.conn.execute(
+            "UPDATE groups SET selected_node_id='', manual_pin=0 WHERE selected_node_id=?1",
+            params![id],
+        );
         Ok(())
     }
 
@@ -834,6 +854,10 @@ impl Store {
                 continue;
             }
             tx.execute("DELETE FROM nodes WHERE id=?1", params![id])?;
+            tx.execute(
+                "UPDATE groups SET selected_node_id='', manual_pin=0 WHERE selected_node_id=?1",
+                params![id],
+            )?;
         }
         for n in &mut incoming_nodes {
             if let Some(prev) = existing.get(&n.id) {
@@ -1135,6 +1159,9 @@ impl Store {
             g.interval = "5m".into();
         }
         let mut guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let tx = guard.conn.transaction()?;
         tx.execute(
             "INSERT INTO groups(id, name, strategy, selected_node_id, manual_pin, filter, tolerance_ms, interval, priority_rule, auto_failover, failover_trigger, high_latency_ms, load_balance_shards, load_balance_mode, detour_id, sort_order)
@@ -1178,6 +1205,9 @@ impl Store {
 
     pub fn reorder_groups(&self, ordered_ids: &[String]) -> Result<(), StorageError> {
         let mut guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let mut existing_order = Vec::new();
         let mut existing_set = HashSet::new();
         {
@@ -1228,6 +1258,9 @@ impl Store {
         manual_pin: bool,
     ) -> Result<(), StorageError> {
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let clean = node_id.trim();
         let pin = bool_int(manual_pin && !clean.is_empty());
         let affected = guard.conn.execute(
@@ -1270,6 +1303,9 @@ impl Store {
             }
         }
         let mut guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let tx = guard.conn.transaction()?;
         tx.execute("DELETE FROM groups", [])?;
         for g in groups {
@@ -1462,6 +1498,10 @@ impl Store {
         }
         for nid in to_delete {
             tx.execute("DELETE FROM nodes WHERE id=?1", params![nid])?;
+            tx.execute(
+                "UPDATE groups SET selected_node_id='', manual_pin=0 WHERE selected_node_id=?1",
+                params![nid],
+            )?;
         }
         tx.execute("DELETE FROM subscriptions WHERE id=?1", params![sub_id])?;
         tx.commit()?;
@@ -1509,6 +1549,9 @@ impl Store {
             r.update_interval = "24h".into();
         }
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         guard.conn.execute(
             "INSERT INTO rule_sets(id, tag, format, source_type, url, local_path, update_interval, enabled, last_synced_at, size_bytes)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -1526,6 +1569,9 @@ impl Store {
 
     pub fn delete_rule_set(&self, id: &str) -> Result<(), StorageError> {
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         let affected = guard
             .conn
             .execute("DELETE FROM rule_sets WHERE id=?1", params![id])?;
@@ -1543,6 +1589,9 @@ impl Store {
         }
         let doc = serde_json::to_string(&p.document)?;
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         guard.conn.execute(
             "INSERT INTO routing_profiles(id, document, updated_at) VALUES(?1,?2,CURRENT_TIMESTAMP)
              ON CONFLICT(id) DO UPDATE SET document=excluded.document, updated_at=CURRENT_TIMESTAMP",
@@ -1576,6 +1625,9 @@ impl Store {
 
     pub fn delete_routing_profile(&self, id: &str) -> Result<(), StorageError> {
         let guard = self.inner.lock().unwrap();
+        if guard.encryption_required && guard.key.is_none() {
+            return Err(StorageError::Locked);
+        }
         guard
             .conn
             .execute("DELETE FROM routing_profiles WHERE id=?1", params![id])?;
@@ -2068,16 +2120,18 @@ pub fn normalize_group_load_balance_shards(n: i32) -> i32 {
     if n <= 0 {
         0
     } else {
-        n.min(MAX_LOAD_BALANCE_SHARDS_LIMIT)
+        n.min(MAX_LOAD_BALANCE_NODES_LIMIT)
     }
 }
 
+/// Resolves the maximum active shard count for legacy regex-sharded `domain_hash` fallback.
+/// `0` means all healthy nodes (bounded by the 36-bucket regex alphabet).
 pub fn effective_group_load_balance_shards(n: i32) -> i32 {
     let norm = normalize_group_load_balance_shards(n);
     if norm <= 0 {
-        DEFAULT_LOAD_BALANCE_SHARDS
+        MAX_LOAD_BALANCE_SHARDS_LIMIT
     } else {
-        norm
+        norm.min(MAX_LOAD_BALANCE_SHARDS_LIMIT)
     }
 }
 
@@ -2194,5 +2248,66 @@ mod tests {
             "wrong key must be rejected via persisted vault sentinel even on empty DB"
         );
         st_e2.unlock(&k1).unwrap();
+    }
+
+    #[test]
+    fn locked_store_rejects_group_ruleset_and_profile_writes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let st = Store::open(&dir.path().join("locked.db")).unwrap();
+        let k = [0x33u8; 32];
+        st.unlock(&k).unwrap();
+        st.lock();
+
+        let grp = Group {
+            id: "g1".into(),
+            name: "G1".into(),
+            strategy: "selector".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            st.save_group(grp.clone()),
+            Err(StorageError::Locked)
+        ));
+        assert!(matches!(st.delete_group("g1"), Err(StorageError::Locked)));
+        assert!(matches!(
+            st.reorder_groups(&["g1".into()]),
+            Err(StorageError::Locked)
+        ));
+        assert!(matches!(
+            st.replace_groups(&[grp]),
+            Err(StorageError::Locked)
+        ));
+
+        let rs = RuleSetRecord {
+            id: "rs1".into(),
+            tag: "rs1".into(),
+            format: "binary".into(),
+            source_type: "remote".into(),
+            url: "https://example.com/rs.srs".into(),
+            local_path: String::new(),
+            update_interval: "24h".into(),
+            enabled: true,
+            last_synced_at: String::new(),
+            size_bytes: 0,
+        };
+        assert!(matches!(st.save_rule_set(rs), Err(StorageError::Locked)));
+        assert!(matches!(
+            st.delete_rule_set("rs1"),
+            Err(StorageError::Locked)
+        ));
+
+        let prof = RoutingProfileRecord {
+            id: "default".into(),
+            document: serde_json::json!({"mode": "rule"}),
+            updated_at: String::new(),
+        };
+        assert!(matches!(
+            st.save_routing_profile(&prof),
+            Err(StorageError::Locked)
+        ));
+        assert!(matches!(
+            st.delete_routing_profile("default"),
+            Err(StorageError::Locked)
+        ));
     }
 }

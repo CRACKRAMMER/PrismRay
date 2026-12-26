@@ -102,7 +102,7 @@ pub fn assign_deterministic_subscription_node_ids(sub_id: &str, nodes: &mut [Nod
     }
 }
 
-fn validate_subscription_regex(pattern: &str) -> Result<(), String> {
+pub(crate) fn validate_subscription_regex(pattern: &str) -> Result<(), String> {
     let p = pattern.trim();
     if p.is_empty() {
         return Ok(());
@@ -320,134 +320,142 @@ impl ApiServer {
 
         assign_deterministic_subscription_node_ids(&v.id, &mut filtered_nodes);
 
-        let prev_nodes = self.store.list_nodes_by_subscription(&v.id);
-        let prev_groups = self.store.list_groups().ok();
-        let prev_listeners = self.store.list_listeners();
-        let prev_ts = self.tailscale_config(false).ok();
+        let diff = {
+            let _sync_guard = self.sub_sync_mu.lock().await;
+            let prev_nodes = self.store.list_nodes_by_subscription(&v.id);
+            let prev_groups = self.store.list_groups().ok();
+            let prev_listeners = self.store.list_listeners();
+            let prev_ts = self.tailscale_config(false).ok();
 
-        let prev_by_id: HashMap<String, Node> = prev_nodes
-            .iter()
-            .map(|n| (n.id.clone(), n.clone()))
-            .collect();
-        let mut prev_by_fp: HashMap<String, Vec<Node>> = HashMap::new();
-        for pn in &prev_nodes {
-            let fp = node_content_fingerprint(pn);
-            prev_by_fp.entry(fp).or_default().push(pn.clone());
-        }
+            let prev_by_id: HashMap<String, Node> = prev_nodes
+                .iter()
+                .map(|n| (n.id.clone(), n.clone()))
+                .collect();
+            let mut prev_by_fp: HashMap<String, Vec<Node>> = HashMap::new();
+            for pn in &prev_nodes {
+                let fp = node_content_fingerprint(pn);
+                prev_by_fp.entry(fp).or_default().push(pn.clone());
+            }
 
-        let mut migrated_id_map: HashMap<String, String> = HashMap::new();
-        for n in &mut filtered_nodes {
-            if prev_by_id.contains_key(&n.id) {
-                continue;
-            }
-            let fp = node_content_fingerprint(n);
-            if let Some(cands) = prev_by_fp.get_mut(&fp) {
-                if !cands.is_empty() {
-                    let prev = cands.remove(0);
-                    if prev.id != n.id {
-                        migrated_id_map.insert(prev.id.clone(), n.id.clone());
-                    }
-                    if n.user_alias.is_empty() {
-                        n.user_alias = prev.user_alias;
-                    }
-                    if !n.favorite {
-                        n.favorite = prev.favorite;
-                    }
-                    if n.detour_id.is_empty() {
-                        n.detour_id = prev.detour_id;
-                    }
-                    if n.engine_pref.is_empty() {
-                        n.engine_pref = prev.engine_pref;
-                    }
-                    if n.group.is_empty() {
-                        n.group = prev.group;
-                    }
-                    if n.tags.is_empty() && !prev.tags.is_empty() {
-                        n.tags = prev.tags;
-                    }
-                    if n.latency == 0 {
-                        n.latency = prev.latency;
-                    }
-                    if n.ping_ms == 0 {
-                        n.ping_ms = prev.ping_ms;
-                    }
-                    if n.down_speed_mbps == 0.0 {
-                        n.down_speed_mbps = prev.down_speed_mbps;
-                    }
-                    if n.up_speed_mbps == 0.0 {
-                        n.up_speed_mbps = prev.up_speed_mbps;
-                    }
-                }
-            }
-        }
-        if !migrated_id_map.is_empty() {
+            let mut migrated_id_map: HashMap<String, String> = HashMap::new();
             for n in &mut filtered_nodes {
-                if let Some(next_detour) = migrated_id_map.get(&n.detour_id) {
-                    n.detour_id = next_detour.clone();
+                if prev_by_id.contains_key(&n.id) {
+                    continue;
+                }
+                let fp = node_content_fingerprint(n);
+                if let Some(cands) = prev_by_fp.get_mut(&fp) {
+                    if !cands.is_empty() {
+                        let prev = cands.remove(0);
+                        if prev.id != n.id {
+                            migrated_id_map.insert(prev.id.clone(), n.id.clone());
+                        }
+                        if n.user_alias.is_empty() {
+                            n.user_alias = prev.user_alias;
+                        }
+                        if !n.favorite {
+                            n.favorite = prev.favorite;
+                        }
+                        if n.detour_id.is_empty() {
+                            n.detour_id = prev.detour_id;
+                        }
+                        if n.engine_pref.is_empty() {
+                            n.engine_pref = prev.engine_pref;
+                        }
+                        if n.group.is_empty() {
+                            n.group = prev.group;
+                        }
+                        if n.tags.is_empty() && !prev.tags.is_empty() {
+                            n.tags = prev.tags;
+                        }
+                        if n.latency == 0 {
+                            n.latency = prev.latency;
+                        }
+                        if n.ping_ms == 0 {
+                            n.ping_ms = prev.ping_ms;
+                        }
+                        if n.down_speed_mbps == 0.0 {
+                            n.down_speed_mbps = prev.down_speed_mbps;
+                        }
+                        if n.up_speed_mbps == 0.0 {
+                            n.up_speed_mbps = prev.up_speed_mbps;
+                        }
+                    }
                 }
             }
-        }
+            if !migrated_id_map.is_empty() {
+                for n in &mut filtered_nodes {
+                    if let Some(next_detour) = migrated_id_map.get(&n.detour_id) {
+                        n.detour_id = next_detour.clone();
+                    }
+                }
+            }
 
-        let diff = compute_subscription_diff(&prev_nodes, &filtered_nodes, filtered_out);
-        self.store
-            .sync_subscription_nodes(&v.id, &filtered_nodes)
-            .map_err(|e| e.to_string())?;
+            let diff = compute_subscription_diff(&prev_nodes, &filtered_nodes, filtered_out);
+            self.store
+                .sync_subscription_nodes(&v.id, &filtered_nodes)
+                .map_err(|e| e.to_string())?;
 
-        if !migrated_id_map.is_empty() {
-            if let Some(groups) = prev_groups {
-                for mut g in groups {
+            if !migrated_id_map.is_empty() {
+                if let Some(groups) = prev_groups {
+                    for mut g in groups {
+                        let mut changed = false;
+                        if let Some(next_sel) = migrated_id_map.get(&g.selected_node_id) {
+                            g.selected_node_id = next_sel.clone();
+                            changed = true;
+                        }
+                        if let Some(next_det) = migrated_id_map.get(&g.detour_id) {
+                            g.detour_id = next_det.clone();
+                            changed = true;
+                        }
+                        for nid in &mut g.node_ids {
+                            if let Some(next_id) = migrated_id_map.get(nid) {
+                                *nid = next_id.clone();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let _ = self.store.save_group(g);
+                        }
+                    }
+                }
+                for mut l in prev_listeners {
                     let mut changed = false;
-                    if let Some(next_sel) = migrated_id_map.get(&g.selected_node_id) {
-                        g.selected_node_id = next_sel.clone();
-                        changed = true;
-                    }
-                    if let Some(next_det) = migrated_id_map.get(&g.detour_id) {
-                        g.detour_id = next_det.clone();
-                        changed = true;
-                    }
-                    for nid in &mut g.node_ids {
+                    for nid in &mut l.node_ids {
                         if let Some(next_id) = migrated_id_map.get(nid) {
                             *nid = next_id.clone();
                             changed = true;
                         }
                     }
                     if changed {
-                        let _ = self.store.save_group(g);
+                        let _ = self.store.update_listener(&l);
                     }
                 }
-            }
-            for mut l in prev_listeners {
-                let mut changed = false;
-                for nid in &mut l.node_ids {
-                    if let Some(next_id) = migrated_id_map.get(nid) {
-                        *nid = next_id.clone();
-                        changed = true;
+                for mut other in self.store.list_nodes() {
+                    if let Some(next_det) = migrated_id_map.get(&other.detour_id) {
+                        other.detour_id = next_det.clone();
+                        let _ = self.store.update_node(&other);
                     }
                 }
-                if changed {
-                    let _ = self.store.update_listener(&l);
+                if let Some(mut ts_cfg) = prev_ts {
+                    if let Some(next_det) = migrated_id_map.get(&ts_cfg.detour_id) {
+                        ts_cfg.detour_id = next_det.clone();
+                        ts_cfg.auth_key.clear();
+                        ts_cfg.has_auth_key = false;
+                        ts_cfg.clear_auth_key = false;
+                        let _ = self.store.put_setting(TAILSCALE_SETTING_KEY, &ts_cfg);
+                    }
+                }
+                let rs = self.runtime_state();
+                if let Some(next_active) = migrated_id_map.get(&rs.active_node_id) {
+                    self.persist_runtime_selection(
+                        next_active,
+                        &rs.active_group_id,
+                        rs.tun_enabled,
+                    );
                 }
             }
-            for mut other in self.store.list_nodes() {
-                if let Some(next_det) = migrated_id_map.get(&other.detour_id) {
-                    other.detour_id = next_det.clone();
-                    let _ = self.store.update_node(&other);
-                }
-            }
-            if let Some(mut ts_cfg) = prev_ts {
-                if let Some(next_det) = migrated_id_map.get(&ts_cfg.detour_id) {
-                    ts_cfg.detour_id = next_det.clone();
-                    ts_cfg.auth_key.clear();
-                    ts_cfg.has_auth_key = false;
-                    ts_cfg.clear_auth_key = false;
-                    let _ = self.store.put_setting(TAILSCALE_SETTING_KEY, &ts_cfg);
-                }
-            }
-            let rs = self.runtime_state();
-            if let Some(next_active) = migrated_id_map.get(&rs.active_node_id) {
-                self.persist_runtime_selection(next_active, &rs.active_group_id, rs.tun_enabled);
-            }
-        }
+            diff
+        };
         self.record_subscription_refresh_result(&v.id, true);
 
         v.upload_bytes = meta.upload_bytes;
@@ -509,7 +517,10 @@ impl ApiServer {
             return;
         };
 
-        let (ifaces, primary_default, phys_count) = inspect_network_interfaces();
+        let (ifaces, primary_default, phys_count) =
+            tokio::task::spawn_blocking(inspect_network_interfaces)
+                .await
+                .unwrap_or_default();
         let configured = self
             .config_snapshot()
             .map(|c| c.sing_box.default_interface.trim().to_string())
@@ -522,17 +533,16 @@ impl ApiServer {
             .tailscale_config(false)
             .map(|c| c.enabled)
             .unwrap_or(false);
-        let sys_ts = if !built_in_ts && routing.bypass_system_tailscale_enabled() {
-            Some(detect_system_tailscale())
-        } else {
-            None
-        };
-        let sys_zt = Some(detect_system_zerotier());
-        let exclude_ifaces = if st.tun_enabled && cfg!(target_os = "linux") {
-            Some(detect_tun_exclude_interfaces())
-        } else {
-            None
-        };
+        let want_ts = !built_in_ts && routing.bypass_system_tailscale_enabled();
+        let want_excl = st.tun_enabled && cfg!(target_os = "linux");
+        let (sys_ts, sys_zt, exclude_ifaces) = tokio::task::spawn_blocking(move || {
+            let ts = want_ts.then(detect_system_tailscale);
+            let zt = Some(detect_system_zerotier());
+            let excl = want_excl.then(detect_tun_exclude_interfaces);
+            (ts, zt, excl)
+        })
+        .await
+        .unwrap_or((None, None, None));
         let next_fp = build_host_net_topology_fingerprint(
             &resolved.effective_default,
             &resolved.secondary_subnets,
@@ -548,6 +558,7 @@ impl ApiServer {
         let Ok(_op) = self.op_mu.try_lock() else {
             return;
         };
+        let mut reconciled = false;
         if self.ensure_orchestrator().status().running {
             let rs = self.runtime_state();
             if nic_changed {
@@ -569,16 +580,18 @@ impl ApiServer {
             let _ = self
                 .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
                 .await;
-            if nic_changed {
-                let snap = self.outage_snapshot();
-                if snap.tripped || snap.outage_active {
-                    self.reset_outage_backoff_for_network_change();
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(20),
-                        self.try_evaluate_outage_once(),
-                    )
-                    .await;
-                }
+            reconciled = true;
+        }
+        // Release op_mu before calling try_evaluate_outage_once(), which may acquire op_mu
+        // during outage recovery and would otherwise self-deadlock until the 20s timeout.
+        drop(_op);
+        if reconciled && nic_changed {
+            let snap = self.outage_snapshot();
+            if snap.tripped || snap.outage_active {
+                self.reset_outage_backoff_for_network_change();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(20), self.try_evaluate_outage_once())
+                        .await;
             }
         }
     }
@@ -595,6 +608,7 @@ impl ApiServer {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await; // skip immediate first tick
 
+        let mut last_sub_scan: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -603,55 +617,76 @@ impl ApiServer {
                     }
                 }
                 _ = ticker.tick() => {
-                    // Fail-Open belt-and-suspenders guard
-                    if self.reconciling.load(std::sync::atomic::Ordering::SeqCst) == 0
-                        && !self.ensure_orchestrator().status().running
-                    {
-                        if let Ok(_op) = self.op_mu.try_lock() {
-                            if self.reconciling.load(std::sync::atomic::Ordering::SeqCst) == 0
-                                && !self.ensure_orchestrator().status().running
-                            {
-                                self.stop_router_tproxy_if_active().await;
-                            }
-                        }
+                    let cycle_this = Arc::clone(&self);
+                    let run_sub_scan = last_sub_scan.is_none_or(|ts| ts.elapsed() >= Duration::from_secs(60));
+                    if run_sub_scan {
+                        last_sub_scan = Some(Instant::now());
                     }
-                    if self.is_vault_locked() {
-                        continue;
-                    }
-                    if let Ok(mut subs) = self.store.list_subscriptions() {
-                        let now_utc = Utc::now();
-                        for sub in &mut subs {
-                            if sub.auto_update_hours <= 0
-                                || self.should_skip_subscription_auto_update(&sub.id)
-                            {
-                                continue;
-                            }
-                            let due = if sub.last_updated_at.is_empty() {
-                                true
-                            } else {
-                                match chrono::DateTime::parse_from_rfc3339(&sub.last_updated_at) {
-                                    Ok(ts) => {
-                                        now_utc
-                                            .signed_duration_since(ts.with_timezone(&Utc))
-                                            .num_seconds()
-                                            >= (sub.auto_update_hours as i64) * 3600
-                                    }
-                                    Err(_) => true,
+                    let cycle = async move {
+                        // Fail-Open belt-and-suspenders guard
+                        if cycle_this.reconciling.load(std::sync::atomic::Ordering::SeqCst) == 0
+                            && !cycle_this.ensure_orchestrator().status().running
+                        {
+                            if let Ok(_op) = cycle_this.op_mu.try_lock() {
+                                if cycle_this.reconciling.load(std::sync::atomic::Ordering::SeqCst) == 0
+                                    && !cycle_this.ensure_orchestrator().status().running
+                                {
+                                    cycle_this.stop_router_tproxy_if_active().await;
                                 }
-                            };
-                            if due {
-                                let ok = self.refresh_subscription_with_diff(sub, true).await.is_ok();
-                                self.record_subscription_refresh_result(&sub.id, ok);
                             }
                         }
+                        if cycle_this.is_vault_locked() {
+                            return;
+                        }
+                        if run_sub_scan {
+                            if let Ok(mut subs) = cycle_this.store.list_subscriptions() {
+                                let now_utc = Utc::now();
+                                for sub in &mut subs {
+                                    if sub.auto_update_hours <= 0
+                                        || cycle_this.should_skip_subscription_auto_update(&sub.id)
+                                    {
+                                        continue;
+                                    }
+                                    let due = if sub.last_updated_at.is_empty() {
+                                        true
+                                    } else {
+                                        match chrono::DateTime::parse_from_rfc3339(&sub.last_updated_at) {
+                                            Ok(ts) => {
+                                                now_utc
+                                                    .signed_duration_since(ts.with_timezone(&Utc))
+                                                    .num_seconds()
+                                                    >= (sub.auto_update_hours as i64) * 3600
+                                            }
+                                            Err(_) => true,
+                                        }
+                                    };
+                                    if due {
+                                        let ok = cycle_this.refresh_subscription_with_diff(sub, true).await.is_ok();
+                                        cycle_this.record_subscription_refresh_result(&sub.id, ok);
+                                    }
+                                }
+                            }
+                        }
+                        cycle_this.maintain_rule_sets().await;
+                        cycle_this.maintain_multi_nic_failover().await;
+                        cycle_this.maintain_proxy_node_bypass_ips().await;
+                        cycle_this
+                            .ensure_connections_hub()
+                            .sample_background_for_ledger()
+                            .await;
+                        cycle_this.ensure_traffic_ledger().maybe_flush();
+                        cycle_this.maintain_kill_switch().await;
+                        cycle_this.maintain_health().await;
+                        cycle_this.maintain_core_updates().await;
+                    };
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                return;
+                            }
+                        }
+                        _ = cycle => {}
                     }
-                    self.maintain_rule_sets().await;
-                    self.maintain_multi_nic_failover().await;
-                    self.maintain_proxy_node_bypass_ips().await;
-                    self.ensure_traffic_ledger().maybe_flush();
-                    self.maintain_kill_switch().await;
-                    self.maintain_health().await;
-                    self.maintain_core_updates().await;
                 }
             }
         }
@@ -807,6 +842,13 @@ pub async fn handle_delete_subscription(
     if id.is_empty() {
         return Err(ApiError::bad_request("subscription id required"));
     }
+    let _op = s.op_mu.lock().await;
+    let deleted_node_ids: Vec<String> = s
+        .store
+        .list_nodes_by_subscription(id)
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
     match s.store.delete_subscription_with_nodes(id) {
         Ok(()) => {}
         Err(StorageError::NotFound) => return Err(ApiError::not_found("subscription not found")),
@@ -817,6 +859,25 @@ pub async fn handle_delete_subscription(
             ))
         }
         Err(e) => return Err(ApiError::internal(e.to_string())),
+    }
+    if !deleted_node_ids.is_empty() {
+        s.clear_detour_references_batch(&deleted_node_ids);
+        let rs = s.runtime_state();
+        if !rs.active_node_id.is_empty() && deleted_node_ids.iter().any(|d| d == &rs.active_node_id)
+        {
+            s.persist_runtime_selection("", &rs.active_group_id, rs.tun_enabled);
+        }
+        if s.ensure_orchestrator().status().running {
+            let rs = s.runtime_state();
+            if s.store.count_nodes().unwrap_or(0) == 0 {
+                let _ = s.stop_core_and_cleanup_routes(true).await;
+                s.persist_want_running(false);
+            } else {
+                let _ = s
+                    .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
+                    .await;
+            }
+        }
     }
     let list = s
         .store

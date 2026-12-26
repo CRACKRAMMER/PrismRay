@@ -126,11 +126,11 @@ fn generate_hmac_key() -> [u8; 32] {
     key
 }
 
-pub fn biometric_hmac_key_bytes(state: &State) -> [u8; 32] {
+pub fn biometric_hmac_key_bytes(state: &State) -> Result<[u8; 32], String> {
     state
         .lock()
         .map(|s| s.biometric_hmac_key)
-        .unwrap_or([0u8; 32])
+        .map_err(|_| "biometric HMAC state lock poisoned".to_string())
 }
 
 #[tauri::command]
@@ -338,7 +338,8 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
             s.data_dir = Some(data_dir.clone());
         }
         std::thread::spawn(move || {
-            let (tz_name, tz_offset) = detect_android_timezone();
+            let (tz_name, tz_offset) = crate::android_jni::cached_android_timezone()
+                .unwrap_or_else(detect_android_timezone);
             match crate::android_jni::ensure_android_core(
                 data_dir,
                 Some(cache_dir),
@@ -380,7 +381,9 @@ pub fn start(app: &tauri::AppHandle, state: State) -> Result<(), Box<dyn std::er
         std::fs::create_dir_all(&run_dir)?;
         let config_path = cfg_dir.join("settings.json");
         let extra_dirs = desktop_core_search_dirs(app);
-        let hmac_key = biometric_hmac_key_bytes(&state).to_vec();
+        let hmac_key = biometric_hmac_key_bytes(&state)
+            .map_err(std::io::Error::other)?
+            .to_vec();
 
         let desktop_executable = std::env::var("APPIMAGE")
             .ok()

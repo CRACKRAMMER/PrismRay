@@ -201,6 +201,7 @@ pub struct AuthManager {
     keyring: Option<KeyringStore>,
     appliance_key_path: Option<PathBuf>,
     argon_sem: ArgonSemaphore,
+    mutation_mu: Mutex<()>,
     state: Mutex<AuthState>,
     revoke_tx: watch::Sender<u64>,
 }
@@ -287,6 +288,7 @@ impl AuthManager {
                 keyring: opts.keyring,
                 appliance_key_path: opts.appliance_key_path,
                 argon_sem: ArgonSemaphore::new(sem_cap),
+                mutation_mu: Mutex::new(()),
                 state: Mutex::new(st),
                 revoke_tx,
             });
@@ -347,6 +349,7 @@ impl AuthManager {
                 keyring: opts.keyring,
                 appliance_key_path: opts.appliance_key_path,
                 argon_sem: ArgonSemaphore::new(sem_cap),
+                mutation_mu: Mutex::new(()),
                 state: Mutex::new(st),
                 revoke_tx,
             });
@@ -364,6 +367,7 @@ impl AuthManager {
             keyring: opts.keyring,
             appliance_key_path: opts.appliance_key_path,
             argon_sem: ArgonSemaphore::new(sem_cap),
+            mutation_mu: Mutex::new(()),
             state: Mutex::new(st),
             revoke_tx,
         })
@@ -397,16 +401,19 @@ impl AuthManager {
 
     pub fn set_session_policy(&self, mut next: SessionPolicy) -> Result<(), String> {
         next.normalize();
-        let mut st = self.state.lock().unwrap();
         self.store
             .put_setting(SESSION_POLICY_KEY, &next)
             .map_err(|e| e.to_string())?;
-        st.policy = next.clone();
-        if (self.mode == MODE_DESKTOP || self.mode == MODE_ANDROID) && st.password_locked {
+        let (password_locked, data_key_opt) = {
+            let mut st = self.state.lock().unwrap();
+            st.policy = next.clone();
+            (st.password_locked, st.data_key.clone())
+        };
+        if (self.mode == MODE_DESKTOP || self.mode == MODE_ANDROID) && password_locked {
             if let Some(ref kr) = self.keyring {
                 let auto_kr = kr.derive("autostart");
                 if next.auto_start_proxy_when_locked {
-                    if let Some(ref dk) = st.data_key {
+                    if let Some(ref dk) = data_key_opt {
                         let _ = auto_kr.save(&dk[..]);
                     }
                 } else {
@@ -450,18 +457,24 @@ impl AuthManager {
                     return Err(e.to_string());
                 }
             }
-            let mut st = self.state.lock().unwrap();
-            st.appliance_auto_unlock = false;
-            st.policy.auto_start_proxy_when_locked = false;
-            let _ = self.store.put_setting(SESSION_POLICY_KEY, &st.policy);
+            let updated_policy = {
+                let mut st = self.state.lock().unwrap();
+                st.appliance_auto_unlock = false;
+                st.policy.auto_start_proxy_when_locked = false;
+                st.policy.clone()
+            };
+            let _ = self.store.put_setting(SESSION_POLICY_KEY, &updated_policy);
             return Ok(());
         }
         let data_key = self.verify_and_unwrap(current_password, client_ip)?;
         write_appliance_key_file(key_path, &data_key[..])?;
-        let mut st = self.state.lock().unwrap();
-        st.appliance_auto_unlock = true;
-        st.policy.auto_start_proxy_when_locked = true;
-        let _ = self.store.put_setting(SESSION_POLICY_KEY, &st.policy);
+        let updated_policy = {
+            let mut st = self.state.lock().unwrap();
+            st.appliance_auto_unlock = true;
+            st.policy.auto_start_proxy_when_locked = true;
+            st.policy.clone()
+        };
+        let _ = self.store.put_setting(SESSION_POLICY_KEY, &updated_policy);
         Ok(())
     }
 
@@ -500,6 +513,7 @@ impl AuthManager {
         if password.len() < 8 {
             return Err("管理密码至少需要 8 个字符".into());
         }
+        let _mut_guard = self.mutation_mu.lock().unwrap();
         let data_key: Zeroizing<[u8; 32]> = {
             let mut st = self.state.lock().unwrap();
             let now = Instant::now();
@@ -528,35 +542,40 @@ impl AuthManager {
 
         let rec = self.derive_record_unlocked(password, &data_key[..], self.low_memory)?;
 
-        let mut st = self.state.lock().unwrap();
-        if st.ready && (st.password_locked || !trusted) {
-            return Err("already initialized".into());
-        }
-        self.store
-            .put_setting(ACCOUNT_RECORD_KEY, &rec)
-            .map_err(|e| e.to_string())?;
-        self.store
-            .unlock(&data_key[..])
-            .map_err(|e| e.to_string())?;
+        let want_appliance = {
+            let mut st = self.state.lock().unwrap();
+            if st.ready && (st.password_locked || !trusted) {
+                return Err("already initialized".into());
+            }
+            self.store
+                .put_setting(ACCOUNT_RECORD_KEY, &rec)
+                .map_err(|e| e.to_string())?;
+            self.store
+                .unlock(&data_key[..])
+                .map_err(|e| e.to_string())?;
+            st.data_key = Some(data_key.clone());
+            st.record = rec;
+            st.record_gen += 1;
+            st.ready = true;
+            st.unlocked = true;
+            st.ui_locked = false;
+            st.password_locked = true;
+            st.bootstrap.clear();
+            st.desktop_last_active = Instant::now();
+            self.mode == MODE_WEB && st.policy.auto_start_proxy_when_locked
+        };
+        // Perform external keyring / disk cleanup outside `self.state` mutex so slow D-Bus/Keychain
+        // IPC never stalls unrelated HTTP/WS authentication checks.
         if let Some(ref kr) = self.keyring {
             let _ = kr.delete();
         }
-        if self.mode == MODE_WEB && st.policy.auto_start_proxy_when_locked {
+        if want_appliance {
             if let Some(ref ap_path) = self.appliance_key_path {
                 if write_appliance_key_file(ap_path, &data_key[..]).is_ok() {
-                    st.appliance_auto_unlock = true;
+                    self.state.lock().unwrap().appliance_auto_unlock = true;
                 }
             }
         }
-        st.data_key = Some(data_key);
-        st.record = rec;
-        st.record_gen += 1;
-        st.ready = true;
-        st.unlocked = true;
-        st.ui_locked = false;
-        st.password_locked = true;
-        st.bootstrap.clear();
-        st.desktop_last_active = Instant::now();
         Ok(())
     }
 
@@ -672,7 +691,8 @@ impl AuthManager {
     }
 
     pub fn enable_password_lock(&self, password: &str) -> Result<(), String> {
-        let data_key = {
+        let _mut_guard = self.mutation_mu.lock().unwrap();
+        let (data_key, auto_start_when_locked) = {
             let st = self.state.lock().unwrap();
             if !st.unlocked {
                 return Err("configuration is locked".into());
@@ -680,44 +700,60 @@ impl AuthManager {
             if st.password_locked {
                 return Err("password lock is already enabled".into());
             }
-            st.data_key
+            let dk = st
+                .data_key
                 .clone()
-                .ok_or_else(|| "configuration is locked".to_string())?
+                .ok_or_else(|| "configuration is locked".to_string())?;
+            (dk, st.policy.auto_start_proxy_when_locked)
         };
         let rec = self.derive_record_unlocked(password, &data_key[..], self.low_memory)?;
 
-        let mut st = self.state.lock().unwrap();
-        if !st.unlocked || st.data_key.is_none() {
-            return Err("configuration is locked".into());
-        }
-        if st.password_locked {
-            return Err("password lock is already enabled".into());
-        }
-        self.store
-            .put_setting(ACCOUNT_RECORD_KEY, &rec)
-            .map_err(|e| e.to_string())?;
         if let Some(ref kr) = self.keyring {
-            if let Err(e) = kr.delete() {
-                let _ = self.store.delete_setting(ACCOUNT_RECORD_KEY);
+            kr.delete().map_err(|e| e.to_string())?;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.unlocked || st.data_key.is_none() {
+                drop(st);
+                if let Some(ref kr) = self.keyring {
+                    let _ = kr.save(&data_key[..]);
+                }
+                return Err("configuration is locked".into());
+            }
+            if st.password_locked {
+                drop(st);
+                if let Some(ref kr) = self.keyring {
+                    let _ = kr.save(&data_key[..]);
+                }
+                return Err("password lock is already enabled".into());
+            }
+            if let Err(e) = self.store.put_setting(ACCOUNT_RECORD_KEY, &rec) {
+                drop(st);
+                if let Some(ref kr) = self.keyring {
+                    let _ = kr.save(&data_key[..]);
+                }
                 return Err(e.to_string());
             }
-            if st.policy.auto_start_proxy_when_locked {
+            st.record = rec;
+            st.record_gen += 1;
+            st.ready = true;
+            st.password_locked = true;
+            st.ui_locked = false;
+            st.desktop_last_active = Instant::now();
+            st.ip_limits.clear();
+            st.sessions.clear();
+            self.signal_revocation();
+        }
+        if auto_start_when_locked {
+            if let Some(ref kr) = self.keyring {
                 let _ = kr.derive("autostart").save(&data_key[..]);
             }
         }
-        st.record = rec;
-        st.record_gen += 1;
-        st.ready = true;
-        st.password_locked = true;
-        st.ui_locked = false;
-        st.desktop_last_active = Instant::now();
-        st.ip_limits.clear();
-        st.sessions.clear();
-        self.signal_revocation();
         Ok(())
     }
 
     pub fn disable_password_lock(&self, password: &str, client_ip: &str) -> Result<(), String> {
+        let _mut_guard = self.mutation_mu.lock().unwrap();
         {
             let st = self.state.lock().unwrap();
             if self.mode == MODE_WEB || self.keyring.is_none() {
@@ -731,30 +767,38 @@ impl AuthManager {
             }
         }
         let data_key = self.verify_and_unwrap(password, client_ip)?;
-        let mut st = self.state.lock().unwrap();
-        if !st.password_locked {
-            return Ok(());
-        }
         self.store
             .unlock(&data_key[..])
             .map_err(|e| e.to_string())?;
         if let Some(ref kr) = self.keyring {
             kr.save(&data_key[..]).map_err(|e| e.to_string())?;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.password_locked {
+                return Ok(());
+            }
+            if let Err(e) = self.store.delete_setting(ACCOUNT_RECORD_KEY) {
+                drop(st);
+                if let Some(ref kr) = self.keyring {
+                    let _ = kr.delete();
+                }
+                return Err(e.to_string());
+            }
+            st.data_key = Some(data_key);
+            st.record = AccountRecord::default();
+            st.record_gen += 1;
+            st.password_locked = false;
+            st.unlocked = true;
+            st.ui_locked = false;
+            st.ready = true;
+            st.desktop_last_active = Instant::now();
+            st.ip_limits.clear();
+        }
+        if let Some(ref kr) = self.keyring {
             let _ = kr.derive("biometric").delete();
             let _ = kr.derive("autostart").delete();
         }
-        self.store
-            .delete_setting(ACCOUNT_RECORD_KEY)
-            .map_err(|e| e.to_string())?;
-        st.data_key = Some(data_key);
-        st.record = AccountRecord::default();
-        st.record_gen += 1;
-        st.password_locked = false;
-        st.unlocked = true;
-        st.ui_locked = false;
-        st.ready = true;
-        st.desktop_last_active = Instant::now();
-        st.ip_limits.clear();
         Ok(())
     }
 
@@ -764,6 +808,7 @@ impl AuthManager {
         current_password: &str,
         client_ip: &str,
     ) -> Result<(), String> {
+        let _mut_guard = self.mutation_mu.lock().unwrap();
         if self.mode == MODE_WEB || self.keyring.is_none() {
             return Err("biometric unlock is only available in desktop or android mode".into());
         }
@@ -772,46 +817,54 @@ impl AuthManager {
         }
         let bio_kr = self.keyring.as_ref().unwrap().derive("biometric");
         if !enabled {
-            let mut st = self.state.lock().unwrap();
-            if !st.password_locked {
-                return Err("请先开启启动密码锁再启用生物信息解锁".into());
+            {
+                let mut st = self.state.lock().unwrap();
+                if !st.password_locked {
+                    return Err("请先开启启动密码锁再启用生物信息解锁".into());
+                }
+                let mut rec = st.record.clone();
+                rec.biometric_enabled = false;
+                rec.biometric_nonce.clear();
+                rec.biometric_wrapped_key.clear();
+                self.store
+                    .put_setting(ACCOUNT_RECORD_KEY, &rec)
+                    .map_err(|e| e.to_string())?;
+                st.record = rec;
+                st.record_gen += 1;
             }
             let _ = bio_kr.delete();
-            let mut rec = st.record.clone();
-            rec.biometric_enabled = false;
-            rec.biometric_nonce.clear();
-            rec.biometric_wrapped_key.clear();
-            self.store
-                .put_setting(ACCOUNT_RECORD_KEY, &rec)
-                .map_err(|e| e.to_string())?;
-            st.record = rec;
-            st.record_gen += 1;
             return Ok(());
         }
-        {
+        let gen_snap = {
             let st = self.state.lock().unwrap();
             if !st.password_locked {
                 return Err("请先开启启动密码锁再启用生物信息解锁".into());
             }
-        }
+            st.record_gen
+        };
         let data_key = self.verify_and_unwrap(current_password, client_ip)?;
-        let mut st = self.state.lock().unwrap();
-        if !st.password_locked {
-            return Err("请先开启启动密码锁再启用生物信息解锁".into());
-        }
         bio_kr
             .save(&data_key[..])
             .map_err(|e| format!("save biometric keyring slot: {e}"))?;
-        let mut rec = st.record.clone();
-        rec.biometric_enabled = true;
-        rec.biometric_nonce.clear();
-        rec.biometric_wrapped_key.clear();
-        if let Err(e) = self.store.put_setting(ACCOUNT_RECORD_KEY, &rec) {
-            let _ = bio_kr.delete();
-            return Err(e.to_string());
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.password_locked || st.record_gen != gen_snap {
+                drop(st);
+                let _ = bio_kr.delete();
+                return Err("authentication state changed; please retry".into());
+            }
+            let mut rec = st.record.clone();
+            rec.biometric_enabled = true;
+            rec.biometric_nonce.clear();
+            rec.biometric_wrapped_key.clear();
+            if let Err(e) = self.store.put_setting(ACCOUNT_RECORD_KEY, &rec) {
+                drop(st);
+                let _ = bio_kr.delete();
+                return Err(e.to_string());
+            }
+            st.record = rec;
+            st.record_gen += 1;
         }
-        st.record = rec;
-        st.record_gen += 1;
         Ok(())
     }
 
@@ -821,6 +874,7 @@ impl AuthManager {
         current_password: &str,
         client_ip: &str,
     ) -> Result<String, String> {
+        let _mut_guard = self.mutation_mu.lock().unwrap();
         if self.mode == MODE_WEB {
             return Err("biometric unlock is only available in desktop or android mode".into());
         }
@@ -921,16 +975,19 @@ impl AuthManager {
     }
 
     pub fn unlock_with_biometric(&self) -> Result<String, String> {
-        let mut st = self.state.lock().unwrap();
         if self.mode == MODE_WEB || self.mode == MODE_ANDROID || self.keyring.is_none() {
             return Err(format!(
                 "biometric keyring unlock is unavailable in {} mode",
                 self.mode
             ));
         }
-        if !st.ready || !st.password_locked || !st.record.biometric_enabled {
-            return Err("biometric unlock is not enabled".into());
-        }
+        let gen_snap = {
+            let st = self.state.lock().unwrap();
+            if !st.ready || !st.password_locked || !st.record.biometric_enabled {
+                return Err("biometric unlock is not enabled".into());
+            }
+            st.record_gen
+        };
         let bio_kr = self.keyring.as_ref().unwrap().derive("biometric");
         let loaded = bio_kr
             .load()
@@ -947,6 +1004,14 @@ impl AuthManager {
         self.store
             .unlock(&data_key[..])
             .map_err(|e| format!("biometric key failed to unlock database: {e}"))?;
+        let mut st = self.state.lock().unwrap();
+        if !st.ready
+            || !st.password_locked
+            || !st.record.biometric_enabled
+            || st.record_gen != gen_snap
+        {
+            return Err("authentication state changed; please retry".into());
+        }
         let token = random_url_token(32);
         let now = Instant::now();
         st.data_key = Some(data_key);
@@ -965,6 +1030,7 @@ impl AuthManager {
         new_password: &str,
         client_ip: &str,
     ) -> Result<(), String> {
+        let _mut_guard = self.mutation_mu.lock().unwrap();
         {
             let st = self.state.lock().unwrap();
             if !st.password_locked {

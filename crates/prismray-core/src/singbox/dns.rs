@@ -338,13 +338,19 @@ fn build_custom_rule_dns_condition(
         }
     }
     if !cr.rule_set.is_empty() {
+        let has_geoip = cr
+            .rule_set
+            .iter()
+            .any(|tag| tag.to_ascii_lowercase().starts_with("geoip-"));
+        // If a rule combines domain matchers AND geoip-* (logical AND in route),
+        // stripping geoip would over-broaden the DNS rule to fire even when IP does not match.
+        if has_geoip {
+            return None;
+        }
         let valid_rs: Vec<String> = cr
             .rule_set
             .iter()
-            .filter(|tag| {
-                rule_set_tags.contains(tag.as_str())
-                    && !tag.to_ascii_lowercase().starts_with("geoip-")
-            })
+            .filter(|tag| rule_set_tags.contains(tag.as_str()))
             .cloned()
             .collect();
         if !valid_rs.is_empty() {
@@ -718,6 +724,9 @@ pub fn build_dns(
         routing.domain_strategy.as_str()
     };
 
+    let low_mem_dns = android_mode || router_dns_active;
+    let cache_capacity: u32 = if low_mem_dns { 2048 } else { 4096 };
+
     let mut dns_doc = Map::new();
     dns_doc.insert(
         "servers".into(),
@@ -725,6 +734,8 @@ pub fn build_dns(
     );
     dns_doc.insert("final".into(), json!(final_dns));
     dns_doc.insert("strategy".into(), json!(dns_strategy));
+    dns_doc.insert("cache_capacity".into(), json!(cache_capacity));
+    dns_doc.insert("optimistic".into(), json!(true));
     if !rules.is_empty() {
         dns_doc.insert(
             "rules".into(),

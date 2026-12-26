@@ -481,6 +481,178 @@ function normRule(rule: RoutingRuleLike) {
   };
 }
 
+export interface LogEntryLike {
+  seq: number;
+  timestamp: string;
+  message: string;
+}
+
+/**
+ * Merges incoming log WebSocket entries into the bounded UI ring buffer.
+ * Detects backend restarts (sequence rollback or same-seq content mismatch) and resets
+ * stale history so post-restart logs are never silently dropped.
+ */
+export function mergeLogBatch<T extends LogEntryLike>(
+  prev: ReadonlyArray<T>,
+  batch: ReadonlyArray<T>,
+  maxEntries = 500,
+): T[] {
+  if (batch.length === 0) return prev as T[];
+
+  const bySeq = new Map<number, T>();
+  for (const item of prev) {
+    bySeq.set(item.seq, item);
+  }
+  const minPrevSeq = prev.length > 0 ? prev[0].seq : Number.POSITIVE_INFINITY;
+
+  let seqReset = false;
+  if (prev.length > 0) {
+    for (const entry of batch) {
+      const existing = bySeq.get(entry.seq);
+      if (existing) {
+        if (existing.timestamp !== entry.timestamp || existing.message !== entry.message) {
+          seqReset = true;
+          break;
+        }
+      } else if (entry.seq < minPrevSeq) {
+        seqReset = true;
+        break;
+      }
+    }
+  }
+
+  const base = seqReset ? [] : [...prev];
+  const seen = seqReset ? new Set<number>() : new Set<number>(bySeq.keys());
+  let changed = seqReset;
+  for (const entry of batch) {
+    if (!seen.has(entry.seq)) {
+      seen.add(entry.seq);
+      base.push(entry);
+      changed = true;
+    }
+  }
+  if (!changed) return prev as T[];
+  return base.length > maxEntries ? base.slice(base.length - maxEntries) : base;
+}
+
+export function resolveDisableIpv6(
+  p?: { disable_ipv6?: boolean; domain_strategy?: string } | null,
+): boolean {
+  if (p?.disable_ipv6 !== undefined) return Boolean(p.disable_ipv6);
+  const strategy = (p?.domain_strategy || "").trim().toLowerCase();
+  return !(strategy === "prefer_ipv6" || strategy === "ipv6_only" || strategy === "as_is");
+}
+
+export function buildDisableIpv6Patch(
+  checked: boolean,
+  currentStrategy?: string,
+): { disable_ipv6: boolean; domain_strategy: string } {
+  const cur = (currentStrategy || "").trim().toLowerCase();
+  if (checked) {
+    return {
+      disable_ipv6: true,
+      domain_strategy: cur === "ipv4_only" ? "ipv4_only" : "prefer_ipv4",
+    };
+  }
+  return {
+    disable_ipv6: false,
+    domain_strategy:
+      cur === "ipv4_only" || cur === "prefer_ipv4" || !cur
+        ? "prefer_ipv6"
+        : (currentStrategy || "prefer_ipv6").trim(),
+  };
+}
+
+export type LoadBalanceMode = "round_robin" | "random" | "domain_hash";
+
+export function normalizeLoadBalanceMode(
+  raw?: string | null,
+  fallback: LoadBalanceMode = "round_robin",
+): LoadBalanceMode {
+  const s = (raw || "").trim().toLowerCase();
+  if (s === "round_robin" || s === "random" || s === "domain_hash") return s;
+  return fallback;
+}
+
+export function serializeLoadBalanceShards(
+  rawInput: string,
+  mode: LoadBalanceMode,
+  nativeV2: boolean,
+): number {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return 0;
+  const parsed = Math.round(Number(trimmed));
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  const maxLimit = !nativeV2 && mode === "domain_hash" ? 36 : 256;
+  return Math.min(maxLimit, Math.max(1, parsed));
+}
+
+export interface LoadBalancePoolSummary {
+  mode: LoadBalanceMode;
+  activeIds: string[];
+  reserveIds: string[];
+  activeRankMap: Map<string, number>;
+  reserveRankMap: Map<string, number>;
+  activeCount: number;
+  healthyCount: number;
+  totalCount: number;
+  limitedTopN: boolean;
+  degradedLegacy: boolean;
+}
+
+export function computeLoadBalancePool(
+  memberIds: ReadonlyArray<string>,
+  nodeMap: ReadonlyMap<string, NodeLike>,
+  rawMaxNodes: number | undefined,
+  rawMode: string | undefined,
+  nativeV1 = true,
+  nativeV2 = true,
+): LoadBalancePoolSummary {
+  const mode = normalizeLoadBalanceMode(rawMode, "domain_hash");
+  const degradedLegacy = !nativeV1 || (mode === "domain_hash" && !nativeV2);
+  const existingIds = Array.from(new Set(memberIds)).filter((id) => nodeMap.has(id));
+  const healthy = existingIds.filter((id) => ((nodeMap.get(id)?.latency ?? 0) >= 0));
+  const candidates = healthy.length > 0 ? [...healthy] : [...existingIds];
+
+  // Mirror compiler/loadbalance.go cold-start latency pre-sort (positive latency asc, then untested 0).
+  candidates.sort((a, b) => {
+    const la = nodeMap.get(a)?.latency ?? 0;
+    const lb = nodeMap.get(b)?.latency ?? 0;
+    const aPos = la > 0;
+    const bPos = lb > 0;
+    if (aPos && bPos) return la - lb;
+    if (aPos !== bPos) return aPos ? -1 : 1;
+    return 0;
+  });
+
+  // Legacy v1 custom cores (nativeV1 && !nativeV2) ignore max_nodes on round_robin/random.
+  const supportsMaxNodes = nativeV2 || degradedLegacy;
+  const requested = supportsMaxNodes && rawMaxNodes && rawMaxNodes > 0 ? Math.round(rawMaxNodes) : 0;
+  const maxCap = degradedLegacy ? 36 : 256;
+  const effectiveLimit =
+    requested > 0 ? Math.min(maxCap, requested) : degradedLegacy ? Math.min(36, candidates.length) : candidates.length;
+
+  const activeIds = candidates.slice(0, effectiveLimit);
+  const reserveIds = candidates.slice(effectiveLimit);
+  const activeRankMap = new Map<string, number>();
+  activeIds.forEach((id, idx) => activeRankMap.set(id, idx + 1));
+  const reserveRankMap = new Map<string, number>();
+  reserveIds.forEach((id, idx) => reserveRankMap.set(id, activeIds.length + idx + 1));
+
+  return {
+    mode,
+    activeIds,
+    reserveIds,
+    activeRankMap,
+    reserveRankMap,
+    activeCount: activeIds.length,
+    healthyCount: healthy.length,
+    totalCount: existingIds.length,
+    limitedTopN: requested > 0 && activeIds.length < candidates.length,
+    degradedLegacy,
+  };
+}
+
 export function isRoutingProfileEqual(a: RoutingProfileLike, b: RoutingProfileLike): boolean {
   const norm = (p: RoutingProfileLike) => {
     const strategy = (p.rule_strategy || (p.bypass_cn ? "whitelist" : "custom")).trim().toLowerCase();
@@ -500,9 +672,7 @@ export function isRoutingProfileEqual(a: RoutingProfileLike, b: RoutingProfileLi
       bypass_proxy_nodes: Boolean(p.bypass_proxy_nodes),
       bypass_proxy_nodes_auto_reload: Boolean(p.bypass_proxy_nodes && p.bypass_proxy_nodes_auto_reload),
       bypass_system_tailscale: p.bypass_system_tailscale ?? true,
-      disable_ipv6:
-        p.disable_ipv6 ??
-        !(p.domain_strategy === "prefer_ipv6" || p.domain_strategy === "ipv6_only" || p.domain_strategy === "as_is"),
+      disable_ipv6: resolveDisableIpv6(p),
       local_dns: (p.local_dns || "").trim(),
       remote_dns: (p.remote_dns || "").trim(),
       domain_strategy: (p.domain_strategy || "prefer_ipv4").trim(),

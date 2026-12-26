@@ -175,13 +175,11 @@ fn detect_environment() -> (String, String, bool) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("renderD") {
-                    if fs::OpenOptions::new().read(true).open(entry.path()).is_ok()
-                        || entry.metadata().is_ok()
-                    {
-                        has_render_node = true;
-                        break;
-                    }
+                if name_str.starts_with("renderD")
+                    && fs::OpenOptions::new().read(true).open(entry.path()).is_ok()
+                {
+                    has_render_node = true;
+                    break;
                 }
             }
         }
@@ -208,7 +206,7 @@ fn detect_environment() -> (String, String, bool) {
             }
         }
 
-        return (session, vendor, has_render_node);
+        (session, vendor, has_render_node)
     }
 
     #[cfg(not(target_os = "linux"))]

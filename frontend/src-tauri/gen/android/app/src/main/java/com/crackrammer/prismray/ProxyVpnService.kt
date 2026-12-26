@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.InetAddresses
 import android.net.LinkProperties
 import android.net.LocalServerSocket
 import android.net.LocalSocket
@@ -26,13 +27,17 @@ import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
 import android.service.quicksettings.TileService
+import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import hev.htproxy.TProxyService
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileDescriptor
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -58,6 +63,7 @@ class ProxyVpnService : VpnService() {
         const val EXTRA_TARGET_LABEL = "target_label"
 
         const val CHANNEL_ID = "prismray_vpn"
+        const val SILENT_CHANNEL_ID = "prismray_vpn_silent"
         private const val NOTIFICATION_ID = 21780
 
         @Volatile
@@ -78,8 +84,10 @@ class ProxyVpnService : VpnService() {
 
     private val running = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
+    private val cancelRequested = AtomicBoolean(false)
     private val sessionSeq = AtomicLong(0L)
     private val startGeneration = AtomicLong(0L)
+    private val startEpoch = AtomicLong(0L)
     @Volatile
     private var latestStartId: Int = 0
     private val screenWakeMonitor = Object()
@@ -126,20 +134,24 @@ class ProxyVpnService : VpnService() {
         )
     }
 
-    private val cachedDisconnectAction: Notification.Action by lazy {
+    private val cachedDisconnectPendingIntent: PendingIntent by lazy {
         val stopIntent = Intent(this, ProxyVpnService::class.java).apply {
             action = ACTION_STOP
         }
-        val stopPending = PendingIntent.getService(
+        PendingIntent.getService(
             this,
             2,
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        Notification.Action.Builder(
+    }
+
+    private fun buildDisconnectAction(): Notification.Action {
+        val zh = Locale.getDefault().language.startsWith("zh", ignoreCase = true)
+        return Notification.Action.Builder(
             android.R.drawable.ic_menu_close_clear_cancel,
-            "Disconnect",
-            stopPending
+            if (zh) "断开连接" else "Disconnect",
+            cachedDisconnectPendingIntent
         ).build()
     }
 
@@ -196,10 +208,16 @@ class ProxyVpnService : VpnService() {
     private var protectServerActive: AtomicBoolean? = null
 
     @Volatile
+    private var protectWakeWriteFd: FileDescriptor? = null
+
+    @Volatile
     private var ownerServerSocket: LocalServerSocket? = null
 
     @Volatile
     private var ownerServerActive: AtomicBoolean? = null
+
+    @Volatile
+    private var ownerWakeWriteFd: FileDescriptor? = null
 
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -227,8 +245,10 @@ class ProxyVpnService : VpnService() {
         latestStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
-                val stopGen = startGeneration.get()
-                scheduleStopVpnSession(notifyBackend = true, expectedGen = stopGen, stopStartId = startId)
+                cancelRequested.set(true)
+                startGeneration.incrementAndGet()
+                val stopEpoch = startEpoch.get()
+                scheduleStopVpnSession(notifyBackend = true, expectedStartEpoch = stopEpoch, stopStartId = startId)
                 return START_NOT_STICKY
             }
             ACTION_REFRESH_NOTIFICATION -> {
@@ -277,10 +297,13 @@ class ProxyVpnService : VpnService() {
                         speed,
                         lastRenderedBigSpeed,
                         deferred = false,
+                        silent = false,
                     )
                     forceImmediateRefresh = true
                 } else {
-                    hideForegroundNotification()
+                    // Never call stopForeground(STOP_FOREGROUND_REMOVE) while VPN is active;
+                    // switch to a silent IMPORTANCE_MIN channel so Android 12–16 keeps the FGS alive.
+                    switchToSilentForegroundNotification()
                 }
                 synchronized(screenWakeMonitor) {
                     screenWakeMonitor.notifyAll()
@@ -289,7 +312,9 @@ class ProxyVpnService : VpnService() {
             }
             else -> {
                 val configJson = intent?.getStringExtra(EXTRA_CONFIG_JSON)
+                startEpoch.incrementAndGet()
                 val startGen = startGeneration.incrementAndGet()
+                cancelRequested.set(false)
                 stopping.set(false)
                 lastError = null
                 notificationEnabled = AndroidBackendLauncher.isVpnNotificationEnabled(this)
@@ -297,6 +322,7 @@ class ProxyVpnService : VpnService() {
                     "PrismRay",
                     "Connecting...",
                     deferred = !notificationEnabled,
+                    silent = !notificationEnabled,
                 )
                 try {
                     VpnWidgetProvider.updateAllWidgets(this, running = false, connecting = true)
@@ -322,14 +348,29 @@ class ProxyVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        scheduleStopVpnSession(notifyBackend = true, expectedGen = startGeneration.get())
+        cancelRequested.set(true)
+        startGeneration.incrementAndGet()
+        val stopEpoch = startEpoch.get()
+        scheduleStopVpnSession(notifyBackend = true, expectedStartEpoch = stopEpoch)
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        cancelRequested.set(true)
+        startGeneration.incrementAndGet()
+        val stopEpoch = startEpoch.get()
         unregisterScreenReceiver()
-        scheduleStopVpnSession(notifyBackend = false, expectedGen = startGeneration.get())
+        scheduleStopVpnSession(notifyBackend = false, expectedStartEpoch = stopEpoch)
         sessionExecutor.shutdown()
+        try {
+            if (!sessionExecutor.awaitTermination(3L, TimeUnit.SECONDS)) {
+                sessionExecutor.shutdownNow()
+                closeSocketsAndInterface()
+            }
+        } catch (_: InterruptedException) {
+            sessionExecutor.shutdownNow()
+            closeSocketsAndInterface()
+        }
         socketWorkerPool.shutdownNow()
         ownerSocketPool.shutdownNow()
         networkSyncExecutor.shutdownNow()
@@ -338,16 +379,16 @@ class ProxyVpnService : VpnService() {
 
     private fun scheduleStopVpnSession(
         notifyBackend: Boolean,
-        expectedGen: Long = startGeneration.get(),
+        expectedStartEpoch: Long = startEpoch.get(),
         stopStartId: Int = 0,
     ) {
         try {
             sessionExecutor.execute {
-                stopVpnSession(notifyBackend = notifyBackend, expectedGen = expectedGen, stopStartId = stopStartId)
+                stopVpnSession(notifyBackend = notifyBackend, expectedStartEpoch = expectedStartEpoch, stopStartId = stopStartId)
             }
         } catch (_: RejectedExecutionException) {
             // Executor already shutting down; perform quick in-place teardown.
-            stopVpnSession(notifyBackend = notifyBackend, expectedGen = expectedGen, stopStartId = stopStartId)
+            stopVpnSession(notifyBackend = notifyBackend, expectedStartEpoch = expectedStartEpoch, stopStartId = stopStartId)
         }
     }
 
@@ -447,54 +488,73 @@ class ProxyVpnService : VpnService() {
             }
         }
         val active = AtomicBoolean(true)
-        ownerFile = socketFile
-        ownerServerActive = active
-        ownerServerSocket = server
-
-        ownerThread = Thread({
-            val cm = getSystemService(ConnectivityManager::class.java)
-            while (active.get() && running.get()) {
-                val client = try {
-                    server.accept()
-                } catch (_: Throwable) {
-                    if (!active.get() || !running.get()) break
-                    try {
-                        Thread.sleep(50)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                    continue
-                } ?: continue
-                val peerUid = try {
-                    client.peerCredentials?.uid ?: -1
-                } catch (_: Throwable) {
-                    -1
-                }
-                if (peerUid != Process.myUid()) {
-                    try {
-                        client.close()
-                    } catch (_: Throwable) {
-                    }
-                    continue
-                }
+        var wakeReadFd: FileDescriptor? = null
+        var wakeWriteFd: FileDescriptor? = null
+        try {
+            val wakePipe = Os.pipe()
+            wakeReadFd = wakePipe[0]
+            wakeWriteFd = wakePipe[1]
+            val readFd = wakeReadFd
+            val thread = Thread({
                 try {
-                    activeOwnerClients.add(client)
-                    ownerSocketPool.execute {
-                        try {
-                            client.soTimeout = 30_000
-                            val reader = BufferedReader(InputStreamReader(client.inputStream))
-                            val out = client.outputStream
-                            // Support persistent multiplexed line-by-line queries on a single Unix socket
-                            // (while staying backward-compatible with legacy single-shot callers).
-                            while (active.get() && running.get()) {
-                                val req = reader.readLine()?.trim() ?: break
-                                if (req.isEmpty()) continue
-                                val pkg = resolveConnectionOwnerPackage(cm, req)
-                                out.write("$pkg\n".toByteArray(Charsets.UTF_8))
-                                out.flush()
-                            }
+                    val cm = getSystemService(ConnectivityManager::class.java)
+                    val serverFd = server.fileDescriptor
+                    while (active.get() && running.get()) {
+                        val ready = pollServerOrWake(serverFd, readFd)
+                        if (!active.get() || !running.get()) break
+                        if (ready <= 0) {
+                            if (ready < 0) break
+                            continue
+                        }
+                        val client = try {
+                            server.accept()
                         } catch (_: Throwable) {
-                        } finally {
+                            if (!active.get() || !running.get()) break
+                            try {
+                                Thread.sleep(50)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                            continue
+                        } ?: continue
+                        val peerUid = try {
+                            client.peerCredentials?.uid ?: -1
+                        } catch (_: Throwable) {
+                            -1
+                        }
+                        if (peerUid != Process.myUid()) {
+                            try {
+                                client.close()
+                            } catch (_: Throwable) {
+                            }
+                            continue
+                        }
+                        try {
+                            activeOwnerClients.add(client)
+                            ownerSocketPool.execute {
+                                try {
+                                    client.soTimeout = 30_000
+                                    val reader = BufferedReader(InputStreamReader(client.inputStream))
+                                    val out = client.outputStream
+                                    // Support persistent multiplexed line-by-line queries on a single Unix socket
+                                    // (while staying backward-compatible with legacy single-shot callers).
+                                    while (active.get() && running.get()) {
+                                        val req = reader.readLine()?.trim() ?: break
+                                        if (req.isEmpty()) continue
+                                        val pkg = resolveConnectionOwnerPackage(cm, req)
+                                        out.write("$pkg\n".toByteArray(Charsets.UTF_8))
+                                        out.flush()
+                                    }
+                                } catch (_: Throwable) {
+                                } finally {
+                                    activeOwnerClients.remove(client)
+                                    try {
+                                        client.close()
+                                    } catch (_: Throwable) {
+                                    }
+                                }
+                            }
+                        } catch (_: RejectedExecutionException) {
                             activeOwnerClients.remove(client)
                             try {
                                 client.close()
@@ -502,17 +562,81 @@ class ProxyVpnService : VpnService() {
                             }
                         }
                     }
-                } catch (_: RejectedExecutionException) {
-                    activeOwnerClients.remove(client)
+                } finally {
                     try {
-                        client.close()
+                        Os.close(readFd)
                     } catch (_: Throwable) {
                     }
                 }
+            }, "prismray-owner").apply {
+                isDaemon = true
             }
-        }, "prismray-owner").apply {
-            isDaemon = true
-            start()
+            ownerFile = socketFile
+            ownerServerActive = active
+            ownerServerSocket = server
+            ownerWakeWriteFd = wakeWriteFd
+            ownerThread = thread
+            thread.start()
+        } catch (err: Throwable) {
+            active.set(false)
+            ownerThread = null
+            ownerServerActive = null
+            ownerServerSocket = null
+            ownerWakeWriteFd = null
+            ownerFile = null
+            try { server.close() } catch (_: Throwable) {}
+            wakeReadFd?.let { try { Os.close(it) } catch (_: Throwable) {} }
+            wakeWriteFd?.let { try { Os.close(it) } catch (_: Throwable) {} }
+            throw err
+        }
+    }
+
+    private fun pollServerOrWake(serverFd: FileDescriptor, wakeReadFd: FileDescriptor): Int {
+        val pfdServer = StructPollfd().apply {
+            fd = serverFd
+            events = OsConstants.POLLIN.toShort()
+        }
+        val pfdWake = StructPollfd().apply {
+            fd = wakeReadFd
+            events = OsConstants.POLLIN.toShort()
+        }
+        val rc = try {
+            Os.poll(arrayOf(pfdServer, pfdWake), -1)
+        } catch (err: ErrnoException) {
+            return if (err.errno == OsConstants.EINTR) 0 else -1
+        } catch (_: Throwable) {
+            return -1
+        }
+        if (rc <= 0) return 0
+        val wakeEvents = pfdWake.revents.toInt()
+        if ((wakeEvents and (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR or OsConstants.POLLNVAL)) != 0) {
+            return -1
+        }
+        val serverEvents = pfdServer.revents.toInt()
+        if ((serverEvents and (OsConstants.POLLERR or OsConstants.POLLNVAL)) != 0) {
+            return -1
+        }
+        return if ((serverEvents and (OsConstants.POLLIN or OsConstants.POLLHUP)) != 0) 1 else 0
+    }
+
+    private fun wakeAndClosePipeWrite(fd: FileDescriptor?) {
+        if (fd == null) return
+        try {
+            Os.write(fd, byteArrayOf(1), 0, 1)
+        } catch (_: Throwable) {
+        }
+        try {
+            Os.close(fd)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun parseNumericAddress(raw: String): InetAddress {
+        val clean = raw.trim()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            InetAddresses.parseNumericAddress(clean)
+        } else {
+            InetAddress.getByName(clean)
         }
     }
 
@@ -524,18 +648,22 @@ class ProxyVpnService : VpnService() {
         if (parts.size != 5) return ""
         return try {
             val proto = parts[0].toInt()
-            val srcAddr = InetSocketAddress(InetAddress.getByName(parts[1]), parts[2].toInt())
-            val dstAddr = InetSocketAddress(InetAddress.getByName(parts[3]), parts[4].toInt())
+            val srcAddr = InetSocketAddress(parseNumericAddress(parts[1]), parts[2].toInt())
+            val dstAddr = InetSocketAddress(parseNumericAddress(parts[3]), parts[4].toInt())
             val uid = cm.getConnectionOwnerUid(proto, srcAddr, dstAddr)
             if (uid == Process.INVALID_UID || uid <= 0) {
                 ""
             } else {
-                uidPackageCache.computeIfAbsent(uid) { u ->
-                    try {
-                        packageManager.getPackagesForUid(u)?.firstOrNull().orEmpty()
+                uidPackageCache[uid] ?: run {
+                    val pkg = try {
+                        packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty()
                     } catch (_: Throwable) {
                         ""
                     }
+                    if (pkg.isNotEmpty()) {
+                        uidPackageCache[uid] = pkg
+                    }
+                    pkg
                 }
             }
         } catch (_: Throwable) {
@@ -560,6 +688,19 @@ class ProxyVpnService : VpnService() {
             }
             nm.createNotificationChannel(ch)
         }
+        if (nm.getNotificationChannel(SILENT_CHANNEL_ID) == null) {
+            val silentCh = NotificationChannel(
+                SILENT_CHANNEL_ID,
+                "PrismRay VPN (Silent)",
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                description = "Low-priority background VPN keepalive channel"
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+            }
+            nm.createNotificationChannel(silentCh)
+        }
         notificationChannelReady = true
     }
 
@@ -568,20 +709,22 @@ class ProxyVpnService : VpnService() {
         text: String,
         bigText: String? = null,
         deferred: Boolean = false,
+        silent: Boolean = false,
     ): Notification {
         ensureNotificationChannel()
-        val builder = Notification.Builder(this, CHANNEL_ID)
+        val channelId = if (silent) SILENT_CHANNEL_ID else CHANNEL_ID
+        val builder = Notification.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_prismray_tile)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(cachedOpenPendingIntent)
-            .addAction(cachedDisconnectAction)
-        if (deferred && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            .addAction(buildDisconnectAction())
+        if ((deferred || silent) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
         }
-        if (!bigText.isNullOrBlank()) {
+        if (!silent && !bigText.isNullOrBlank()) {
             builder.style = Notification.BigTextStyle().bigText(bigText)
         }
         return builder.build()
@@ -592,8 +735,9 @@ class ProxyVpnService : VpnService() {
         text: String,
         bigText: String? = null,
         deferred: Boolean = false,
+        silent: Boolean = false,
     ) {
-        val notif = buildNotification(title, text, bigText, deferred = deferred)
+        val notif = buildNotification(title, text, bigText, deferred = deferred, silent = silent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -603,6 +747,17 @@ class ProxyVpnService : VpnService() {
         } else {
             startForeground(NOTIFICATION_ID, notif)
         }
+    }
+
+    private fun switchToSilentForegroundNotification() {
+        val zh = Locale.getDefault().language.startsWith("zh", ignoreCase = true)
+        startForegroundWithNotification(
+            "PrismRay",
+            if (zh) "VPN 后台运行中" else "VPN active in background",
+            bigText = null,
+            deferred = true,
+            silent = true,
+        )
     }
 
     private fun hideForegroundNotification() {
@@ -653,91 +808,126 @@ class ProxyVpnService : VpnService() {
             }
         }
         val active = AtomicBoolean(true)
-        protectFile = socketFile
-        protectServerActive = active
-        protectServerSocket = server
-
-        protectThread = Thread({
-            while (active.get() && running.get()) {
-                val client = try {
-                    server.accept()
-                } catch (_: Throwable) {
-                    if (!active.get() || !running.get()) break
-                    try {
-                        Thread.sleep(50)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                    continue
-                } ?: continue
-                val peerUid = try {
-                    client.peerCredentials?.uid ?: -1
-                } catch (_: Throwable) {
-                    -1
-                }
-                if (peerUid != Process.myUid()) {
-                    try {
-                        client.close()
-                    } catch (_: Throwable) {
-                    }
-                    continue
-                }
+        var wakeReadFd: FileDescriptor? = null
+        var wakeWriteFd: FileDescriptor? = null
+        try {
+            val wakePipe = Os.pipe()
+            wakeReadFd = wakePipe[0]
+            wakeWriteFd = wakePipe[1]
+            val readFd = wakeReadFd
+            val thread = Thread({
                 try {
-                    socketWorkerPool.execute {
+                    val serverFd = server.fileDescriptor
+                    while (active.get() && running.get()) {
+                        val ready = pollServerOrWake(serverFd, readFd)
+                        if (!active.get() || !running.get()) break
+                        if (ready <= 0) {
+                            if (ready < 0) break
+                            continue
+                        }
+                        val client = try {
+                            server.accept()
+                        } catch (_: Throwable) {
+                            if (!active.get() || !running.get()) break
+                            try {
+                                Thread.sleep(50)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                            continue
+                        } ?: continue
+                        val peerUid = try {
+                            client.peerCredentials?.uid ?: -1
+                        } catch (_: Throwable) {
+                            -1
+                        }
+                        if (peerUid != Process.myUid()) {
+                            try {
+                                client.close()
+                            } catch (_: Throwable) {
+                            }
+                            continue
+                        }
                         try {
-                            client.soTimeout = 2000
-                            val b = client.inputStream.read()
-                            if (b < 0) return@execute
-                            val fds = client.ancillaryFileDescriptors
-                            var ok = !fds.isNullOrEmpty()
-                            if (fds != null) {
-                                for (fd in fds) {
-                                    try {
-                                        ParcelFileDescriptor.dup(fd).use { pfd ->
-                                            if (!protect(pfd.fd)) {
+                            socketWorkerPool.execute {
+                                try {
+                                    client.soTimeout = 2000
+                                    val b = client.inputStream.read()
+                                    if (b < 0) return@execute
+                                    val fds = client.ancillaryFileDescriptors
+                                    var ok = !fds.isNullOrEmpty()
+                                    if (fds != null) {
+                                        for (fd in fds) {
+                                            try {
+                                                ParcelFileDescriptor.dup(fd).use { pfd ->
+                                                    if (!protect(pfd.fd)) {
+                                                        ok = false
+                                                    }
+                                                }
+                                            } catch (_: Throwable) {
                                                 ok = false
+                                            } finally {
+                                                try {
+                                                    Os.close(fd)
+                                                } catch (_: Throwable) {
+                                                }
                                             }
                                         }
+                                    }
+                                    client.outputStream.write(byteArrayOf(if (ok) 0 else 1))
+                                    client.outputStream.flush()
+                                } catch (_: Throwable) {
+                                    // Ignore transient client errors on protect socket.
+                                } finally {
+                                    try {
+                                        client.close()
                                     } catch (_: Throwable) {
-                                        ok = false
-                                    } finally {
-                                        try {
-                                            Os.close(fd)
-                                        } catch (_: Throwable) {
-                                        }
                                     }
                                 }
                             }
-                            client.outputStream.write(byteArrayOf(if (ok) 0 else 1))
-                            client.outputStream.flush()
-                        } catch (_: Throwable) {
-                            // Ignore transient client errors on protect socket.
-                        } finally {
+                        } catch (_: RejectedExecutionException) {
                             try {
                                 client.close()
                             } catch (_: Throwable) {
                             }
                         }
                     }
-                } catch (_: RejectedExecutionException) {
+                } finally {
                     try {
-                        client.close()
+                        Os.close(readFd)
                     } catch (_: Throwable) {
                     }
                 }
+            }, "prismray-protect").apply {
+                isDaemon = true
             }
-        }, "prismray-protect").apply {
-            isDaemon = true
-            start()
+            protectFile = socketFile
+            protectServerActive = active
+            protectServerSocket = server
+            protectWakeWriteFd = wakeWriteFd
+            protectThread = thread
+            thread.start()
+        } catch (err: Throwable) {
+            active.set(false)
+            protectThread = null
+            protectServerActive = null
+            protectServerSocket = null
+            protectWakeWriteFd = null
+            protectFile = null
+            try { server.close() } catch (_: Throwable) {}
+            wakeReadFd?.let { try { Os.close(it) } catch (_: Throwable) {} }
+            wakeWriteFd?.let { try { Os.close(it) } catch (_: Throwable) {} }
+            throw err
         }
     }
 
     private fun failVpnStart(message: String, notifyBackend: Boolean, expectedGen: Long = startGeneration.get()) {
         if (startGeneration.get() != expectedGen) return
+        val expectedStartEpoch = startEpoch.get()
         lastError = message
         RuntimeIpc.reportVpnError(this, message)
         stateListener?.invoke(false, message)
-        stopVpnSession(notifyBackend = notifyBackend, expectedGen = expectedGen)
+        stopVpnSession(notifyBackend = notifyBackend, expectedStartEpoch = expectedStartEpoch)
     }
 
     private fun sendTunFdToBackend(tunSocketPath: String, pfd: ParcelFileDescriptor): Pair<Boolean, String> {
@@ -762,7 +952,7 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun startVpnSession(configJsonRaw: String?, startGen: Long = startGeneration.get()) {
-        if (startGeneration.get() != startGen) return
+        if (startGeneration.get() != startGen || cancelRequested.get()) return
         val mySeq = sessionSeq.incrementAndGet()
         stopping.set(false)
         closeSocketsAndInterface()
@@ -773,6 +963,10 @@ class ProxyVpnService : VpnService() {
             val msg = "本地后台服务未能就绪 (PrismRay Core 启动超时)"
             Log.e(TAG, msg)
             failVpnStart(msg, notifyBackend = false, expectedGen = startGen)
+            return
+        }
+        if (startGeneration.get() != startGen || cancelRequested.get()) {
+            closeSocketsAndInterface()
             return
         }
 
@@ -965,7 +1159,7 @@ class ProxyVpnService : VpnService() {
             }
         }
 
-        if (startGeneration.get() != startGen) {
+        if (startGeneration.get() != startGen || cancelRequested.get()) {
             closeSocketsAndInterface()
             return
         }
@@ -981,7 +1175,7 @@ class ProxyVpnService : VpnService() {
             failVpnStart(getString(R.string.vpn_err_establish_denied), notifyBackend = true, expectedGen = startGen)
             return
         }
-        if (startGeneration.get() != startGen) {
+        if (startGeneration.get() != startGen || cancelRequested.get()) {
             try {
                 established.close()
             } catch (_: Throwable) {
@@ -1028,6 +1222,12 @@ class ProxyVpnService : VpnService() {
             Log.i(TAG, "Started sing-box native TUN engine (mtu=$tunMtu, per-app rules active)")
         }
 
+        if (startGeneration.get() != startGen || cancelRequested.get()) {
+            Log.i(TAG, "VPN start cancelled during TUN attach; tearing down cleanly")
+            closeSocketsAndInterface()
+            return
+        }
+
         isVpnRunning = true
         lastError = null
         val initialNodeName = queryActiveTargetLabel()
@@ -1052,9 +1252,11 @@ class ProxyVpnService : VpnService() {
         if (showInitialNotif) {
             updateNotification(initialTitle, initialSpeed, initialBigSpeed)
         } else {
-            hideForegroundNotification()
+            // Keep FGS alive via silent minimal channel instead of dropping foreground status.
+            switchToSilentForegroundNotification()
         }
 
+        val sessionStartEpoch = startEpoch.get()
         statsThread = Thread({
             var lastUp = 0L
             var lastDown = 0L
@@ -1128,7 +1330,7 @@ class ProxyVpnService : VpnService() {
                     if (!tel.optBoolean("running", true) && !isReconciling) {
                         consecutiveStoppedPolls += 1
                         if (consecutiveStoppedPolls >= 3) {
-                            scheduleStopVpnSession(notifyBackend = false, expectedGen = startGen)
+                            scheduleStopVpnSession(notifyBackend = false, expectedStartEpoch = sessionStartEpoch)
                             break
                         }
                     } else {
@@ -1364,21 +1566,29 @@ class ProxyVpnService : VpnService() {
 
         protectServerActive?.set(false)
         protectServerActive = null
+        val pWake = protectWakeWriteFd
+        protectWakeWriteFd = null
+        wakeAndClosePipeWrite(pWake)
+        val pThread = protectThread
+        protectThread = null
+        if (pThread != null && pThread != Thread.currentThread()) {
+            try {
+                pThread.join(300)
+            } catch (_: InterruptedException) {
+            }
+        }
         try {
             protectServerSocket?.close()
         } catch (_: Throwable) {
         }
         protectServerSocket = null
-        protectThread?.let { t ->
-            t.interrupt()
-            if (t != Thread.currentThread()) {
-                try {
-                    t.join(300)
-                } catch (_: InterruptedException) {
-                }
+        if (pThread != null && pThread.isAlive && pThread != Thread.currentThread()) {
+            pThread.interrupt()
+            try {
+                pThread.join(150)
+            } catch (_: InterruptedException) {
             }
         }
-        protectThread = null
 
         try {
             protectFile?.delete()
@@ -1388,6 +1598,9 @@ class ProxyVpnService : VpnService() {
 
         ownerServerActive?.set(false)
         ownerServerActive = null
+        val oWake = ownerWakeWriteFd
+        ownerWakeWriteFd = null
+        wakeAndClosePipeWrite(oWake)
         for (client in activeOwnerClients.toList()) {
             activeOwnerClients.remove(client)
             try {
@@ -1395,21 +1608,26 @@ class ProxyVpnService : VpnService() {
             } catch (_: Throwable) {
             }
         }
+        val oThread = ownerThread
+        ownerThread = null
+        if (oThread != null && oThread != Thread.currentThread()) {
+            try {
+                oThread.join(300)
+            } catch (_: InterruptedException) {
+            }
+        }
         try {
             ownerServerSocket?.close()
         } catch (_: Throwable) {
         }
         ownerServerSocket = null
-        ownerThread?.let { t ->
-            t.interrupt()
-            if (t != Thread.currentThread()) {
-                try {
-                    t.join(300)
-                } catch (_: InterruptedException) {
-                }
+        if (oThread != null && oThread.isAlive && oThread != Thread.currentThread()) {
+            oThread.interrupt()
+            try {
+                oThread.join(150)
+            } catch (_: InterruptedException) {
             }
         }
-        ownerThread = null
 
         try {
             ownerFile?.delete()
@@ -1421,10 +1639,10 @@ class ProxyVpnService : VpnService() {
 
     private fun stopVpnSession(
         notifyBackend: Boolean,
-        expectedGen: Long = startGeneration.get(),
+        expectedStartEpoch: Long = startEpoch.get(),
         stopStartId: Int = 0,
     ) {
-        if (startGeneration.get() != expectedGen) return
+        if (startEpoch.get() != expectedStartEpoch) return
         if (!stopping.compareAndSet(false, true)) return
         val stopSeq = sessionSeq.incrementAndGet()
         isVpnRunning = false
@@ -1432,7 +1650,7 @@ class ProxyVpnService : VpnService() {
         unregisterScreenReceiver()
         closeSocketsAndInterface()
         statsThread?.interrupt()
-        if (notifyBackend && sessionSeq.get() == stopSeq && startGeneration.get() == expectedGen) {
+        if (notifyBackend && sessionSeq.get() == stopSeq && startEpoch.get() == expectedStartEpoch) {
             // Execute backend VPN stop synchronously on sessionExecutor so a rapid OFF->ON toggle
             // cannot race with a detached stop thread killing the newly started sing-box core.
             try {
@@ -1441,8 +1659,8 @@ class ProxyVpnService : VpnService() {
             }
         }
         // Only tear down foreground notification/widgets and stopSelf when no newer ACTION_START
-        // arrived while this stop transition was executing.
-        if (startGeneration.get() != expectedGen) {
+        // arrived while this stop transition was executing (overlapping STOP/revoke never aborts).
+        if (startEpoch.get() != expectedStartEpoch) {
             return
         }
         requestTileRefresh()
@@ -1452,7 +1670,7 @@ class ProxyVpnService : VpnService() {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
         }
-        val targetStopId = if (stopStartId > 0) stopStartId else latestStartId
+        val targetStopId = if (latestStartId > 0) latestStartId else stopStartId
         if (targetStopId > 0) {
             stopSelf(targetStopId)
         } else {

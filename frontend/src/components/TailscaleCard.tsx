@@ -139,59 +139,69 @@ export function TailscaleCard({ onConfigChanged, forceExpandSignal = 0 }: Tailsc
       Boolean(authKeyInput.trim()) ||
       clearAuthKey);
 
+  const loadInFlightRef = useRef<Promise<void> | null>(null);
+  const loadSeqRef = useRef(0);
+  const initialLoadedRef = useRef(false);
+
   const loadConfig = useCallback(async (onlyStatus = false) => {
-    try {
-      const res = await api.getTailscale();
-      setStateInit(Boolean(res.state_initialized));
-      setTsStatus(res.status || null);
-      setSysTailscale(res.system_tailscale || null);
-      if (typeof res.supported === "boolean") {
-        setApiSupported(res.supported);
-      }
-      if (typeof res.unsupported_reason === "string") {
-        setApiUnsupportedReason(res.unsupported_reason);
-      }
-      if (!onlyStatus) {
-        setCfg(res.config);
-        setSavedCfgBaseline(
-          JSON.stringify({
-            ...res.config,
-            extra_subnets: res.config.extra_subnets || [],
-            extra_domains: res.config.extra_domains || [],
-            advertise_routes: res.config.advertise_routes || [],
-          }),
-        );
-        setSavedEnabled(Boolean(res.config.enabled));
-        setExtraSubnetsText((res.config.extra_subnets || []).join(", "));
-        setExtraDomainsText((res.config.extra_domains || []).join(", "));
-        setAdvertiseRoutesText((res.config.advertise_routes || []).join(", "));
-        setAuthKeyInput("");
-        setClearAuthKey(false);
-        if (res.config.enabled) {
-          setExpanded(true);
-        }
-        onConfigChanged?.(res.config);
-      }
-    } catch {
-      // Ignore transient load error until unlocked.
+    if (loadInFlightRef.current && onlyStatus) {
+      return loadInFlightRef.current;
     }
+    const seq = ++loadSeqRef.current;
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const res = await api.getTailscale();
+        if (seq !== loadSeqRef.current) return;
+        initialLoadedRef.current = true;
+        setStateInit(Boolean(res.state_initialized));
+        setTsStatus(res.status || null);
+        setSysTailscale(res.system_tailscale || null);
+        if (typeof res.supported === "boolean") {
+          setApiSupported(res.supported);
+        }
+        if (typeof res.unsupported_reason === "string") {
+          setApiUnsupportedReason(res.unsupported_reason);
+        }
+        if (!onlyStatus) {
+          setCfg(res.config);
+          setSavedCfgBaseline(
+            JSON.stringify({
+              ...res.config,
+              extra_subnets: res.config.extra_subnets || [],
+              extra_domains: res.config.extra_domains || [],
+              advertise_routes: res.config.advertise_routes || [],
+            }),
+          );
+          setSavedEnabled(Boolean(res.config.enabled));
+          setExtraSubnetsText((res.config.extra_subnets || []).join(", "));
+          setExtraDomainsText((res.config.extra_domains || []).join(", "));
+          setAdvertiseRoutesText((res.config.advertise_routes || []).join(", "));
+          setAuthKeyInput("");
+          setClearAuthKey(false);
+          if (res.config.enabled) {
+            setExpanded(true);
+          }
+          onConfigChanged?.(res.config);
+        }
+      } catch {
+        // Ignore transient load error until unlocked.
+      } finally {
+        if (loadInFlightRef.current === task) {
+          loadInFlightRef.current = null;
+        }
+      }
+    })();
+    loadInFlightRef.current = task;
+    return task;
   }, [onConfigChanged]);
 
-  useEffect(() => {
-    void loadConfig(false);
-  }, [loadConfig]);
-
-  // Re-sync when global store refreshes (Overview toggle, Tray toggle, Profile switch, Backup restore).
-  useEffect(() => {
-    if (storeRevision === 0 || activeTab !== "routing") return;
-    void loadConfig(isDirtyRef.current);
-  }, [storeRevision, tailscaleEnabled, activeTab, loadConfig]);
-
-  // Refresh live runtime status when main proxy starts/stops or while Tailscale is enabled and tab is visible.
+  // Coalesce initial load, tab visit, store revision, tailscale toggle, and running state transitions into one fetch.
   useEffect(() => {
     if (activeTab !== "routing") return;
-    void loadConfig(true);
-  }, [loadConfig, status?.running, activeTab]);
+    const onlyStatus = initialLoadedRef.current && isDirtyRef.current;
+    void loadConfig(onlyStatus);
+  }, [activeTab, storeRevision, tailscaleEnabled, status?.running, loadConfig]);
 
   useEffect(() => {
     if (!cfg.enabled || activeTab !== "routing") return;

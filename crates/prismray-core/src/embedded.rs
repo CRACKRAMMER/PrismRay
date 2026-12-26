@@ -192,7 +192,7 @@ pub enum InstanceLockError {
 }
 
 pub fn acquire_single_instance_lock(dir: &Path) -> Result<SingleInstanceGuard, InstanceLockError> {
-    std::fs::create_dir_all(dir).map_err(|e| InstanceLockError::Io(e.to_string()))?;
+    crate::fileutil::ensure_private_dir(dir).map_err(|e| InstanceLockError::Io(e.to_string()))?;
     let lock_path = dir.join("backend.lock");
     let file = OpenOptions::new()
         .create(true)
@@ -368,17 +368,12 @@ pub async fn start_embedded(opts: EmbeddedOptions) -> Result<StartOutcome, Strin
     if let Some(ref rd) = opts.data_dir {
         if !rd.as_os_str().is_empty() {
             let abs_rd = abs_clean_path(rd);
-            std::fs::create_dir_all(&abs_rd).map_err(|e| {
+            crate::fileutil::ensure_private_dir(&abs_rd).map_err(|e| {
                 format!(
                     "failed to create runtime data directory {}: {e}",
                     abs_rd.display()
                 )
             })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&abs_rd, std::fs::Permissions::from_mode(0o700));
-            }
             cfg.set_runtime_dir(abs_rd.to_string_lossy().into_owned());
             if !db_path.is_absolute() {
                 db_path = abs_rd.join(&db_path);

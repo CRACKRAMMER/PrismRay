@@ -330,11 +330,20 @@ impl ClashClient {
             else {
                 return;
             };
-            while let Some(Ok(msg)) = ws.next().await {
-                if let Message::Text(txt) = msg {
-                    if let Ok(frame) = serde_json::from_str::<TrafficFrame>(&txt) {
-                        if tx.send(frame).await.is_err() {
-                            break;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    next = ws.next() => {
+                        match next {
+                            Some(Ok(Message::Text(txt))) => {
+                                if let Ok(frame) = serde_json::from_str::<TrafficFrame>(&txt) {
+                                    if tx.send(frame).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                            _ => break,
                         }
                     }
                 }
@@ -360,11 +369,20 @@ impl ClashClient {
             else {
                 return;
             };
-            while let Some(Ok(msg)) = ws.next().await {
-                if let Message::Text(txt) = msg {
-                    if let Ok(snap) = serde_json::from_str::<ConnectionsSnapshot>(&txt) {
-                        if tx.send(snap).await.is_err() {
-                            break;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    next = ws.next() => {
+                        match next {
+                            Some(Ok(Message::Text(txt))) => {
+                                if let Ok(snap) = serde_json::from_str::<ConnectionsSnapshot>(&txt) {
+                                    if tx.send(snap).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                            _ => break,
                         }
                     }
                 }
@@ -388,17 +406,22 @@ impl ClashClient {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| format!("clashapi {method} {path}: {e}"))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
+        const MAX_CLASH_BODY: usize = 8 << 20;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("clashapi {method} {path} read: {e}"))?;
-        if bytes.len() > (8 << 20) {
-            return Err(format!("clashapi {method} {path}: response exceeds 8 MiB"));
+            .map_err(|e| format!("clashapi {method} {path} read: {e}"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_CLASH_BODY {
+                return Err(format!("clashapi {method} {path}: response exceeds 8 MiB"));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         if status.as_u16() >= 400 {
             #[derive(Deserialize, Default)]

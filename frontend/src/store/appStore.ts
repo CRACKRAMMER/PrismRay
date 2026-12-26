@@ -29,7 +29,7 @@ import {
   updateNativeTrayTooltip,
 } from "../lib/api.ts";
 import { type Locale, getStoredLocale, setStoredLocale, t, type TranslationKey } from "../lib/i18n.ts";
-import { DEFAULT_HIGH_LATENCY_MS, formatRate } from "../lib/helpers.ts";
+import { DEFAULT_HIGH_LATENCY_MS, formatRate, mergeLogBatch } from "../lib/helpers.ts";
 import { pairRoutingSnapshot, type RoutingSnapshot } from "../lib/routingSnapshot.ts";
 import {
   type ThemeMode,
@@ -419,20 +419,7 @@ function AppTelemetryProvider({
       if (pendingLogs.length === 0) return;
       const batch = pendingLogs;
       pendingLogs = [];
-      setLogs((prev) => {
-        const seen = new Set(prev.map((item) => item.seq));
-        let changed = false;
-        const merged = [...prev];
-        for (const entry of batch) {
-          if (!seen.has(entry.seq)) {
-            seen.add(entry.seq);
-            merged.push(entry);
-            changed = true;
-          }
-        }
-        if (!changed) return prev;
-        return merged.length > 500 ? merged.slice(merged.length - 500) : merged;
-      });
+      setLogs((prev) => mergeLogBatch(prev, batch, 500));
     };
 
     const unsubLogs = subscribeStream("logs", (evt) => {
@@ -912,6 +899,26 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const pendingTimersRef = useRef<Set<number>>(new Set());
+  const scheduleManagedTimeout = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      pendingTimersRef.current.delete(id);
+      fn();
+    }, ms);
+    pendingTimersRef.current.add(id);
+    return id;
+  }, []);
+
+  useEffect(() => {
+    const timers = pendingTimersRef.current;
+    return () => {
+      for (const id of timers) {
+        window.clearTimeout(id);
+      }
+      timers.clear();
+    };
+  }, []);
+
   useEffect(() => {
     if (!unlocked) return;
     void refreshAll();
@@ -934,7 +941,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         setAndroidVpnActive(Boolean(androidBridge.getVpnStatus()?.active));
       }
       void syncRuntimeStatus();
-      window.setTimeout(() => {
+      scheduleManagedTimeout(() => {
         void syncRuntimeStatus();
       }, 600);
     };
@@ -952,7 +959,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("prismray-vpn-changed", onAndroidChanged);
       window.removeEventListener("prismray-app-lifecycle", onAppLifecycle);
     };
-  }, [unlocked, refreshAll, syncRuntimeStatus, notify]);
+  }, [unlocked, refreshAll, syncRuntimeStatus, notify, scheduleManagedTimeout]);
 
   const toggleConnect = useCallback(
     async (target?: { nodeId?: string; groupId?: string }) => {
@@ -1021,8 +1028,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
           if (res.status === "starting") {
             notify(locale === "zh-CN" ? "正在启动 Android VPN…" : "Starting Android VPN…");
           }
-          window.setTimeout(() => void refreshAll(), 700);
-          window.setTimeout(() => void refreshAll(), 2000);
+          scheduleManagedTimeout(() => void refreshAll(), 700);
+          scheduleManagedTimeout(() => void refreshAll(), 2000);
           return;
         }
 
@@ -1054,7 +1061,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         setBusy(false);
       }
     },
-    [status, isProxyRunning, nodes, groups, routing, locale, refreshAll, notify, recordRecentTarget],
+    [status, isProxyRunning, nodes, groups, routing, locale, refreshAll, notify, recordRecentTarget, scheduleManagedTimeout],
   );
 
   const lastAndroidNotifLabelRef = useRef("");
@@ -1114,8 +1121,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
             setAndroidVpnActive(false);
             await api.stopAndroidVPN().catch(() => {});
           }
-          window.setTimeout(() => void refreshAll(), 700);
-          window.setTimeout(() => void refreshAll(), 2000);
+          scheduleManagedTimeout(() => void refreshAll(), 700);
+          scheduleManagedTimeout(() => void refreshAll(), 2000);
           return;
         }
         const tunGroupId = status?.active_group_id || undefined;
@@ -1135,7 +1142,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         setBusy(false);
       }
     },
-    [routing, status, nodes, tunState, locale, refreshAll, notify],
+    [routing, status, nodes, tunState, locale, refreshAll, notify, scheduleManagedTimeout],
   );
 
   const toggleSystemProxy = useCallback(
@@ -1201,9 +1208,17 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   }, [routing, updateRoutingPatch, tr, locale]);
 
   // Keep native desktop tray icon (5 states), tooltip, and interactive menu synchronized.
+  const lastTraySigRef = useRef<string>("");
   const syncNativeTray = useCallback(() => {
+    const emitIfChanged = (payload: Parameters<typeof updateNativeTray>[0]) => {
+      const sig = JSON.stringify(payload);
+      if (sig === lastTraySigRef.current) return;
+      lastTraySigRef.current = sig;
+      void updateNativeTray(payload);
+    };
+
     if (!unlocked) {
-      void updateNativeTray({
+      emitIfChanged({
         running: false,
         tunEnabled: false,
         systemProxyEnabled: false,
@@ -1256,7 +1271,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       .map((key) => targetMap.get(key)!)
       .filter(Boolean);
 
-    void updateNativeTray({
+    emitIfChanged({
       running: isProxyRunning,
       tunEnabled: isTunActive,
       systemProxyEnabled,
@@ -1269,13 +1284,15 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     });
   }, [
     unlocked,
-    status,
+    status?.running,
+    status?.active_group_id,
+    status?.active_node_id,
     isProxyRunning,
     isTunActive,
     systemProxyEnabled,
     tailscaleEnabled,
     tailscaleState,
-    routing,
+    routing?.mode,
     groups,
     nodes,
     recentTargetKeys,

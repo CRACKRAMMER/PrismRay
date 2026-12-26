@@ -97,12 +97,6 @@ jobs:
         run: |
           cargo build --locked -p prismray-server
           python3 scripts/test_headless_backend.py
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: frontend-dist-${{ github.run_id }}-${{ github.run_attempt }}
-          path: frontend/dist/
-          if-no-files-found: error
-          retention-days: 14
 
   desktop:
     name: Tauri desktop compile & test
@@ -121,7 +115,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: frontend/src-tauri -> target
@@ -131,5 +125,5 @@ jobs:
         working-directory: frontend/src-tauri
         run: |
           cargo fmt -- --check
-          cargo check --locked
+          cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked

@@ -1683,6 +1683,8 @@ fn eval_rule_conditions(
                             "taobao.com",
                             "jd.com",
                             "bilibili.com",
+                            "163.com",
+                            "zhihu.com",
                         ])
                 }
                 "geosite-category-ads-all" => {

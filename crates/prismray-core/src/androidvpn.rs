@@ -222,7 +222,8 @@ impl TunBridge {
         }
         let mtu = if mtu <= 0 { 1500 } else { mtu };
         if let Some(parent) = Path::new(socket_path).parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("prepare tun socket dir: {e}"))?;
+            crate::fileutil::ensure_private_dir(parent)
+                .map_err(|e| format!("prepare tun socket dir: {e}"))?;
         }
         let _ = std::fs::remove_file(socket_path);
         let listener =
@@ -381,6 +382,28 @@ fn accept_loop_unix(
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut cred_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let ok = unsafe {
+                libc::getsockopt(
+                    conn_fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    &mut cred as *mut _ as *mut libc::c_void,
+                    &mut cred_len,
+                )
+            } == 0
+                && cred_len as usize == std::mem::size_of::<libc::ucred>()
+                && cred.uid == unsafe { libc::geteuid() };
+            if !ok {
+                unsafe {
+                    libc::close(conn_fd);
+                }
+                continue;
+            }
         }
         // Ensure accepted socket is blocking for recvmsg with SO_RCVTIMEO
         unsafe {

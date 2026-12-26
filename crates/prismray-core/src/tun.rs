@@ -299,6 +299,7 @@ pub fn authorize_binaries_with_pkexec(
         ];
         // Also authorize managed xray binary in the same pkexec prompt so Xray outbound sockets
         // can set SO_MARK under Linux TUN auto_redirect / Desktop TPROXY without routing loops.
+        // Never follow symlinks escaping sing-box's directory when auto-discovering a sibling binary.
         let mut xray_candidate: Option<std::path::PathBuf> = None;
         if !xray_binary.trim().is_empty() {
             if let Ok(xp) = std::fs::canonicalize(xray_binary.trim()) {
@@ -306,8 +307,14 @@ pub fn authorize_binaries_with_pkexec(
             }
         } else if let Some(parent) = real_path.parent() {
             let sibling = parent.join("xray");
-            if sibling.is_file() {
-                xray_candidate = std::fs::canonicalize(&sibling).ok();
+            if let Ok(meta) = std::fs::symlink_metadata(&sibling) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    if let Ok(xp) = std::fs::canonicalize(&sibling) {
+                        if xp.parent() == Some(parent) {
+                            xray_candidate = Some(xp);
+                        }
+                    }
+                }
             }
         }
         if let Some(xp) = xray_candidate {

@@ -204,6 +204,10 @@ impl AutostartManager {
                     return Ok(self.status());
                 }
                 let exec_path = default_resolve_executable()?;
+                if exec_path.contains('\r') || exec_path.contains('\n') || exec_path.contains('\0')
+                {
+                    return Err("invalid executable path containing control characters".into());
+                }
                 let content = build_linux_desktop_file(&exec_path, minimized);
                 if let Some(parent) = entry_path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -223,6 +227,10 @@ impl AutostartManager {
                     return Ok(self.status());
                 }
                 let exec_path = default_resolve_executable()?;
+                if exec_path.contains('\r') || exec_path.contains('\n') || exec_path.contains('\0')
+                {
+                    return Err("invalid executable path containing control characters".into());
+                }
                 let content = build_macos_plist(&exec_path, minimized);
                 if let Some(parent) = entry_path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

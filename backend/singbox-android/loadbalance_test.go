@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
@@ -60,26 +62,36 @@ func (f *fakeLBOutbound) ListenPacket(_ context.Context, _ M.Socksaddr) (net.Pac
 }
 
 func makeTestLB(t *testing.T, strategy string, members []*fakeLBOutbound, cooldown time.Duration) *loadBalanceOutbound {
+	return makeTestLBWithOpts(t, loadBalanceOutboundOptions{
+		Strategy:        strategy,
+		ConnectTimeout:  badoption.Duration(250 * time.Millisecond),
+		FailureCooldown: badoption.Duration(cooldown),
+	}, members)
+}
+
+func makeTestLBWithOpts(t *testing.T, opts loadBalanceOutboundOptions, members []*fakeLBOutbound) *loadBalanceOutbound {
 	t.Helper()
 	tags := make([]string, len(members))
 	lbMembers := make([]*lbMember, len(members))
 	for i, m := range members {
 		tags[i] = m.Tag()
-		lbMembers[i] = &lbMember{tag: m.Tag(), detour: m}
+		lbMembers[i] = &lbMember{index: i, tag: m.Tag(), detour: m}
 	}
-	retries := 2
-	raw, err := newLoadBalanceOutbound(context.Background(), nil, nil, "group-lb", loadBalanceOutboundOptions{
-		Outbounds:       tags,
-		Strategy:        strategy,
-		ConnectTimeout:  badoption.Duration(250 * time.Millisecond),
-		FailureCooldown: badoption.Duration(cooldown),
-		MaxRetries:      &retries,
-	})
+	opts.Outbounds = tags
+	if opts.MaxRetries == nil {
+		retries := 2
+		opts.MaxRetries = &retries
+	}
+	if opts.ConnectTimeout == 0 {
+		opts.ConnectTimeout = badoption.Duration(250 * time.Millisecond)
+	}
+	raw, err := newLoadBalanceOutbound(context.Background(), nil, nil, "group-lb", opts)
 	if err != nil {
 		t.Fatalf("newLoadBalanceOutbound: %v", err)
 	}
 	lb := raw.(*loadBalanceOutbound)
 	lb.members = lbMembers
+	lb.rebuildActivePool()
 	return lb
 }
 
@@ -113,6 +125,38 @@ func TestLoadBalanceRoundRobinOrderAndExclusion(t *testing.T) {
 	}
 	if m2.calls.Load() > before2+1 {
 		t.Fatalf("expected failed node-2 to be cooled down after 1 failure, extra calls=%d", m2.calls.Load()-before2)
+	}
+}
+
+func TestLoadBalanceRoundRobinNoStarvationWithCooledPeers(t *testing.T) {
+	// Regression test for +2 rrCounter bug when len(healthy) is even and >=2 peers are cooled.
+	nodes := []*fakeLBOutbound{
+		newFakeLBOutbound("h1"),
+		newFakeLBOutbound("h2"),
+		newFakeLBOutbound("h3"),
+		newFakeLBOutbound("h4"),
+		newFakeLBOutbound("c1"),
+		newFakeLBOutbound("c2"),
+	}
+	lb := makeTestLB(t, lbStrategyRoundRobin, nodes, 30*time.Second)
+	lb.members[4].markDialFailure(30*time.Second, false)
+	lb.members[5].markDialFailure(30*time.Second, false)
+
+	dest := M.ParseSocksaddr("cdn.example.org:443")
+	for range 12 {
+		conn, err := lb.DialContext(context.Background(), N.NetworkTCP, dest)
+		if err != nil {
+			t.Fatalf("dial failed: %v", err)
+		}
+		_ = conn.Close()
+	}
+	for i := range 4 {
+		if got := nodes[i].calls.Load(); got != 3 {
+			t.Fatalf("expected healthy node %s to receive 3 dials (no starvation), got %d", nodes[i].Tag(), got)
+		}
+	}
+	if nodes[4].calls.Load() != 0 || nodes[5].calls.Load() != 0 {
+		t.Fatalf("expected cooled nodes unused, got %d/%d", nodes[4].calls.Load(), nodes[5].calls.Load())
 	}
 }
 
@@ -157,6 +201,187 @@ func TestLoadBalanceRandomSpreadAndConcurrentRetry(t *testing.T) {
 	}
 }
 
+func TestLoadBalanceTopNAndReserveSpillover(t *testing.T) {
+	nodes := []*fakeLBOutbound{
+		newFakeLBOutbound("slow-1"),
+		newFakeLBOutbound("fast-1"),
+		newFakeLBOutbound("fast-2"),
+		newFakeLBOutbound("reserve-3"),
+		newFakeLBOutbound("dead-4"),
+	}
+	lb := makeTestLBWithOpts(t, loadBalanceOutboundOptions{
+		Strategy:        lbStrategyRoundRobin,
+		MaxNodes:        2,
+		FailureCooldown: badoption.Duration(30 * time.Second),
+	}, nodes)
+
+	lb.members[0].markProbeSuccess(400)
+	lb.members[1].markProbeSuccess(30)
+	lb.members[2].markProbeSuccess(45)
+	lb.members[3].markProbeSuccess(90)
+	lb.members[4].markProbeFailure()
+	lb.rebuildActivePool()
+
+	// References() must include ONLY the active Top-2 nodes.
+	refs := lb.References()
+	if len(refs) != 2 || refs[0] != "fast-1" || refs[1] != "fast-2" {
+		t.Fatalf("expected References=[fast-1 fast-2], got %v", refs)
+	}
+
+	dest := M.ParseSocksaddr("dl.example.net:443")
+	for range 6 {
+		conn, err := lb.DialContext(context.Background(), N.NetworkTCP, dest)
+		if err != nil {
+			t.Fatalf("top-2 dial failed: %v", err)
+		}
+		_ = conn.Close()
+	}
+	if nodes[1].calls.Load() != 3 || nodes[2].calls.Load() != 3 {
+		t.Fatalf("expected fast-1/fast-2 = 3/3, got %d/%d", nodes[1].calls.Load(), nodes[2].calls.Load())
+	}
+	if nodes[0].calls.Load() != 0 || nodes[3].calls.Load() != 0 || nodes[4].calls.Load() != 0 {
+		t.Fatalf("expected slow/reserve/dead untouched while top-2 healthy, got slow=%d res=%d dead=%d",
+			nodes[0].calls.Load(), nodes[3].calls.Load(), nodes[4].calls.Load())
+	}
+
+	// Knock out BOTH fast-1 and fast-2 -> must immediately backfill Top-2 with reserve-3 (90ms) and slow-0 (400ms) without restart.
+	nodes[1].fail.Store(true)
+	nodes[2].fail.Store(true)
+	for range 4 {
+		conn, err := lb.DialContext(context.Background(), N.NetworkTCP, dest)
+		if err != nil {
+			t.Fatalf("reserve spillover dial failed: %v", err)
+		}
+		_ = conn.Close()
+	}
+	resCalls := nodes[3].calls.Load()
+	slowCalls := nodes[0].calls.Load()
+	if resCalls+slowCalls != 4 || resCalls < 2 || slowCalls < 1 {
+		t.Fatalf("expected Top-2 reserve backfill across reserve-3 and slow-0 (total 4), got reserve-3=%d slow-0=%d", resCalls, slowCalls)
+	}
+}
+
+func TestLoadBalanceDomainHashRendezvousConsistency(t *testing.T) {
+	nodes := []*fakeLBOutbound{
+		newFakeLBOutbound("n1"),
+		newFakeLBOutbound("n2"),
+		newFakeLBOutbound("n3"),
+		newFakeLBOutbound("n4"),
+	}
+	lb := makeTestLBWithOpts(t, loadBalanceOutboundOptions{
+		Strategy:        lbStrategyDomainHash,
+		MaxNodes:        0, // all healthy
+		FailureCooldown: badoption.Duration(30 * time.Second),
+	}, nodes)
+
+	// Subdomains sharing the same eTLD+1 must pick the exact same node.
+	var buf [8]*lbMember
+	c1 := lb.pickCandidates(context.Background(), N.NetworkTCP, M.ParseSocksaddr("api.shop.co.uk:443"), &buf)
+	tag1 := c1[0].tag
+	c2 := lb.pickCandidates(context.Background(), N.NetworkTCP, M.ParseSocksaddr("static.shop.co.uk:443"), &buf)
+	if c2[0].tag != tag1 {
+		t.Fatalf("expected same eTLD+1 to hash identically: %s vs %s", tag1, c2[0].tag)
+	}
+
+	// Across 64 distinct domains, all 4 nodes should receive traffic, and removing 1 node
+	// must remap only ~1/4 of domains (not all of them).
+	before := make(map[string]string, 64)
+	counts := make(map[string]int, 4)
+	for i := range 64 {
+		dom := fmt.Sprintf("site-%d.org:443", i)
+		picked := lb.pickCandidates(context.Background(), N.NetworkTCP, M.ParseSocksaddr(dom), &buf)[0].tag
+		before[dom] = picked
+		counts[picked]++
+	}
+	for _, n := range nodes {
+		if counts[n.Tag()] == 0 {
+			t.Fatalf("expected node %s to receive some domains, counts=%v", n.Tag(), counts)
+		}
+	}
+
+	// Mark n4 probe-failed and rebuild pool -> domains previously on n1/n2/n3 must stay put!
+	lb.members[3].markProbeFailure()
+	lb.rebuildActivePool()
+	movedNonDead := 0
+	for dom, prevTag := range before {
+		if prevTag == "n4" {
+			continue
+		}
+		afterTag := lb.pickCandidates(context.Background(), N.NetworkTCP, M.ParseSocksaddr(dom), &buf)[0].tag
+		if afterTag != prevTag {
+			movedNonDead++
+		}
+	}
+	if movedNonDead != 0 {
+		t.Fatalf("Rendezvous HRW must keep 0 non-failed domains remapped when n4 dies, got %d moved", movedNonDead)
+	}
+}
+
+func TestLoadBalanceDNSAndAffinityFastPath(t *testing.T) {
+	slow := newFakeLBOutbound("slow-node")
+	fast := newFakeLBOutbound("fast-node")
+	mid := newFakeLBOutbound("mid-node")
+	lb := makeTestLBWithOpts(t, loadBalanceOutboundOptions{
+		Strategy:        lbStrategyRoundRobin,
+		AffinityDomains: []string{"youtube.com", "googlevideo.com"},
+		FailureCooldown: badoption.Duration(30 * time.Second),
+	}, []*fakeLBOutbound{slow, fast, mid})
+
+	lb.members[0].markProbeSuccess(300)
+	lb.members[1].markProbeSuccess(25)
+	lb.members[2].markProbeSuccess(100)
+	lb.rebuildActivePool()
+
+	// DNS-tagged context must always hit fastest healthy pool[0] ("fast-node").
+	dnsCtx := adapter.ContextWithDNSTransportTag(context.Background(), "remote-dns")
+	for range 5 {
+		conn, err := lb.DialContext(dnsCtx, N.NetworkTCP, M.ParseSocksaddr("1.1.1.1:443"))
+		if err != nil {
+			t.Fatalf("dns dial failed: %v", err)
+		}
+		_ = conn.Close()
+	}
+	if fast.calls.Load() != 5 || slow.calls.Load() != 0 || mid.calls.Load() != 0 {
+		t.Fatalf("expected all 5 DNS dials on fast-node, got fast=%d mid=%d slow=%d",
+			fast.calls.Load(), mid.calls.Load(), slow.calls.Load())
+	}
+
+	// Affinity domain must also pin to fast-node even in round_robin mode.
+	for range 4 {
+		conn, err := lb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("rr1.googlevideo.com:443"))
+		if err != nil {
+			t.Fatalf("affinity dial failed: %v", err)
+		}
+		_ = conn.Close()
+	}
+	if fast.calls.Load() != 9 || slow.calls.Load() != 0 || mid.calls.Load() != 0 {
+		t.Fatalf("expected affinity traffic pinned to fast-node, got fast=%d mid=%d slow=%d",
+			fast.calls.Load(), mid.calls.Load(), slow.calls.Load())
+	}
+}
+
+func TestLoadBalanceUDPListenPacketDoesNotResurrectProbeFailedNode(t *testing.T) {
+	dead := newFakeLBOutbound("dead-ss")
+	good := newFakeLBOutbound("good-ss")
+	lb := makeTestLB(t, lbStrategyRoundRobin, []*fakeLBOutbound{dead, good}, 30*time.Second)
+
+	lb.members[0].markProbeFailure()
+	lb.members[1].markProbeSuccess(40)
+	lb.rebuildActivePool()
+
+	// Even if UDP ListenPacket succeeds locally on a fallback member, probeFailed must stay true.
+	lb.members[1].markProbeFailure()
+	lb.rebuildActivePool() // both failed -> last-resort fallback hits dead-ss ListenPacket (returns err == nil)
+	pc, err := lb.ListenPacket(context.Background(), M.ParseSocksaddr("8.8.8.8:53"))
+	if err != nil {
+		t.Fatalf("ListenPacket failed: %v", err)
+	}
+	_ = pc.Close()
+	if !lb.members[0].probeFailed.Load() || !lb.members[1].probeFailed.Load() {
+		t.Fatalf("stateless UDP ListenPacket must never clear probeFailed state")
+	}
+}
+
 func TestLoadBalanceRegistersInSingBoxConfigCheck(t *testing.T) {
 	rawConfig := `{
 		"log": {"level": "error"},
@@ -167,11 +392,15 @@ func TestLoadBalanceRegistersInSingBoxConfigCheck(t *testing.T) {
 				"type": "load-balance",
 				"tag": "group-lb",
 				"outbounds": ["node-a", "node-b"],
-				"strategy": "random",
+				"strategy": "domain_hash",
+				"max_nodes": 2,
+				"tolerance": 50,
 				"interval": "3m",
+				"idle_timeout": "30m",
 				"connect_timeout": "5s",
 				"failure_cooldown": "30s",
-				"max_retries": 2
+				"max_retries": 2,
+				"affinity_domains": ["youtube.com", "googlevideo.com"]
 			}
 		],
 		"route": {"final": "group-lb"}
@@ -189,6 +418,52 @@ func TestLoadBalanceRegistersInSingBoxConfigCheck(t *testing.T) {
 	defer func() { _ = instance.Close() }()
 	if err := instance.Start(); err != nil {
 		t.Fatalf("instance.Start with load-balance outbound: %v", err)
+	}
+}
+
+func TestLoadBalanceTopNInstantReserveBackfillOnCooldown(t *testing.T) {
+	fast1 := newFakeLBOutbound("fast-1")
+	fast2 := newFakeLBOutbound("fast-2")
+	reserve3 := newFakeLBOutbound("reserve-3")
+	lb := makeTestLBWithOpts(t, loadBalanceOutboundOptions{
+		Strategy:        lbStrategyRoundRobin,
+		MaxNodes:        2,
+		FailureCooldown: badoption.Duration(30 * time.Second),
+	}, []*fakeLBOutbound{fast1, fast2, reserve3})
+
+	lb.members[0].markProbeSuccess(20)
+	lb.members[1].markProbeSuccess(25)
+	lb.members[2].markProbeSuccess(180)
+	lb.rebuildActivePool()
+
+	// Two-strike cooldown on fast-1 -> reserve-3 must immediately backfill slot #2 for round-robin balancing.
+	lb.members[0].markDialFailure(30*time.Second, true)
+	lb.members[0].markDialFailure(30*time.Second, true)
+	for range 6 {
+		conn, err := lb.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("example.org:443"))
+		if err != nil {
+			t.Fatalf("dial failed: %v", err)
+		}
+		_ = conn.Close()
+	}
+	if fast1.calls.Load() != 0 || fast2.calls.Load() != 3 || reserve3.calls.Load() != 3 {
+		t.Fatalf("expected instant Top-2 backfill [fast1=0, fast2=3, reserve3=3], got [%d, %d, %d]",
+			fast1.calls.Load(), fast2.calls.Load(), reserve3.calls.Load())
+	}
+}
+
+func TestLoadBalanceSocksRemoteRefusalDoesNotCooldownHealthyNode(t *testing.T) {
+	if !isRemoteTargetRejection(errors.New("socks5: request rejected, code=5")) {
+		t.Fatalf("expected SOCKS5 code=5 to be classified as remote target rejection")
+	}
+	if !isRemoteTargetRejection(errors.New("socks5: request rejected, code=2")) {
+		t.Fatalf("expected SOCKS5 code=2 to be classified as remote target rejection")
+	}
+	if isRemoteTargetRejection(errors.New("context deadline exceeded")) {
+		t.Fatalf("timeout must not be classified as remote target rejection")
+	}
+	if isRemoteTargetRejection(errors.New("socks5: request rejected, code=1")) {
+		t.Fatalf("SOCKS5 general server failure code=1 must still penalize proxy")
 	}
 }
 

@@ -287,6 +287,7 @@ class MockProxyNode:
         self.total_connects = 0
         self.successful_connects = 0
         self.probe_connects = 0
+        self.probe_completed = 0
         self.host_connects: dict[str, int] = {}
         self.bytes_relayed = 0
 
@@ -314,6 +315,7 @@ class MockProxyNode:
             self.total_connects = 0
             self.successful_connects = 0
             self.probe_connects = 0
+            self.probe_completed = 0
             self.host_connects.clear()
             self.bytes_relayed = 0
 
@@ -323,6 +325,7 @@ class MockProxyNode:
                 "total_connects": self.total_connects,
                 "successful_connects": self.successful_connects,
                 "probe_connects": self.probe_connects,
+                "probe_completed": self.probe_completed,
                 "host_connects": dict(self.host_connects),
                 "bytes_relayed": self.bytes_relayed,
             }
@@ -549,6 +552,8 @@ class MockProxyNode:
                     tls_conn.sendall(
                         b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     )
+                    with self._lock:
+                        self.probe_completed += 1
                 finally:
                     try:
                         tls_conn.close()
@@ -905,6 +910,32 @@ class PrismRayStack:
             self.api("POST", "/process/stop", {}, timeout=10.0)
         except Exception:
             pass
+
+    def clash_api_get(self, path: str, *, timeout: float = 5.0) -> tuple[int, Any]:
+        headers: dict[str, str] = {}
+        if self.workdir is not None:
+            for cand in (
+                self.workdir / "sing-box.json",
+                self.workdir / "xdg-data" / "prismray" / "sing-box.json",
+            ):
+                if cand.is_file():
+                    doc = json.loads(cand.read_text(encoding="utf-8"))
+                    secret = (doc.get("experimental") or {}).get("clash_api", {}).get("secret") or ""
+                    if secret:
+                        headers["Authorization"] = f"Bearer {secret}"
+                    break
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.clash_api_port}{path}",
+            method="GET",
+            headers=headers,
+        )
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                data = resp.read()
+                return resp.status, json.loads(data.decode("utf-8")) if data else None
+        except urllib.error.HTTPError as err:
+            data = err.read()
+            return err.code, data.decode("utf-8", errors="replace")
 
     def read_stderr(self) -> str:
         if self._stderr_path and self._stderr_path.is_file():

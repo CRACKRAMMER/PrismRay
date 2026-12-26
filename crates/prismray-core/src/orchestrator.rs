@@ -24,8 +24,8 @@ use crate::fileutil;
 use crate::ruleset::{RoutingProfile, RuleSetSpec, TailscaleConfig};
 use crate::singbox::clashapi::ClashClient;
 use crate::singbox::outbounds::{
-    cronet_available, group_auto_tag, group_scoped_node_tag, group_tag, lb_shard_selector_tag,
-    node_tag, BLOCK_OUTBOUND_TAG, LINUX_AUTO_REDIRECT_OUTPUT_MARK,
+    cronet_available, group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag,
+    lb_shard_selector_tag, node_tag, BLOCK_OUTBOUND_TAG, LINUX_AUTO_REDIRECT_OUTPUT_MARK,
 };
 use crate::singbox::system_mesh::{SystemTailscaleInfo, SystemZeroTierInfo};
 use crate::singbox::{self, CompileInput, InterfaceDirectSubnet};
@@ -108,6 +108,7 @@ pub struct ApplyInput {
     pub system_zerotier: Option<SystemZeroTierInfo>,
     pub tun_exclude_interfaces: Option<Vec<String>>,
     pub supports_native_load_balance: bool,
+    pub supports_native_load_balance_v2: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -233,6 +234,7 @@ struct InnerState {
     included_tags: HashSet<String>,
     group_selections: HashMap<String, String>,
     lb_shard_targets: HashMap<String, Vec<String>>,
+    lb_native_selectors: HashMap<String, String>,
     active_node_id: String,
     active_group_id: String,
     active_tag: String,
@@ -276,6 +278,9 @@ pub struct Orchestrator {
     log_tx: broadcast::Sender<LogEntry>,
 
     secrets: RwLock<Vec<String>>,
+    ephemeral_secrets: RwLock<Vec<(u64, String)>>,
+    ephemeral_secret_seq: AtomicU64,
+    group_sel_cache: Mutex<Option<(Instant, HashMap<String, String>)>>,
     on_outbound_failure: RwLock<Option<OutboundFailCallback>>,
     last_fail_emit: Mutex<HashMap<String, Instant>>,
     ts_telemetry: RwLock<TsTelemetry>,
@@ -319,6 +324,7 @@ impl Orchestrator {
                 included_tags: HashSet::new(),
                 group_selections: HashMap::new(),
                 lb_shard_targets: HashMap::new(),
+                lb_native_selectors: HashMap::new(),
                 active_node_id: String::new(),
                 active_group_id: String::new(),
                 active_tag: String::new(),
@@ -346,6 +352,9 @@ impl Orchestrator {
             log_seq: AtomicU64::new(0),
             log_tx,
             secrets: RwLock::new(Vec::new()),
+            ephemeral_secrets: RwLock::new(Vec::new()),
+            ephemeral_secret_seq: AtomicU64::new(1),
+            group_sel_cache: Mutex::new(None),
             on_outbound_failure: RwLock::new(None),
             last_fail_emit: Mutex::new(HashMap::new()),
             ts_telemetry: RwLock::new(TsTelemetry::default()),
@@ -557,7 +566,7 @@ impl Orchestrator {
                 self.inspect_tailscale_log(&eff_level, &msg);
             }
             if is_outbound_failure_line(&eff_level, &msg) {
-                let mut matched_tag = if core == "sing-box" {
+                let matched_tag = if core == "sing-box" {
                     outbound_node_log_re()
                         .captures(&msg)
                         .and_then(|cap| cap.get(1))
@@ -568,17 +577,6 @@ impl Orchestrator {
                         .and_then(|cap| cap.get(1))
                         .map(|m| format!("node-{}", m.as_str()))
                 };
-                // Remote DNS detour timeouts often omit the outbound[tag] prefix; attribute them
-                // to the active proxy outbound when running in non-direct mode.
-                if matched_tag.is_none()
-                    && core == "sing-box"
-                    && msg.to_ascii_lowercase().contains("dns: exchange failed")
-                {
-                    let active_tag = self.state.read().unwrap().active_tag.clone();
-                    if active_tag.starts_with("node-") || active_tag.starts_with("group-") {
-                        matched_tag = Some(active_tag);
-                    }
-                }
                 if let Some(tag) = matched_tag {
                     let is_timeout = is_explicit_timeout_line(&msg);
                     let throttle_key =
@@ -590,7 +588,7 @@ impl Orchestrator {
                             th.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
                         }
                         let ok = th.get(&throttle_key).is_none_or(|prev| {
-                            now.duration_since(*prev) >= Duration::from_millis(120)
+                            now.duration_since(*prev) >= Duration::from_millis(400)
                         });
                         if ok {
                             th.insert(throttle_key, now);
@@ -656,8 +654,11 @@ impl Orchestrator {
             }
         };
         let include_naive = cronet_available(&sb_bin);
-        let supports_native_load_balance = input.supports_native_load_balance
-            || crate::api::capabilities::detect_core_meta(&sb_bin).has_load_balance;
+        let core_meta = crate::api::capabilities::detect_core_meta(&sb_bin);
+        let supports_native_load_balance =
+            input.supports_native_load_balance || core_meta.has_load_balance;
+        let supports_native_load_balance_v2 =
+            input.supports_native_load_balance_v2 || core_meta.has_load_balance_v2;
         if !supports_native_load_balance
             && input.groups.iter().any(|g| {
                 canonical_group_strategy(&g.strategy) == "loadbalance"
@@ -673,7 +674,12 @@ impl Orchestrator {
                 "当前 sing-box 核心不支持原生按连接负载均衡，已自动回退至域名分片模式 (domain_hash)",
             );
         }
-        let topo_hash = topology_fingerprint(&input, include_naive, supports_native_load_balance);
+        let topo_hash = topology_fingerprint(
+            &input,
+            include_naive,
+            supports_native_load_balance,
+            supports_native_load_balance_v2,
+        );
 
         if self.try_hot_switch(&input, &topo_hash).await {
             self.state.write().unwrap().last_apply_input = Some(input);
@@ -849,6 +855,7 @@ impl Orchestrator {
             system_zerotier: input.system_zerotier.clone(),
             tun_exclude_interfaces: input.tun_exclude_interfaces.clone(),
             supports_native_load_balance,
+            supports_native_load_balance_v2,
             ..Default::default()
         })
         .map_err(|e| {
@@ -1218,8 +1225,16 @@ impl Orchestrator {
             }
         }
 
-        // Guard against stale cache.db resurrecting block-out or old selections across
-        // proxy, group-<id>, and lb-shard-<id>-<i> selectors.
+        // Guard against stale cache.db resurrecting clash_mode, block-out, or old selections
+        // across proxy, group-<id>, and lb-shard-<id>-<i> selectors.
+        let desired_clash_mode = match input.routing.mode.trim().to_ascii_lowercase().as_str() {
+            "direct" => "Direct",
+            "global" => "Global",
+            _ => "Rule",
+        };
+        let _ = clash_client
+            .set_mode(desired_clash_mode, Duration::from_secs(3))
+            .await;
         if let Ok(p_resp) = clash_client.get_proxies(Duration::from_secs(3)).await {
             if !compiled.active_tag.is_empty() {
                 if let Some(proxy_info) = p_resp.proxies.get("proxy") {
@@ -1271,6 +1286,7 @@ impl Orchestrator {
             st.included_tags = compiled.included_tags;
             st.group_selections = sel_map;
             st.lb_shard_targets = compiled.lb_shard_targets;
+            st.lb_native_selectors = compiled.lb_native_selectors;
             st.active_node_id = input.active_node_id.clone();
             st.active_group_id = input.active_group_id.clone();
             st.active_tag = compiled.active_tag.clone();
@@ -1291,6 +1307,7 @@ impl Orchestrator {
             st.last_error.clear();
         }
 
+        self.invalidate_group_selections_cache();
         self.watch_exit(sb_watch, "sing-box");
         if let Some(xw) = x_watch {
             self.watch_exit(xw, "xray");
@@ -1324,7 +1341,16 @@ impl Orchestrator {
     }
 
     async fn try_hot_switch(&self, input: &ApplyInput, new_topo_hash: &str) -> bool {
-        let (running, prev_hash, included, clash, sb_alive, x_alive, prev_selections) = {
+        let (
+            running,
+            prev_hash,
+            included,
+            clash,
+            sb_alive,
+            x_alive,
+            prev_selections,
+            lb_shards_snapshot,
+        ) = {
             let st = self.state.read().unwrap();
             (
                 st.running,
@@ -1341,6 +1367,7 @@ impl Orchestrator {
                         .unwrap_or(true)
                 },
                 st.group_selections.clone(),
+                st.lb_shard_targets.clone(),
             )
         };
         if !running || prev_hash != new_topo_hash || !sb_alive || !x_alive {
@@ -1384,6 +1411,16 @@ impl Orchestrator {
                 return false;
             }
         }
+        for (gid, targets) in &lb_shards_snapshot {
+            for (i, member_tag) in targets.iter().enumerate() {
+                let sel_tag = lb_shard_selector_tag(gid, i);
+                if included.contains(&sel_tag) && included.contains(member_tag) {
+                    let _ = clash
+                        .select_proxy(&sel_tag, member_tag, Duration::from_secs(3))
+                        .await;
+                }
+            }
+        }
         if clash
             .select_proxy("proxy", &target_tag, Duration::from_secs(3))
             .await
@@ -1400,6 +1437,7 @@ impl Orchestrator {
             st.group_selections = next_selections;
             st.last_error.clear();
         }
+        self.invalidate_group_selections_cache();
         self.append_log(
             "system",
             "info",
@@ -1438,11 +1476,16 @@ impl Orchestrator {
                 st.active_group_id = gid.to_string();
                 st.active_node_id.clear();
             }
-        } else if selector_tag.starts_with("group-") && !selector_tag.ends_with("-auto") {
+        } else if selector_tag.starts_with("group-")
+            && !selector_tag.ends_with("-auto")
+            && !selector_tag.ends_with("-lb")
+        {
             let gid = selector_tag.strip_prefix("group-").unwrap();
             st.group_selections
                 .insert(gid.to_string(), target_tag.to_string());
         }
+        drop(st);
+        self.invalidate_group_selections_cache();
         Ok(())
     }
 
@@ -1508,7 +1551,7 @@ impl Orchestrator {
         if gid.is_empty() {
             return;
         }
-        let (clash, included, targets) = {
+        let (clash, included, targets, native_lb) = {
             let st = self.state.read().unwrap();
             if !st.running {
                 return;
@@ -1517,9 +1560,23 @@ impl Orchestrator {
                 st.clash.clone(),
                 st.included_tags.clone(),
                 st.lb_shard_targets.get(gid).cloned().unwrap_or_default(),
+                st.lb_native_selectors.get(gid).cloned(),
             )
         };
         let Some(clash) = clash else { return };
+        if native_lb.is_some() {
+            let gtag = group_tag(gid);
+            if included.contains(&gtag)
+                && clash
+                    .select_proxy(&gtag, "direct", Duration::from_secs(3))
+                    .await
+                    .is_ok()
+            {
+                let mut st = self.state.write().unwrap();
+                st.group_selections
+                    .insert(gid.to_string(), "direct".to_string());
+            }
+        }
         for i in 0..targets.len() {
             let sel_tag = lb_shard_selector_tag(gid, i);
             if included.contains(&sel_tag) {
@@ -1528,6 +1585,7 @@ impl Orchestrator {
                     .await;
             }
         }
+        self.invalidate_group_selections_cache();
     }
 
     pub async fn set_lb_shards_blocked(&self, group_id: &str, blocked: bool) {
@@ -1535,7 +1593,7 @@ impl Orchestrator {
         if gid.is_empty() {
             return;
         }
-        let (clash, included, targets) = {
+        let (clash, included, targets, native_lb) = {
             let st = self.state.read().unwrap();
             if !st.running {
                 return;
@@ -1544,9 +1602,29 @@ impl Orchestrator {
                 st.clash.clone(),
                 st.included_tags.clone(),
                 st.lb_shard_targets.get(gid).cloned().unwrap_or_default(),
+                st.lb_native_selectors.get(gid).cloned(),
             )
         };
         let Some(clash) = clash else { return };
+        if let Some(lb_tag) = native_lb {
+            let gtag = group_tag(gid);
+            let desired = if blocked {
+                BLOCK_OUTBOUND_TAG
+            } else {
+                lb_tag.as_str()
+            };
+            if included.contains(&gtag)
+                && included.contains(desired)
+                && clash
+                    .select_proxy(&gtag, desired, Duration::from_secs(3))
+                    .await
+                    .is_ok()
+            {
+                let mut st = self.state.write().unwrap();
+                st.group_selections
+                    .insert(gid.to_string(), desired.to_string());
+            }
+        }
         for (i, member_tag) in targets.iter().enumerate() {
             let sel_tag = lb_shard_selector_tag(gid, i);
             let desired = if blocked {
@@ -1560,10 +1638,11 @@ impl Orchestrator {
                     .await;
             }
         }
+        self.invalidate_group_selections_cache();
     }
 
     pub async fn restore_all_lb_shards(&self) {
-        let (clash, included, snapshot) = {
+        let (clash, included, snapshot, native_snapshot) = {
             let st = self.state.read().unwrap();
             if !st.running {
                 return;
@@ -1572,9 +1651,23 @@ impl Orchestrator {
                 st.clash.clone(),
                 st.included_tags.clone(),
                 st.lb_shard_targets.clone(),
+                st.lb_native_selectors.clone(),
             )
         };
         let Some(clash) = clash else { return };
+        for (gid, lb_tag) in native_snapshot {
+            let gtag = group_tag(&gid);
+            if included.contains(&gtag)
+                && included.contains(&lb_tag)
+                && clash
+                    .select_proxy(&gtag, &lb_tag, Duration::from_secs(3))
+                    .await
+                    .is_ok()
+            {
+                let mut st = self.state.write().unwrap();
+                st.group_selections.insert(gid, lb_tag);
+            }
+        }
         for (gid, targets) in snapshot {
             for (i, member_tag) in targets.iter().enumerate() {
                 let sel_tag = lb_shard_selector_tag(&gid, i);
@@ -1585,10 +1678,11 @@ impl Orchestrator {
                 }
             }
         }
+        self.invalidate_group_selections_cache();
     }
 
     pub async fn direct_all_lb_shards(&self) {
-        let (clash, included, snapshot) = {
+        let (clash, included, snapshot, native_snapshot) = {
             let st = self.state.read().unwrap();
             if !st.running {
                 return;
@@ -1597,9 +1691,23 @@ impl Orchestrator {
                 st.clash.clone(),
                 st.included_tags.clone(),
                 st.lb_shard_targets.clone(),
+                st.lb_native_selectors.clone(),
             )
         };
         let Some(clash) = clash else { return };
+        for gid in native_snapshot.keys() {
+            let gtag = group_tag(gid);
+            if included.contains(&gtag)
+                && clash
+                    .select_proxy(&gtag, "direct", Duration::from_secs(3))
+                    .await
+                    .is_ok()
+            {
+                let mut st = self.state.write().unwrap();
+                st.group_selections
+                    .insert(gid.clone(), "direct".to_string());
+            }
+        }
         for (gid, targets) in snapshot {
             for i in 0..targets.len() {
                 let sel_tag = lb_shard_selector_tag(&gid, i);
@@ -1610,6 +1718,7 @@ impl Orchestrator {
                 }
             }
         }
+        self.invalidate_group_selections_cache();
     }
 
     pub async fn resolve_live_group_selection(&self, group_tag_str: &str) -> String {
@@ -1641,7 +1750,20 @@ impl Orchestrator {
         }
     }
 
+    pub fn invalidate_group_selections_cache(&self) {
+        if let Ok(mut g) = self.group_sel_cache.lock() {
+            *g = None;
+        }
+    }
+
     pub async fn resolve_all_group_selections(&self) -> HashMap<String, String> {
+        if let Ok(g) = self.group_sel_cache.lock() {
+            if let Some((ts, ref cached)) = *g {
+                if ts.elapsed() < Duration::from_millis(1500) {
+                    return cached.clone();
+                }
+            }
+        }
         let mut out = HashMap::new();
         let Some(client) = self.clash_client() else {
             return out;
@@ -1653,7 +1775,10 @@ impl Orchestrator {
             if !tag.starts_with("group-") || tag.contains("--via-") {
                 continue;
             }
-            if let Some(parent) = tag.strip_suffix("-auto") {
+            if let Some(parent) = tag
+                .strip_suffix("-auto")
+                .or_else(|| tag.strip_suffix("-lb"))
+            {
                 if res.proxies.contains_key(parent) {
                     continue;
                 }
@@ -1678,6 +1803,9 @@ impl Orchestrator {
                     );
                 }
             }
+        }
+        if let Ok(mut g) = self.group_sel_cache.lock() {
+            *g = Some((Instant::now(), out.clone()));
         }
         out
     }
@@ -1714,11 +1842,13 @@ impl Orchestrator {
             st.topology_hash.clear();
             st.included_tags.clear();
             st.lb_shard_targets.clear();
+            st.lb_native_selectors.clear();
             st.tun_enabled = false;
             st.active_tag.clear();
             st.app_packages.clear();
             (st.singbox_proc.take(), st.xray_proc.take(), was)
         };
+        self.invalidate_group_selections_cache();
         let mut sb_guard = ManagedProcGuard(sb_proc);
         let mut x_guard = ManagedProcGuard(x_proc);
         sb_guard.terminate(Duration::from_secs(5)).await;
@@ -2204,9 +2334,11 @@ impl Orchestrator {
                 }
             }
         }
-        if !xray_specs.is_empty() {
-            self.register_literal_secret(&probe_xray_pass);
-        }
+        let _probe_xray_secret_guard = if !xray_specs.is_empty() {
+            self.register_ephemeral_secret(&probe_xray_pass)
+        } else {
+            None
+        };
 
         let mut x_guard = ManagedProcGuard::none();
         if !xray_specs.is_empty() {
@@ -2543,9 +2675,11 @@ impl Orchestrator {
                 }
             }
         }
-        if !xray_specs.is_empty() {
-            self.register_literal_secret(&speed_xray_pass);
-        }
+        let _speed_xray_secret_guard = if !xray_specs.is_empty() {
+            self.register_ephemeral_secret(&speed_xray_pass)
+        } else {
+            None
+        };
 
         let mut x_guard = ManagedProcGuard::none();
         if !xray_specs.is_empty() {
@@ -2825,6 +2959,7 @@ impl Orchestrator {
                 let client = match reqwest::Client::builder()
                     .no_proxy()
                     .proxy(proxy)
+                    .redirect(reqwest::redirect::Policy::none())
                     .user_agent(USER_AGENT)
                     .build()
                 {
@@ -3263,11 +3398,13 @@ impl Orchestrator {
             add(&ts.auth_key);
         }
         for l in &input.listeners {
+            add(&l.username);
             add(&l.password);
         }
         for n in &input.nodes {
             for cand in [
                 &n.uuid,
+                &n.username,
                 &n.password,
                 &n.private_key,
                 &n.pre_shared_key,
@@ -3288,9 +3425,25 @@ impl Orchestrator {
         }
         let mut g = self.secrets.write().unwrap();
         if !g.iter().any(|x| x == s) {
+            if g.len() >= 2048 {
+                return;
+            }
             g.push(s.to_string());
             g.sort_by_key(|x| std::cmp::Reverse(x.len()));
         }
+    }
+
+    fn register_ephemeral_secret(&self, s: &str) -> Option<EphemeralSecretGuard<'_>> {
+        if s.len() < 4 {
+            return None;
+        }
+        let id = self.ephemeral_secret_seq.fetch_add(1, Ordering::Relaxed);
+        let mut g = self.ephemeral_secrets.write().unwrap();
+        if g.len() >= 128 {
+            g.remove(0);
+        }
+        g.push((id, s.to_string()));
+        Some(EphemeralSecretGuard { orch: self, id })
     }
 
     pub fn redact_string(&self, s: &str) -> String {
@@ -3300,11 +3453,29 @@ impl Orchestrator {
                 out = out.replace(sec.as_str(), "[REDACTED]");
             }
         }
+        for (_, sec) in self.ephemeral_secrets.read().unwrap().iter() {
+            if !sec.is_empty() && out.contains(sec.as_str()) {
+                out = out.replace(sec.as_str(), "[REDACTED]");
+            }
+        }
         out = uuid_re().replace_all(&out, "[REDACTED-UUID]").into_owned();
         out = kv_secret_re()
             .replace_all(&out, "${1}[REDACTED]")
             .into_owned();
         out
+    }
+}
+
+struct EphemeralSecretGuard<'a> {
+    orch: &'a Orchestrator,
+    id: u64,
+}
+
+impl Drop for EphemeralSecretGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.orch.ephemeral_secrets.write() {
+            g.retain(|(id, _)| *id != self.id);
+        }
     }
 }
 
@@ -3366,8 +3537,10 @@ fn uuid_re() -> &'static Regex {
 fn kv_secret_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)((?:password|secret|token|private_key|pre_shared_key)=)([^\s&"']+)"#)
-            .unwrap()
+        Regex::new(
+            r#"(?i)((?:password|secret|token|private_key|pre_shared_key|auth_key)=|bearer\s+)([^\s&"']+)"#,
+        )
+        .unwrap()
     })
 }
 
@@ -3404,42 +3577,34 @@ pub(crate) fn is_explicit_timeout_line(msg: &str) -> bool {
 }
 
 fn is_outbound_failure_line(level: &str, msg: &str) -> bool {
+    if level != "error" && level != "fatal" {
+        return false;
+    }
     let low = msg.to_ascii_lowercase();
     if low.contains("context canceled") || low.contains("operation was canceled") {
         return false;
     }
-    if is_explicit_timeout_line(&low)
+    // Native load-balance total member exhaustion always warrants immediate reaction.
+    if low.contains("load-balance") && low.contains("all ") && low.contains("attempts failed") {
+        return true;
+    }
+    let has_outbound_ctx = low.contains("outbound/")
+        || low.contains("endpoint/")
+        || low.contains("bridge-out-")
+        || low.contains("urltest")
+        || low.contains("load-balance");
+    if !has_outbound_ctx {
+        return false;
+    }
+    is_explicit_timeout_line(&low)
         || low.contains("connection refused")
         || low.contains("network is unreachable")
         || low.contains("no route to host")
         || low.contains("handshake failure")
-        || low.contains("tls: ")
         || low.contains("crypto_error")
-        || low.contains("application error")
         || low.contains("bad record mac")
-        || low.contains("socks")
-            && (low.contains("error") || low.contains("refused") || low.contains("timeout"))
-    {
-        return true;
-    }
-    if (low.contains("dial ")
-        || low.contains("outbound/")
-        || low.contains("endpoint/")
-        || low.contains("bridge-out-")
-        || low.contains("dns: exchange failed"))
-        && (low.contains("connection reset by peer")
-            || low.contains("unexpected eof")
-            || low.contains("broken pipe")
-            || low.contains("closed network connection")
-            || low.contains(" eof")
-            || low.ends_with("eof"))
-    {
-        return true;
-    }
-    (level == "error" || level == "warn")
-        && (low.contains("dial ")
-            || low.contains("timeout")
-            || low.contains("dns: exchange failed"))
+        || (low.contains("socks")
+            && (low.contains("error") || low.contains("refused") || low.contains("timeout")))
 }
 
 struct StartupFile(PathBuf);
@@ -3543,6 +3708,14 @@ fn desired_group_target_tag(
             let auto_tag = group_auto_tag(&g.id);
             if included.contains(&auto_tag) {
                 auto_tag
+            } else {
+                String::new()
+            }
+        }
+        "loadbalance" => {
+            let lb_tag = group_lb_tag(&g.id);
+            if included.contains(&lb_tag) {
+                lb_tag
             } else {
                 String::new()
             }
@@ -4157,17 +4330,18 @@ fn reclaim_dir_ownership_if_needed(dir: &Path, sudo_password: &[u8]) {
         }
         let my_uid = unsafe { libc::geteuid() };
         let my_gid = unsafe { libc::getegid() };
-        let mut needs_chown = false;
-        if let Ok(m) = std::fs::symlink_metadata(dir) {
-            if m.uid() != my_uid {
-                needs_chown = true;
-            }
+        let Ok(root_meta) = std::fs::symlink_metadata(dir) else {
+            return;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return;
         }
+        let mut needs_chown = root_meta.uid() != my_uid;
         if !needs_chown {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
                     if let Ok(m) = std::fs::symlink_metadata(entry.path()) {
-                        if m.uid() != my_uid {
+                        if !m.file_type().is_symlink() && m.uid() != my_uid {
                             needs_chown = true;
                             break;
                         }
@@ -4183,7 +4357,9 @@ fn reclaim_dir_ownership_if_needed(dir: &Path, sudo_password: &[u8]) {
         };
         let owner = format!("{my_uid}:{my_gid}");
         if let Ok(mut child) = std::process::Command::new(&sudo_bin)
-            .args(["-S", "-k", "-p", "", "--", "chown", "-R", &owner, "--"])
+            .args([
+                "-S", "-k", "-p", "", "--", "chown", "-h", "-R", &owner, "--",
+            ])
             .arg(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -4341,6 +4517,7 @@ fn topology_fingerprint(
     input: &ApplyInput,
     include_naive: bool,
     supports_native_load_balance: bool,
+    supports_native_load_balance_v2: bool,
 ) -> String {
     #[derive(Serialize)]
     struct FpGroup<'a> {
@@ -4364,7 +4541,11 @@ fn topology_fingerprint(
         .iter()
         .filter(|g| {
             canonical_group_strategy(&g.strategy) == "loadbalance"
-                && !singbox::group_uses_native_load_balance(g, supports_native_load_balance)
+                && !singbox::group_uses_any_native_load_balance(
+                    g,
+                    supports_native_load_balance,
+                    supports_native_load_balance_v2,
+                )
         })
         .flat_map(|g| g.node_ids.iter().map(String::as_str))
         .collect();
@@ -4376,8 +4557,8 @@ fn topology_fingerprint(
             cp.name.clear();
             cp.user_alias.clear();
             cp.favorite = false;
-            // Only loadbalance member unreachability changes compiled shard membership;
-            // non-LB nodes must not bust topology_hash and force TUN restarts on probe.
+            // Only legacy regex-sharded LB member unreachability changes compiled shard membership;
+            // non-LB and native LB nodes must not bust topology_hash and force TUN restarts on probe.
             cp.latency = if lb_member_ids.contains(n.id.as_str()) && cp.latency < 0 {
                 -1
             } else {
@@ -4399,7 +4580,14 @@ fn topology_fingerprint(
         .iter()
         .map(|g| {
             let strat = canonical_group_strategy(&g.strategy);
-            if g.id == input.active_group_id && strat == "loadbalance" {
+            if g.id == input.active_group_id
+                && strat == "loadbalance"
+                && !singbox::group_uses_any_native_load_balance(
+                    g,
+                    supports_native_load_balance,
+                    supports_native_load_balance_v2,
+                )
+            {
                 active_lb_group_id = g.id.clone();
             }
             FpGroup {
@@ -4459,6 +4647,7 @@ fn topology_fingerprint(
         "android_tun_generation": input.android_tun_generation,
         "include_naive": include_naive,
         "supports_native_load_balance": supports_native_load_balance,
+        "supports_native_load_balance_v2": supports_native_load_balance_v2,
         "tailscale": input.tailscale,
         "tailscale_state_dir": input.tailscale_state_dir,
         "system_tailscale": input.system_tailscale,
@@ -4589,7 +4778,7 @@ mod tests {
             android_tun_generation: 1,
             ..Default::default()
         };
-        let fp_base = topology_fingerprint(&base_input, false, false);
+        let fp_base = topology_fingerprint(&base_input, false, false, false);
 
         // Non-LB node probing timeout must NOT bust topology_fingerprint.
         n1.latency = -1;
@@ -4599,7 +4788,10 @@ mod tests {
             android_tun_generation: 1,
             ..Default::default()
         };
-        assert_eq!(fp_base, topology_fingerprint(&non_lb_input, false, false));
+        assert_eq!(
+            fp_base,
+            topology_fingerprint(&non_lb_input, false, false, false)
+        );
 
         // Legacy domain_hash LB member probing timeout DOES change compiled shard membership.
         n2.latency = -1;
@@ -4609,7 +4801,22 @@ mod tests {
             android_tun_generation: 1,
             ..Default::default()
         };
-        assert_ne!(fp_base, topology_fingerprint(&lb_input, false, false));
+        assert_ne!(
+            fp_base,
+            topology_fingerprint(&lb_input, false, false, false)
+        );
+
+        // With native LB v2 enabled, LB member latency timeout and active_group_id hot-switch
+        // must NOT bust topology_fingerprint.
+        let v2_base = topology_fingerprint(&base_input, false, true, true);
+        let v2_after_timeout = topology_fingerprint(&lb_input, false, true, true);
+        assert_eq!(v2_base, v2_after_timeout);
+        let mut v2_switched = lb_input.clone();
+        v2_switched.active_group_id = "glb".into();
+        assert_eq!(
+            v2_base,
+            topology_fingerprint(&v2_switched, false, true, true)
+        );
 
         // Re-attaching a new Android TUN FD generation DOES force re-apply.
         let tun_gen_input = ApplyInput {
@@ -4619,8 +4826,36 @@ mod tests {
             ..Default::default()
         };
         assert_ne!(
-            topology_fingerprint(&lb_input, false, false),
-            topology_fingerprint(&tun_gen_input, false, false)
+            topology_fingerprint(&lb_input, false, false, false),
+            topology_fingerprint(&tun_gen_input, false, false, false)
         );
+    }
+
+    #[test]
+    fn outbound_failure_line_filters_noise_and_keeps_real_errors() {
+        assert!(!is_outbound_failure_line(
+            "warn",
+            "outbound/vless[node-1]: i/o timeout"
+        ));
+        assert!(!is_outbound_failure_line(
+            "error",
+            "inbound/mixed[mixed-in]: tls: bad certificate"
+        ));
+        assert!(!is_outbound_failure_line(
+            "error",
+            "dns: exchange failed for example.invalid: i/o timeout"
+        ));
+        assert!(!is_outbound_failure_line(
+            "error",
+            "outbound/vless[node-1]: read tcp: connection reset by peer"
+        ));
+        assert!(is_outbound_failure_line(
+            "error",
+            "outbound/vless[node-1]: dial tcp 1.2.3.4:443: i/o timeout"
+        ));
+        assert!(is_outbound_failure_line(
+            "error",
+            "outbound/load-balance[group-g1-lb]: all 3 attempts failed: dial tcp timeout"
+        ));
     }
 }

@@ -33,6 +33,10 @@ pub fn group_auto_tag(id: &str) -> String {
     format!("group-{id}-auto")
 }
 
+pub fn group_lb_tag(id: &str) -> String {
+    format!("group-{id}-lb")
+}
+
 pub fn lb_shard_selector_tag(group_id: &str, idx: usize) -> String {
     format!("lb-shard-{group_id}-{idx}")
 }
@@ -101,6 +105,9 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, String> {
         let val: f64 = num_str
             .parse()
             .map_err(|_| format!("invalid duration {raw:?}"))?;
+        if !val.is_finite() || val < 0.0 {
+            return Err(format!("invalid duration {raw:?}"));
+        }
         let unit_start = i;
         while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
             i += 1;
@@ -115,13 +122,17 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, String> {
             "h" => 3600.0 * 1_000_000_000.0,
             _ => return Err(format!("unknown duration unit {unit:?} in {raw:?}")),
         };
-        total_nanos = total_nanos.saturating_add((val * mult_ns).round() as u128);
+        let prod = val * mult_ns;
+        if !prod.is_finite() || prod > (u64::MAX as f64) * 1_000_000_000.0 {
+            return Err(format!("duration overflow in {raw:?}"));
+        }
+        total_nanos = total_nanos.saturating_add(prod.round() as u128);
         parsed_any = true;
     }
     if !parsed_any {
         return Err(format!("invalid duration {raw:?}"));
     }
-    let secs = (total_nanos / 1_000_000_000) as u64;
+    let secs = (total_nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
     let nanos = (total_nanos % 1_000_000_000) as u32;
     Ok(Duration::new(secs, nanos))
 }

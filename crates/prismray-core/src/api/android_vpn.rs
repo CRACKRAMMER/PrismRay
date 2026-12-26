@@ -524,6 +524,69 @@ pub async fn handle_android_vpn_telemetry(
     }))
 }
 
+fn sanitize_android_socket_path(
+    sock_dir: &Path,
+    raw: &str,
+    default_name: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(sock_dir.join(default_name).to_string_lossy().into_owned());
+    }
+    if trimmed.contains('\0') {
+        return Err("socket path contains null byte".into());
+    }
+    let abs_dir =
+        std::path::absolute(sock_dir).map_err(|e| format!("invalid android socket dir: {e}"))?;
+    let p = Path::new(trimmed);
+    let cand = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        abs_dir.join(p)
+    };
+    let abs_cand =
+        std::path::absolute(&cand).map_err(|e| format!("invalid android socket path: {e}"))?;
+    let mut clean_base = PathBuf::new();
+    for c in abs_dir.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean_base.pop();
+            }
+            other => clean_base.push(other.as_os_str()),
+        }
+    }
+    let mut clean_cand = PathBuf::new();
+    for c in abs_cand.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean_cand.pop();
+            }
+            other => clean_cand.push(other.as_os_str()),
+        }
+    }
+    let Ok(rel) = clean_cand.strip_prefix(&clean_base) else {
+        return Err(format!(
+            "android socket path must stay inside {}",
+            clean_base.display()
+        ));
+    };
+    if rel.as_os_str().is_empty() {
+        return Err("android socket path must name a file".into());
+    }
+    let mut walk = clean_base.clone();
+    for comp in rel.components() {
+        walk.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&walk) {
+            if meta.file_type().is_symlink() {
+                return Err("android socket path must not traverse symlinks".into());
+            }
+        }
+    }
+    Ok(clean_cand.to_string_lossy().into_owned())
+}
+
 pub async fn handle_android_vpn_start(
     State(s): State<Arc<ApiServer>>,
     body: axum::body::Bytes,
@@ -534,12 +597,10 @@ pub async fn handle_android_vpn_start(
         serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))?
     };
     let sock_dir = s.android_socket_dir();
-    if cfg.protect_path.trim().is_empty() {
-        cfg.protect_path = sock_dir.join("protect.sock").to_string_lossy().into_owned();
-    }
-    if cfg.owner_path.trim().is_empty() {
-        cfg.owner_path = sock_dir.join("owner.sock").to_string_lossy().into_owned();
-    }
+    cfg.protect_path = sanitize_android_socket_path(&sock_dir, &cfg.protect_path, "protect.sock")
+        .map_err(ApiError::bad_request)?;
+    cfg.owner_path = sanitize_android_socket_path(&sock_dir, &cfg.owner_path, "owner.sock")
+        .map_err(ApiError::bad_request)?;
 
     let _op = s.op_mu.lock().await;
     // Release any previous native TUN FD before reconciling so sing-box doesn't inherit a closed/stale FD.
@@ -579,9 +640,14 @@ pub async fn handle_android_vpn_start(
     if !hev_available || !runtime_status.app_packages.is_empty() {
         tun_engine = "singbox";
         let path_str = sock_dir.join("tun.sock").to_string_lossy().into_owned();
-        s.ensure_android_tun()
-            .listen(&path_str, runtime_status.mixed_port, ANDROID_TUN_MTU)
-            .map_err(ApiError::internal)?;
+        if let Err(e) =
+            s.ensure_android_tun()
+                .listen(&path_str, runtime_status.mixed_port, ANDROID_TUN_MTU)
+        {
+            s.ensure_android_vpn().stop();
+            s.set_android_socket_paths("", "");
+            return Err(ApiError::internal(e));
+        }
         tun_sock_path = path_str;
     } else {
         s.ensure_android_tun().stop();
