@@ -17,7 +17,7 @@ use crate::orchestrator::{ProbeOptions, ProbeResult};
 use crate::singbox::clashapi::ClashClient;
 use crate::singbox::compiler::group_uses_any_native_load_balance;
 use crate::singbox::outbounds::{
-    group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag, is_internal_lb_tag, node_tag,
+    group_auto_tag, group_lb_tag, group_tag, is_internal_lb_tag, node_tag,
     parse_internal_group_tag, parse_lb_shard_selector_tag, BLOCK_OUTBOUND_TAG,
 };
 use crate::storage::{canonical_group_strategy, Group, NodeProbeMetricUpdate};
@@ -118,14 +118,6 @@ pub fn validate_optional_https_url(target: &str) -> Result<String, String> {
     }
     validate_fetch_target_url_sync(trimmed, false).map_err(|e| e.to_string())?;
     Ok(u.to_string())
-}
-
-pub fn base_node_id_from_tag(tag: &str) -> String {
-    let s = tag.trim().strip_prefix("node-").unwrap_or(tag.trim());
-    match s.find("--via-") {
-        Some(idx) if idx > 0 => s[..idx].to_string(),
-        _ => s.to_string(),
-    }
 }
 
 pub fn compute_probe_timeout_ms(mut connect_timeout_sec: i32, detour_hops: i32) -> i32 {
@@ -563,6 +555,7 @@ impl ApiServer {
     }
 
     fn persist_group_delay_results(&self, delays: &HashMap<String, i32>) -> (String, i32) {
+        let orch = self.ensure_orchestrator();
         let mut best_tag = String::new();
         let mut best_delay = 0i32;
         let mut batch_updates: Vec<NodeProbeMetricUpdate> = Vec::with_capacity(delays.len());
@@ -574,8 +567,8 @@ impl ApiServer {
                 best_delay = d;
                 best_tag = tag.clone();
             }
-            if tag.starts_with("node-") && !tag.contains("--via-") {
-                let nid = base_node_id_from_tag(tag);
+            if tag.starts_with("node-") && !orch.is_scoped_tag(tag) {
+                let nid = orch.base_node_id(tag);
                 if !nid.is_empty() {
                     batch_updates.push(NodeProbeMetricUpdate {
                         id: nid,
@@ -611,7 +604,7 @@ impl ApiServer {
         for nid in &g.node_ids {
             let mut tag = node_tag(nid);
             if !g.detour_id.trim().is_empty() {
-                let scoped = group_scoped_node_tag(nid, &g.id);
+                let scoped = orch.scoped_member_tag(nid, &g.id);
                 if orch.has_loaded_tag(&scoped) {
                     tag = scoped;
                 }
@@ -642,7 +635,7 @@ impl ApiServer {
             let url_c = test_url.to_string();
             join_set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok();
-                let is_relayed_tag = tag.contains("--via-");
+                let is_relayed_tag = tag != node_tag(&nid);
                 match clash_c.probe_delay(&tag, &url_c, timeout_ms).await {
                     Ok(d) if d > 0 => (nid, tag, Some(d), is_relayed_tag),
                     _ => (nid, tag, None, is_relayed_tag),
@@ -709,8 +702,8 @@ impl ApiServer {
         // If the member responds within the configured threshold, return immediately without
         // triggering a full group `PerformUpdateCheck()` storm on healthy nodes.
         if !failed_owned.is_empty() && orch.has_loaded_tag(&failed_owned) {
-            let is_relayed = failed_owned.contains("--via-");
-            let nid = base_node_id_from_tag(&failed_owned);
+            let is_relayed = orch.is_scoped_tag(&failed_owned);
+            let nid = orch.base_node_id(&failed_owned);
             match client
                 .probe_delay(&failed_owned, test_url, evict_timeout_ms)
                 .await
@@ -773,7 +766,7 @@ impl ApiServer {
         for nid in &g.node_ids {
             let mut tag = node_tag(nid);
             if !g.detour_id.trim().is_empty() {
-                let scoped = group_scoped_node_tag(nid, &g.id);
+                let scoped = orch.scoped_member_tag(nid, &g.id);
                 if orch.has_loaded_tag(&scoped) {
                     tag = scoped;
                 }
@@ -811,7 +804,7 @@ impl ApiServer {
             let url_c = test_url.to_string();
             join_set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok();
-                let is_relayed_tag = tag.contains("--via-");
+                let is_relayed_tag = tag != node_tag(&nid);
                 match clash_c.probe_delay(&tag, &url_c, timeout_ms).await {
                     Ok(d) if d > 0 => (nid, tag, Some(d), is_relayed_tag),
                     _ => (nid, tag, None, is_relayed_tag),
@@ -1056,40 +1049,6 @@ impl ApiServer {
         }
     }
 
-    pub async fn refresh_affected_native_lb_groups(
-        &self,
-        results: &HashMap<String, ProbeResult>,
-        timeout_ms: i32,
-    ) {
-        if results.is_empty() {
-            return;
-        }
-        let has_real_probe = results.values().any(|r| r.mode != "ping");
-        if !has_real_probe {
-            return;
-        }
-        let orch = self.ensure_orchestrator();
-        if !orch.status().running {
-            return;
-        }
-        let Ok(groups) = self.store.list_groups() else {
-            return;
-        };
-        let dur = Duration::from_millis((timeout_ms.max(2000) + 3500) as u64);
-        for g in groups {
-            if canonical_group_strategy(&g.strategy) != "loadbalance" {
-                continue;
-            }
-            if !g.node_ids.iter().any(|nid| results.contains_key(nid)) {
-                continue;
-            }
-            let lb_tag = group_lb_tag(&g.id);
-            if orch.has_loaded_tag(&lb_tag) {
-                let _ = orch.refresh_native_lb(Some(&lb_tag), dur).await;
-            }
-        }
-    }
-
     pub async fn maybe_recover_outage_from_manual_probe(
         self: &Arc<Self>,
         results: &HashMap<String, ProbeResult>,
@@ -1116,8 +1075,9 @@ impl ApiServer {
             return;
         }
 
-        let is_real_probe_ok =
-            |res: &ProbeResult| res.mode != "ping" && res.error.is_empty() && res.latency_ms > 0;
+        let is_real_probe_ok = |res: &ProbeResult| {
+            !res.superseded && res.mode != "ping" && res.error.is_empty() && res.latency_ms > 0
+        };
 
         let mut healthy_active = false;
         let mut healthy_node_id = String::new();
@@ -1162,7 +1122,7 @@ impl ApiServer {
                     }
                     let mut next_tag = node_tag(&healthy_node_id);
                     if !ag.detour_id.trim().is_empty() {
-                        let scoped = group_scoped_node_tag(&healthy_node_id, &ag.id);
+                        let scoped = orch.scoped_member_tag(&healthy_node_id, &ag.id);
                         if orch.has_loaded_tag(&scoped) {
                             next_tag = scoped;
                         }
@@ -1820,7 +1780,7 @@ impl ApiServer {
         let orch = self.ensure_orchestrator();
         let mut tag = node_tag(&node.id);
         if !g.detour_id.trim().is_empty() {
-            let scoped = group_scoped_node_tag(&node.id, &g.id);
+            let scoped = orch.scoped_member_tag(&node.id, &g.id);
             if orch.has_loaded_tag(&scoped) {
                 tag = scoped;
             }
@@ -1831,7 +1791,7 @@ impl ApiServer {
             let all_groups = self.store.list_groups().unwrap_or_default();
             let hops = detour_chain_hops_for_node(&node.id, &g.id, &all_nodes, &all_groups);
             let timeout_ms = compute_probe_timeout_ms(hs.connect_timeout_seconds, hops);
-            let is_relayed_tag = tag.contains("--via-");
+            let is_relayed_tag = orch.is_scoped_tag(&tag);
             match orch.probe_proxy_delay(&tag, test_url, timeout_ms).await {
                 Ok(d) if d > 0 => {
                     if !is_relayed_tag {
@@ -2046,16 +2006,18 @@ impl ApiServer {
                                             .await
                                         {
                                             Ok(d) if d > 0 => {
-                                                let nid = base_node_id_from_tag(&live_tag);
-                                                if !live_tag.contains("--via-") && !nid.is_empty() {
+                                                let nid = orch.base_node_id(&live_tag);
+                                                if !orch.is_scoped_tag(&live_tag) && !nid.is_empty()
+                                                {
                                                     let _ = self.store.update_latency(&nid, d);
                                                 }
                                                 trigger != "unavailable_only"
                                                     && (d as i64) >= high_lat_ms
                                             }
                                             _ => {
-                                                let nid = base_node_id_from_tag(&live_tag);
-                                                if !live_tag.contains("--via-") && !nid.is_empty() {
+                                                let nid = orch.base_node_id(&live_tag);
+                                                if !orch.is_scoped_tag(&live_tag) && !nid.is_empty()
+                                                {
                                                     let _ = self.store.update_latency(&nid, -1);
                                                 }
                                                 true
@@ -2329,13 +2291,9 @@ impl ApiServer {
         // Fast path 1: direct urltest/load-balance/group failure (`prismray-auto-<id>`,
         // `prismray-lb-<id>`, or `group-<id>`). Prefix namespaces are disjoint so user IDs
         // ending in `-lb` or `-auto` are never misparsed.
-        let parsed_group_id = parse_internal_group_tag(&raw_tag)
-            .map(|gid| gid.split("--via-").next().unwrap_or(gid))
-            .or_else(|| {
-                raw_tag
-                    .strip_prefix("group-")
-                    .map(|rest| rest.split("--via-").next().unwrap_or(rest))
-            });
+        let original_tag = orch.original_tag(&raw_tag);
+        let parsed_group_id =
+            parse_internal_group_tag(&original_tag).or_else(|| original_tag.strip_prefix("group-"));
         if let Some(group_id) = parsed_group_id {
             let all_nodes = self.store.list_nodes();
             let all_groups = self.store.list_groups().unwrap_or_default();
@@ -2471,7 +2429,7 @@ impl ApiServer {
             return;
         }
 
-        let node_id = base_node_id_from_tag(&raw_tag);
+        let node_id = orch.base_node_id(&raw_tag);
         if node_id.is_empty() {
             return;
         }
@@ -2659,7 +2617,7 @@ impl ApiServer {
 
         let mut unreachable = true;
         let mut measured_ms = 0i64;
-        let is_relayed_raw_tag = raw_tag.contains("--via-");
+        let is_relayed_raw_tag = orch.is_scoped_tag(&raw_tag);
         if orch.has_loaded_tag(&raw_tag) {
             if let Ok(d) = orch
                 .probe_proxy_delay(&raw_tag, &test_url, node_timeout_ms)
@@ -3198,6 +3156,7 @@ mod r6_state_consistency_tests {
         let manual_results = HashMap::from([(
             "n1".into(),
             ProbeResult {
+                superseded: false,
                 node_id: "n1".into(),
                 latency_ms: 22,
                 ping_ms: 0,

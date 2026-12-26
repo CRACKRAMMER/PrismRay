@@ -684,6 +684,92 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
         finally:
             origin.close()
 
+    def test_single_probe_updates_shared_live_pools_without_fanout(self) -> None:
+        with PrismRayStack(with_pki=True) as stack:
+            stack.configure_e2e_defaults(connect_timeout_seconds=2)
+            direct = MockProxyNode("alpha--via-city", pki=stack.pki, host_map={}, mode="reset")
+            other = MockProxyNode("alpha", pki=stack.pki, host_map={})
+            try:
+                for node in (direct, other):
+                    status, body = stack.api("POST", "/nodes", node.as_prismray_node())
+                    self.assertEqual(status, 200, body)
+                groups = ("team", "team--via-city", "backup")
+                for gid in groups:
+                    status, body = stack.api("POST", "/groups", {
+                        "id": gid, "name": gid, "strategy": "loadbalance",
+                        "load_balance_mode": "round_robin", "interval": "10m",
+                        "node_ids": [direct.node_id, other.node_id],
+                    })
+                    self.assertEqual(status, 200, body)
+                stack.start_group(groups[1])
+
+                def all_pools_match(failed: bool) -> bool:
+                    pools = stack.api("GET", "/process/status")[1].get("live_lb_pools") or {}
+                    active = {other.node_id} if failed else {direct.node_id, other.node_id}
+                    missing = {direct.node_id} if failed else set()
+                    return all(
+                        gid in pools and set(pools[gid]["active"]) == active
+                        and set(pools[gid]["failed"]) == missing for gid in groups
+                    )
+
+                self.assertTrue(wait_until(lambda: all_pools_match(True)))
+                for node in (direct, other):
+                    node.reset_stats()
+                direct.set_mode("healthy")
+                status, body = stack.api("POST", f"/nodes/{direct.node_id}/probe", {"mode": "urltest"})
+                self.assertEqual(status, 200, body)
+                self.assertTrue(wait_until(lambda: all_pools_match(False), timeout=4))
+                self.assertEqual(other.snapshot_stats()["probe_connects"], 0)
+                self.assertEqual(direct.snapshot_stats()["probe_connects"], 1)
+            finally:
+                direct.close()
+                other.close()
+
+    def test_older_batch_cannot_overwrite_a_newer_single_probe(self) -> None:
+        with PrismRayStack(with_pki=True) as stack:
+            stack.configure_e2e_defaults(connect_timeout_seconds=2)
+            a = MockProxyNode("overlap-a", pki=stack.pki, host_map={})
+            b = MockProxyNode("overlap-b", pki=stack.pki, host_map={})
+            try:
+                ids = [a.node_id, b.node_id]
+                for node in (a, b):
+                    status, body = stack.api("POST", "/nodes", node.as_prismray_node())
+                    self.assertEqual(status, 200, body)
+                status, body = stack.api("POST", "/groups", {
+                    "id": "overlap", "name": "Overlap", "strategy": "loadbalance",
+                    "load_balance_mode": "round_robin", "interval": "10m", "node_ids": ids,
+                })
+                self.assertEqual(status, 200, body)
+                stack.start_group("overlap")
+                self.assertTrue(wait_until(
+                    lambda: all(n.snapshot_stats()["probe_completed"] > 0 for n in (a, b))
+                ))
+                a.reset_stats()
+                a.set_mode("reset")
+                b.set_mode("healthy", delay_ms=1300)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    older = executor.submit(stack.api, "POST", "/nodes/probe", {
+                        "mode": "urltest", "node_ids": ids,
+                    })
+                    self.assertTrue(wait_until(lambda: a.snapshot_stats()["total_connects"] > 0))
+                    a.set_mode("healthy")
+                    code, latest = stack.api("POST", f"/nodes/{a.node_id}/probe", {"mode": "urltest"})
+                    self.assertEqual(code, 200, latest)
+                    self.assertFalse(older.done(), "expected the older batch to still be running")
+                    code, batch = older.result(timeout=12)
+                    self.assertEqual(code, 200, batch)
+                    self.assertLess(batch["by_id"][a.node_id]["latency_ms"], 0)
+                saved = {n["id"]: n["latency"] for n in stack.api("GET", "/nodes")[1]}
+                self.assertEqual(saved[a.node_id], latest["latency_ms"])
+                self.assertEqual(saved[b.node_id], batch["by_id"][b.node_id]["latency_ms"])
+                self.assertGreater(saved[b.node_id], 0)
+                pool = stack.api("GET", "/process/status")[1]["live_lb_pools"]["overlap"]
+                self.assertEqual(set(pool["active"]), set(ids))
+                self.assertEqual(pool["failed"], [])
+            finally:
+                a.close()
+                b.close()
+
     def test_r1_conflicting_group_ids_and_r2_manual_probe_recovers_without_restart(self) -> None:
         origin = RangeDownloadServer("r1-r2-origin", payload_size=4096)
         try:

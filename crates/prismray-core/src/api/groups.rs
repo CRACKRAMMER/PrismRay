@@ -15,7 +15,7 @@ use crate::config::models::Node;
 use crate::orchestrator::ProbeResult;
 use crate::singbox::compiler::{effective_load_balance_shards, group_uses_any_native_load_balance};
 use crate::singbox::outbounds::{
-    group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag, node_tag, validate_all_detours,
+    group_auto_tag, group_lb_tag, group_tag, node_tag, validate_all_detours,
     validate_group_interval,
 };
 use crate::storage::{
@@ -378,7 +378,7 @@ impl ApiServer {
                 if canonical_group_strategy(&target.strategy) == "loadbalance" {
                     orch.live_lb_shard_targets(&target.id)
                         .iter()
-                        .map(|t| super::recovery::base_node_id_from_tag(t))
+                        .map(|t| orch.base_node_id(t))
                         .collect()
                 } else {
                     Vec::new()
@@ -406,7 +406,7 @@ impl ApiServer {
                     let probe_tag = if n.requires_xray() {
                         node_tag(&n.id)
                     } else {
-                        group_scoped_node_tag(&n.id, &target.id)
+                        orch.scoped_member_tag(&n.id, &target.id)
                     };
                     if !orch.has_loaded_tag(&probe_tag) {
                         fallback_nodes.push(n.clone());
@@ -699,8 +699,8 @@ impl ApiServer {
                         if !target.detour_id.trim().is_empty() {
                             if let Some(n) = node_by_id.get(&target.selected_node_id) {
                                 if !n.requires_xray() {
-                                    member_tag =
-                                        group_scoped_node_tag(&target.selected_node_id, &target.id);
+                                    member_tag = orch
+                                        .scoped_member_tag(&target.selected_node_id, &target.id);
                                 }
                             }
                         }
@@ -1046,7 +1046,7 @@ pub async fn handle_group_select(
     if orch.status().running {
         let mut member_tag = node_tag(&node_id);
         if !found_group.detour_id.trim().is_empty() && !sel_node.requires_xray() {
-            member_tag = group_scoped_node_tag(&node_id, group_id);
+            member_tag = orch.scoped_member_tag(&node_id, group_id);
         }
         let rs = s.runtime_state();
         if orch

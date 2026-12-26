@@ -506,8 +506,9 @@ impl AuthManager {
         {
             let want_auto = next.auto_start_proxy_when_locked;
             let ap_path = self.appliance_key_path.as_ref().unwrap();
-            let currently_enabled = prev_appliance_flag || ap_path.is_file();
-            if want_auto != currently_enabled {
+            let prev_bytes = snapshot_appliance_key(ap_path).map_err(AuthPolicyError::Internal)?;
+            next_appliance_flag = want_auto;
+            if want_auto != prev_bytes.is_some() {
                 if want_auto {
                     let dk = self
                         .verify_and_unwrap(current_password, client_ip)
@@ -515,9 +516,7 @@ impl AuthManager {
                     write_appliance_key_file(ap_path, &dk[..])
                         .map_err(AuthPolicyError::Internal)?;
                     rollback = RollbackAction::RemoveApplianceFile(ap_path.clone());
-                    next_appliance_flag = true;
                 } else {
-                    let prev_bytes = std::fs::read(ap_path).ok().map(Zeroizing::new);
                     if let Err(e) = std::fs::remove_file(ap_path) {
                         if e.kind() != std::io::ErrorKind::NotFound {
                             return Err(AuthPolicyError::Internal(e.to_string()));
@@ -526,17 +525,23 @@ impl AuthManager {
                     if let Some(bytes) = prev_bytes {
                         rollback = RollbackAction::RestoreApplianceFile(ap_path.clone(), bytes);
                     }
-                    next_appliance_flag = false;
                 }
             }
-        } else if (self.mode == MODE_DESKTOP || self.mode == MODE_ANDROID) && password_locked {
+        } else if (self.mode == MODE_DESKTOP || self.mode == MODE_ANDROID)
+            && password_locked
+            && patch.auto_start_proxy_when_locked.is_some()
+        {
             if let Some(ref kr) = self.keyring {
                 let auto_kr = kr.derive("autostart");
+                // A read error is not evidence of an empty slot. Preserve the old
+                // key until we know how to roll back a failed settings write.
+                let prev_auto = auto_kr.load().map_err(|e| {
+                    AuthPolicyError::Internal(format!("read autostart keyring slot: {e}"))
+                })?;
                 if next.auto_start_proxy_when_locked {
                     let dk = data_key_opt.as_ref().ok_or_else(|| {
                         AuthPolicyError::BadRequest("configuration is locked".into())
                     })?;
-                    let prev_auto = auto_kr.load().ok().flatten();
                     auto_kr.save(&dk[..]).map_err(|e| {
                         AuthPolicyError::Internal(format!("save autostart keyring slot: {e}"))
                     })?;
@@ -545,7 +550,6 @@ impl AuthManager {
                         None => RollbackAction::DeleteAutostartKeyring,
                     };
                 } else {
-                    let prev_auto = auto_kr.load().ok().flatten();
                     auto_kr.delete().map_err(|e| {
                         AuthPolicyError::Internal(format!("delete autostart keyring slot: {e}"))
                     })?;
@@ -623,7 +627,7 @@ impl AuthManager {
         next_policy.normalize();
 
         if !enabled {
-            let prev_bytes = std::fs::read(key_path).ok().map(Zeroizing::new);
+            let prev_bytes = snapshot_appliance_key(key_path)?;
             if let Err(e) = std::fs::remove_file(key_path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     return Err(e.to_string());
@@ -642,7 +646,7 @@ impl AuthManager {
         }
 
         let data_key = self.verify_and_unwrap(current_password, client_ip)?;
-        let prev_bytes = std::fs::read(key_path).ok().map(Zeroizing::new);
+        let prev_bytes = snapshot_appliance_key(key_path)?;
         write_appliance_key_file(key_path, &data_key[..])?;
         if let Err(e) = self.store.put_setting(SESSION_POLICY_KEY, &next_policy) {
             if let Some(bytes) = prev_bytes {
@@ -1630,6 +1634,17 @@ fn read_appliance_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
     Err("invalid appliance key length".into())
 }
 
+fn snapshot_appliance_key(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => std::fs::read(path)
+            .map(|bytes| Some(Zeroizing::new(bytes)))
+            .map_err(|e| e.to_string()),
+        Ok(_) => Err("appliance key file must be a regular non-symlink file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn write_appliance_key_file(path: &Path, key: &[u8]) -> Result<(), String> {
     let encoded = format!("{}\n", general_purpose::STANDARD_NO_PAD.encode(key));
     fileutil::write_private(path, encoded.as_bytes()).map_err(|e| e.to_string())
@@ -1644,6 +1659,7 @@ mod r5_concurrency_tests {
 
     #[derive(Debug, Default)]
     struct MockKeyring {
+        fail_load: AtomicBool,
         slots: Mutex<HashMap<(String, String), Vec<u8>>>,
         fail_save_for: Mutex<Option<String>>,
         fail_delete_for: Mutex<Option<String>>,
@@ -1681,6 +1697,11 @@ mod r5_concurrency_tests {
             service: &str,
             account: &str,
         ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
+            if account == "default-autostart" && self.fail_load.load(Ordering::SeqCst) {
+                return Err(KeyringError::OsKeyring(
+                    "temporary test read failure".into(),
+                ));
+            }
             Ok(self
                 .slots
                 .lock()
@@ -1979,6 +2000,22 @@ mod r5_concurrency_tests {
         assert!(!ap_key.exists());
         assert!(!auth.session_policy().auto_start_proxy_when_locked);
 
+        // A directory at the key path is not an enabled, usable key.
+        std::fs::create_dir(&ap_key).unwrap();
+        assert!(auth
+            .update_session_policy(
+                SessionPolicyPatch {
+                    auto_start_proxy_when_locked: Some(true),
+                    ..Default::default()
+                },
+                "StrongPass!123",
+                "127.0.0.1"
+            )
+            .is_err());
+        assert!(!auth.session_policy().auto_start_proxy_when_locked);
+        assert!(!auth.appliance_auto_unlock_enabled());
+        std::fs::remove_dir(&ap_key).unwrap();
+
         // Re-enable with correct password writes .appliance.key and persists true.
         auth.update_session_policy(
             SessionPolicyPatch {
@@ -2032,5 +2069,53 @@ mod r5_concurrency_tests {
             store.unlocked(),
             "SQLite Store must remain unlocked when passwordless mode is active"
         );
+    }
+
+    #[test]
+    fn appliance_snapshot_distinguishes_missing_from_unreadable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("slot");
+        assert!(snapshot_appliance_key(&path).unwrap().is_none());
+        std::fs::create_dir(&path).unwrap();
+        assert!(snapshot_appliance_key(&path).is_err());
+    }
+
+    #[test]
+    fn policy_rollback_preserves_previous_autostart() {
+        for read_failure in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = dir.path().join("review_tmp.db");
+            let mock = Arc::new(MockKeyring::default());
+            let (store, auth) = new_desktop_auth(&db, Arc::clone(&mock));
+            auth.enable_password_lock("Only-For-Temporary-Test-1!")
+                .unwrap();
+            let set_auto = |value| SessionPolicyPatch {
+                auto_start_proxy_when_locked: Some(value),
+                ..Default::default()
+            };
+            auth.update_session_policy(set_auto(true), "", "127.0.0.1")
+                .unwrap();
+            assert!(mock.has_slot("default-autostart"));
+            let sql = rusqlite::Connection::open(&db).unwrap();
+            sql.execute_batch("CREATE TRIGGER review_refuse BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;").unwrap();
+            mock.fail_load.store(read_failure, Ordering::SeqCst);
+            assert!(auth
+                .update_session_policy(set_auto(false), "", "127.0.0.1")
+                .is_err());
+            mock.fail_load.store(false, Ordering::SeqCst);
+            let memory = auth.session_policy().auto_start_proxy_when_locked;
+            sql.execute_batch("DROP TRIGGER review_refuse;").unwrap();
+            drop(sql);
+            drop(auth);
+            drop(store);
+            let (_, after) = new_desktop_auth(&db, Arc::clone(&mock));
+            let reloaded = after.session_policy().auto_start_proxy_when_locked;
+            let slot = mock.has_slot("default-autostart");
+            let ready = after.status().1;
+            assert!(
+                memory && reloaded && slot && ready,
+                "unsuccessful setting change did not preserve previous autostart state"
+            );
+        }
     }
 }

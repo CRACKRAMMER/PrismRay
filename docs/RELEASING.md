@@ -1,4 +1,4 @@
-# 使用 GitHub Actions 构建 Release (v2.1.0)
+# 使用 GitHub Actions 构建 Release (v2.1.1)
 
 工作流：
 - `.github/workflows/build.yml`（`Build desktop packages and draft release`）：跨平台原生安装包与草稿 Release
@@ -24,7 +24,7 @@
   - 仅在 GitHub Release **正式发布（`published`）** 或手动 `workflow_dispatch` 时运行，确保 Cask 下载地址不会指向尚未公开的草稿 Release
   - 配置仓库 Secret `HOMEBREW_TAP_TOKEN`（对 `CRACKRAMMER/homebrew-tap` 具备 `Contents: Read and write` 的 Fine-grained PAT）时，自动下载 Release 的 `SHA256SUMS.txt`，识别带版本号的 `prismray-v<VERSION>-macos-arm64-{full,lite}.dmg`（兼容旧版无版本号文件名），调用 `scripts/update_homebrew_cask.py` 更新 `Casks/prismray.rb`（Full）与 `Casks/prismray-lite.rb`（Lite）并推送至 `CRACKRAMMER/homebrew-tap`（可通过变量 `HOMEBREW_TAP_REPO` 覆盖目标仓库）
   - 未配置 `HOMEBREW_TAP_TOKEN` 时跳过，不阻断社区 Fork 构建
-- **推送 `v*` 标签（例如 `v2.1.0`）**：校验 tag 与所有清单版本严格一致，全部任务通过后自动创建或更新 **draft + prerelease**，附带所有平台带版本号的独立安装包与 `SHA256SUMS.txt`（绝不覆盖已公开发布的 Release）。
+- **推送 `v*` 标签（例如 `v2.1.1`）**：校验 tag 与所有清单版本严格一致，全部任务通过后自动创建或更新 **draft + prerelease**，附带所有平台带版本号的独立安装包与 `SHA256SUMS.txt`（绝不覆盖已公开发布的 Release）。
 
 ## 版本一致性要求
 
@@ -40,7 +40,7 @@
 两份 Cargo 锁文件都包含本地 `prismray-core`。根锁文件另含 `prismray-server`，Tauri 锁文件另含 `prismray`。预检会逐项核对这四个条目。仅执行预检可在仓库根目录运行以下命令，示例采用当前已发布版本。
 
 ```sh
-GITHUB_REF_NAME=v2.1.0 GITHUB_SHA=$(git rev-parse HEAD) RELEASE_VALIDATE_ONLY=1 python3 scripts/release.py
+GITHUB_REF_NAME=v2.1.1 GITHUB_SHA=$(git rev-parse HEAD) RELEASE_VALIDATE_ONLY=1 python3 scripts/release.py
 ```
 
 生成草稿后先下载待测文件和对应清单。桌面端、无桌面端和 Android 共 15 个安装包使用 `SHA256SUMS.txt`。两个 Arch 软件包使用 `ARCH-SHA256SUMS.txt`。在同一目录运行对应命令，确认每个待测文件均显示 `OK`。随后在目标真机上测试，再从 GitHub Releases 页面发布。

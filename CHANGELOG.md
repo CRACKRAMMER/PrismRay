@@ -6,6 +6,14 @@ All notable changes to PrismRay are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-27
+
+- Load balancing now reports active, reserve, cooling and failed nodes from the running core. TCP and UDP rotate independently and fill vacant slots from their own reserves. Domain hashing uses the public suffix list to keep related domains together.
+- A single live node latency test updates matching pools without retesting every member of every group. The result applies only to the same outbound and probe URL. Manual group checks still refresh the full group.
+- Load balancing groups can act as upstream detours. Automatic switching preserves existing connections, and chained connections get more time to complete the TLS handshake.
+- Fixed group and node ID collisions during upgrades, selection and status updates, including IDs containing `--via-`. The controller confirms mode and selector changes before reporting them.
+- Fixed rollback of session settings when the keyring or settings store is unavailable. Subscription refresh controls also reflect the current request state.
+
 ## [2.1.0] - 2026-12-26
 
 - **Native load balancing v2 (`round_robin` / `random` / `domain_hash`) with unified dynamic Top-N pools**: Registered a custom `load-balance` outbound in the unified `sing-box` wrapper (`backend/singbox-android`, advertised via `Features: load-balance,load-balance-v2`) supporting per-connection `round_robin` (default), `random`, and native eTLD+1 Rendezvous (HRW) `domain_hash` scheduling. Added unified `max_nodes` active-node limits across all three modes (`0` or blank = all healthy nodes; `1..=256` = dynamic Top-N lowest-latency healthy pool with startup probing, `tolerance` hysteresis, and immediate reserve-pool backfill on passive cooldown without restarting the core), built-in DNS and affinity-domain fast paths, SOCKS5 remote-rejection (`code=2`/`code=5`) exemption from proxy cooldown, and outer thin `selector` wrapping so custom rules and listeners targeting a load-balance group also obey Kill Switch and `direct_fallback`. Added a two-level routing mode dropdown with factual scenario descriptions and unified active-node-count input in the UI, with automatic fallback for older cores without `load-balance-v2`.

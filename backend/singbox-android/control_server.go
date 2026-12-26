@@ -203,6 +203,7 @@ func (c *coreControlServer) handler() http.Handler {
 	mux.HandleFunc("DELETE /tailscale/taildrop/file/{name}", c.handleTaildropFile)
 	mux.HandleFunc("GET /load-balance/status", c.handleLoadBalanceStatus)
 	mux.HandleFunc("POST /load-balance/refresh", c.handleLoadBalanceRefresh)
+	mux.HandleFunc("POST /load-balance/observations", c.handleLoadBalanceObservations)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !c.authorized(r) {
@@ -611,4 +612,21 @@ func (c *coreControlServer) handleLoadBalanceRefresh(w http.ResponseWriter, r *h
 	writeCtrlJSON(w, http.StatusOK, map[string]any{
 		"groups": groups,
 	})
+}
+
+func (c *coreControlServer) handleLoadBalanceObservations(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL      string           `json:"url"`
+		Delays   map[string]int64 `json:"delays"`
+		Sequence uint64           `json:"sequence"`
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil || json.Unmarshal(raw, &req) != nil || req.URL == "" || req.Sequence == 0 || len(req.Delays) == 0 {
+		http.Error(w, "invalid load-balance observations", http.StatusBadRequest)
+		return
+	}
+	for _, lb := range c.findLoadBalanceOutbounds("") {
+		lb.applyObservations(req.Sequence, req.URL, req.Delays)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -453,9 +453,9 @@ pub async fn handle_android_vpn_telemetry(
             let leaf_tag = orch
                 .resolve_live_group_selection(&format!("group-{active_group_id}"))
                 .await;
-            if let Some(rest) = leaf_tag.strip_prefix("node-") {
-                let leaf_id = rest.split("--via-").next().unwrap_or(rest);
-                if let Some(n) = s.store.get_node(leaf_id) {
+            if leaf_tag.starts_with("node-") {
+                let leaf_id = orch.base_node_id(&leaf_tag);
+                if let Some(n) = s.store.get_node(&leaf_id) {
                     resolved_name = n.display_name().trim().to_string();
                 }
             }

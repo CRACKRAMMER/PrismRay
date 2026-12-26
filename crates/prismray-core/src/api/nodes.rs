@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -32,6 +33,41 @@ fn matches_node_search(values: &[&str], query: &str) -> bool {
     values
         .iter()
         .any(|v| v.to_ascii_lowercase().contains(query))
+}
+
+// A slow batch must not overwrite a newer, overlapping URL test. Keep
+// registrations only for outstanding nodes, including on task cancellation.
+struct ProbeBatch<'a> {
+    latest: &'a Mutex<HashMap<String, u64>>,
+    targets: &'a [Node],
+    sequence: u64,
+}
+
+impl<'a> ProbeBatch<'a> {
+    fn begin(server: &'a ApiServer, targets: &'a [Node]) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut latest = server.probe_batches.lock().unwrap();
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        for node in targets {
+            latest.insert(node.id.clone(), sequence);
+        }
+        Self {
+            latest: &server.probe_batches,
+            targets,
+            sequence,
+        }
+    }
+}
+
+impl Drop for ProbeBatch<'_> {
+    fn drop(&mut self) {
+        let mut latest = self.latest.lock().unwrap();
+        for node in self.targets {
+            if latest.get(&node.id) == Some(&self.sequence) {
+                latest.remove(&node.id);
+            }
+        }
+    }
 }
 
 pub struct ProbeEnvOptions {
@@ -125,12 +161,15 @@ impl ApiServer {
         group_detour_id: &str,
     ) -> (Vec<ProbeResult>, HashMap<String, ProbeResult>) {
         let norm_mode = normalize_probe_mode(mode);
+        let batch = (norm_mode == "urltest" && group_detour_id.is_empty())
+            .then(|| ProbeBatch::begin(self, targets));
         let all_nodes = self.store.list_nodes();
         let all_groups = self.store.list_groups().unwrap_or_default();
         let env = self.probe_env_options();
-        let raw_results = self
+        let mut raw_results = self
             .ensure_orchestrator()
-            .probe_nodes_with_options(
+            .probe_nodes_for_batch(
+                batch.as_ref().map(|b| b.sequence),
                 targets,
                 ProbeOptions {
                     mode: norm_mode.to_string(),
@@ -226,7 +265,20 @@ impl ApiServer {
             });
             ordered.push(res);
         }
-        if !batch_updates.is_empty() {
+        if let Some(ref batch) = batch {
+            // Serialize the version check with the DB write, never with network I/O.
+            let latest = batch.latest.lock().unwrap();
+            batch_updates.retain(|update| {
+                let current = latest.get(&update.id) == Some(&batch.sequence);
+                if !current {
+                    if let Some(result) = raw_results.get_mut(&update.id) {
+                        result.superseded = true;
+                    }
+                }
+                current
+            });
+            let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
+        } else {
             let _ = self.store.update_nodes_probe_metrics_batch(&batch_updates);
         }
         (ordered, raw_results)
@@ -936,8 +988,6 @@ pub async fn handle_node_health(
     let Some(res) = ordered.into_iter().next() else {
         return Err(ApiError::bad_gateway("probe produced no result"));
     };
-    s.refresh_affected_native_lb_groups(&raw_results, timeout_ms)
-        .await;
     s.maybe_recover_outage_from_manual_probe(&raw_results).await;
     if !res.error.is_empty() && mode == "urltest" {
         return Err(ApiError::bad_gateway(res.error));
@@ -1049,8 +1099,6 @@ pub async fn handle_probe_nodes(
 
     let (ordered, raw_results) = s
         .probe_nodes_and_persist(&targets, norm_mode, &clean_url, &down_url, &up_url, timeout)
-        .await;
-    s.refresh_affected_native_lb_groups(&raw_results, timeout.as_millis().min(15_000) as i32)
         .await;
     s.maybe_recover_outage_from_manual_probe(&raw_results).await;
     Ok(Json(json!({

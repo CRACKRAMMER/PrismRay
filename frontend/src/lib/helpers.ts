@@ -186,6 +186,36 @@ export interface ResolvedConnectionRoute {
   engine: "sing-box" | "xray" | "direct" | "block";
 }
 
+// Prefer a stored ID, then the actual group in the chain. The compiler
+// adds a short hash (and sometimes a numeric suffix) to avoid tag collisions.
+function connectionBaseId(
+  raw: string,
+  items: readonly { id?: string }[],
+  index?: ReadonlyMap<string, unknown>,
+  scope?: string,
+): string {
+  const first = raw.indexOf("--via-");
+  if (first < 0) return raw;
+  const known = (id: string) => index ? index.has(id) : items.some((item) => item.id === id);
+  if (known(raw)) return raw;
+  if (scope) {
+    const suffix = "--via-" + scope;
+    const start = raw.lastIndexOf(suffix);
+    if (start > 0) {
+      const tail = raw.slice(start + suffix.length);
+      if (!tail || /^-[0-9a-f]{8}(-[0-9]+)?$/.test(tail)) {
+        const id = raw.slice(0, start);
+        if (known(id)) return id;
+      }
+    }
+  }
+  for (let end = raw.lastIndexOf("--via-"); end > 0; end = raw.lastIndexOf("--via-", end - 1)) {
+    const id = raw.slice(0, end);
+    if (known(id)) return id;
+  }
+  return raw.slice(0, first) || raw;
+}
+
 export function resolveConnectionRoute(
   chains: string[] | undefined,
   nodes: NodeLike[],
@@ -202,18 +232,18 @@ export function resolveConnectionRoute(
   const extractInternalGroupId = (tag: string): string => {
     if (tag.startsWith("prismray-lb-")) {
       const rest = tag.slice("prismray-lb-".length);
-      return rest.split("--via-")[0] || rest;
+      return connectionBaseId(rest, groups, groupMap);
     }
     if (tag.startsWith("prismray-auto-")) {
       const rest = tag.slice("prismray-auto-".length);
-      return rest.split("--via-")[0] || rest;
+      return connectionBaseId(rest, groups, groupMap);
     }
     if (tag.startsWith("prismray-shard-")) {
       const rest = tag.slice("prismray-shard-".length);
       const sep = rest.indexOf("-");
       if (sep > 0 && /^\d+$/.test(rest.slice(0, sep))) {
         const gid = rest.slice(sep + 1);
-        return gid.split("--via-")[0] || gid;
+        return connectionBaseId(gid, groups, groupMap);
       }
     }
     return "";
@@ -225,11 +255,10 @@ export function resolveConnectionRoute(
     const isInternal = t.startsWith("prismray-");
     if (!rawLeaf && !isInternal) rawLeaf = t;
     if (!nodeId && t.startsWith("node-")) {
-      const stripped = t.slice(5);
-      nodeId = stripped.split("--via-")[0] || stripped;
+      nodeId = t.slice(5);
     } else if (!groupId && t.startsWith("group-")) {
       const stripped = t.slice(6);
-      groupId = stripped.split("--via-")[0] || stripped;
+      groupId = connectionBaseId(stripped, groups, groupMap);
     } else if (!internalGroupId && isInternal) {
       internalGroupId = extractInternalGroupId(t);
     }
@@ -238,6 +267,7 @@ export function resolveConnectionRoute(
     groupId = internalGroupId;
   }
 
+  if (nodeId) nodeId = connectionBaseId(nodeId, nodes, nodeMap, groupId);
   const groupObj = groupId ? (groupMap ? groupMap.get(groupId) : groups.find((g) => g.id === groupId)) : undefined;
   const groupName = groupObj?.name || (groupId ? groupId : "");
 

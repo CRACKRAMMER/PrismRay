@@ -77,6 +77,8 @@ type lbMember struct {
 	probeFailed    atomic.Bool
 	unhealthyUntil atomic.Int64
 	failStreak     atomic.Int32
+	manualSequence uint64
+	lastManual     time.Time // guarded by resultMu
 }
 
 func (m *lbMember) isPassivelyHealthy(nowUnixNano int64) bool {
@@ -192,7 +194,8 @@ type loadBalanceOutbound struct {
 	started    atomic.Bool
 	lastActive atomic.Int64
 
-	probeMu sync.Mutex
+	probeMu  sync.Mutex
+	resultMu sync.Mutex // serializes probe commits and pool rebuilds, never network I/O
 
 	refreshMu       sync.Mutex
 	refreshInFlight bool
@@ -448,10 +451,12 @@ func (lb *loadBalanceOutbound) InterfaceUpdated(ctx context.Context) {
 	if lb.pauseManager != nil && (lb.pauseManager.IsDevicePaused() || lb.pauseManager.IsNetworkPaused()) {
 		return
 	}
+	lb.resultMu.Lock()
 	for _, m := range lb.members {
 		m.resetPassiveCooldown()
 	}
 	lb.rebuildActivePool()
+	lb.resultMu.Unlock()
 	if lb.interval <= 0 || lb.probeURL == "" {
 		return
 	}
@@ -501,6 +506,51 @@ func (lb *loadBalanceOutbound) probeLoop(ctx context.Context, ticker *time.Ticke
 	}
 }
 
+func (lb *loadBalanceOutbound) recordProbeLocked(m *lbMember, delay int64) {
+	if delay < 0 {
+		m.markProbeFailure()
+		if lb.history != nil {
+			lb.history.DeleteURLTestHistory(m.tag)
+		}
+		return
+	}
+	ms := uint16(max(1, min(delay, 65534)))
+	m.markProbeSuccess(ms)
+	if lb.history != nil {
+		lb.history.StoreURLTestHistory(m.tag, &adapter.URLTestHistory{Time: time.Now(), Delay: ms})
+	}
+}
+
+// Reuse a live Clash URL test only for the exact same target and outbound.
+// In particular, a direct node test says nothing about a scoped detour clone.
+func (lb *loadBalanceOutbound) applyObservations(sequence uint64, url string, delays map[string]int64) {
+	if url != lb.effectiveProbeURL() || len(delays) == 0 {
+		return
+	}
+	lb.resultMu.Lock()
+	defer lb.resultMu.Unlock()
+	changed := false
+	for _, m := range lb.members {
+		if delay, ok := delays[m.tag]; ok && sequence > m.manualSequence {
+			m.manualSequence = sequence
+			m.lastManual = time.Now()
+			lb.recordProbeLocked(m, delay)
+			changed = true
+		}
+	}
+	if changed {
+		lb.rebuildActivePool()
+	}
+}
+
+func (lb *loadBalanceOutbound) finishProbe(m *lbMember, started time.Time, delay int64) {
+	lb.resultMu.Lock()
+	defer lb.resultMu.Unlock()
+	if !m.lastManual.After(started) {
+		lb.recordProbeLocked(m, delay)
+	}
+}
+
 func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 	if len(lb.members) == 0 {
 		return
@@ -536,9 +586,10 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
+				started := time.Now()
 				target := resolveLBDialTarget(m.detour, N.NetworkTCP)
 				if target == nil {
-					m.markProbeFailure()
+					lb.finishProbe(m, started, -1)
 					continue
 				}
 				delay, err := runBoundedURLTest(ctx, probeTimeout, probeURL, target)
@@ -546,18 +597,9 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 					return
 				}
 				if err != nil {
-					m.markProbeFailure()
-					if lb.history != nil {
-						lb.history.DeleteURLTestHistory(m.tag)
-					}
-					continue
-				}
-				m.markProbeSuccess(delay)
-				if lb.history != nil {
-					lb.history.StoreURLTestHistory(m.tag, &adapter.URLTestHistory{
-						Time:  time.Now(),
-						Delay: delay,
-					})
+					lb.finishProbe(m, started, -1)
+				} else {
+					lb.finishProbe(m, started, int64(delay))
 				}
 			}
 		}()
@@ -566,7 +608,9 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	lb.resultMu.Lock()
 	lb.rebuildActivePool()
+	lb.resultMu.Unlock()
 	lb.refreshMu.Lock()
 	lb.lastRefreshAt = time.Now()
 	lb.refreshMu.Unlock()
@@ -609,14 +653,23 @@ func (lb *loadBalanceOutbound) StatusSnapshot() lbPoolStatusSnapshot {
 		}
 	}
 
-	addActive := func(list []*lbMember) {
-		for _, m := range list {
-			if m.probeFailed.Load() || !m.isPassivelyHealthy(now) {
-				continue
-			}
-			if _, ok := seenActive[m.tag]; !ok {
-				seenActive[m.tag] = struct{}{}
-				snap.Active = append(snap.Active, m.tag)
+	// Backfill each transport independently, just as pickCandidates does.
+	// A member supporting both transports occupies one slot in each pool but is displayed once.
+	addActive := func(primary, reserve []*lbMember) {
+		count := 0
+		for _, list := range [][]*lbMember{primary, reserve} {
+			for _, m := range list {
+				if lb.maxNodes > 0 && count >= lb.maxNodes {
+					return
+				}
+				if m.probeFailed.Load() || !m.isPassivelyHealthy(now) {
+					continue
+				}
+				count++
+				if _, ok := seenActive[m.tag]; !ok {
+					seenActive[m.tag] = struct{}{}
+					snap.Active = append(snap.Active, m.tag)
+				}
 			}
 		}
 	}
@@ -635,19 +688,10 @@ func (lb *loadBalanceOutbound) StatusSnapshot() lbPoolStatusSnapshot {
 		}
 	}
 
-	// Reflect instant Top-N backfill in reported active/reserve sets when primary members are cooled.
-	addActive(pool.tcp)
-	addActive(pool.udp)
+	addActive(pool.tcp, pool.reserveTCP)
+	addActive(pool.udp, pool.reserveUDP)
 	addReserve(pool.reserveTCP)
 	addReserve(pool.reserveUDP)
-	if lb.maxNodes > 0 && len(snap.Active) < lb.maxNodes && len(snap.Reserve) > 0 {
-		need := lb.maxNodes - len(snap.Active)
-		if need > len(snap.Reserve) {
-			need = len(snap.Reserve)
-		}
-		snap.Active = append(snap.Active, snap.Reserve[:need]...)
-		snap.Reserve = snap.Reserve[need:]
-	}
 	return snap
 }
 

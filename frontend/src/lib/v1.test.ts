@@ -836,6 +836,32 @@ describe("v1.0.0 frontend modules", () => {
     assert.equal(relayedRoute.groupId, "team-lb");
     assert.equal(relayedRoute.groupName, "Team Selector");
 
+    const customNodes = [...nodes, { id: "n1--via-city", name: "City", protocol: "trojan" }];
+    const customGroups = [...groups, { id: "team--via-city", name: "City LB" }];
+    const custom = resolveConnectionRoute(
+      ["node-n1--via-city", "prismray-lb-team--via-city"], customNodes, customGroups,
+    );
+    assert.equal(custom.nodeName, "City");
+    assert.equal(custom.groupName, "City LB");
+    const scoped = resolveConnectionRoute(
+      ["node-n1--via-city--via-team--via-city", "group-team--via-city"],
+      customNodes, customGroups,
+      new Map(customNodes.map((n) => [n.id, n])),
+      new Map(customGroups.map((g) => [g.id, g])),
+    );
+    assert.equal(scoped.nodeId, "n1--via-city");
+    assert.equal(scoped.groupId, "team--via-city");
+
+    const compoundGroups = [...groups, { id: "city--via-team", name: "Compound" }];
+    for (const suffix of ["", "-a9e8d7c6", "-a9e8d7c6-1"]) {
+      const route = resolveConnectionRoute(
+        [`node-n1--via-city--via-team${suffix}`, "group-city--via-team", "proxy"],
+        customNodes, compoundGroups,
+      );
+      assert.equal(route.nodeId, "n1");
+      assert.equal(route.groupId, "city--via-team");
+    }
+
     // Deleted relayed node falls back to clean nodeId rather than raw node-x--via-team
     const deletedNodeRoute = resolveConnectionRoute(["node-gone--via-team", "prismray-auto-team"], nodes, groups);
     assert.equal(deletedNodeRoute.nodeId, "gone");

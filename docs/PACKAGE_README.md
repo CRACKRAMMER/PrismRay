@@ -1,4 +1,4 @@
-# 安装包使用说明 (PrismRay v2.1.0)
+# 安装包使用说明 (PrismRay v2.1.1)
 
 ## 桌面端（Linux / Windows / macOS）
 

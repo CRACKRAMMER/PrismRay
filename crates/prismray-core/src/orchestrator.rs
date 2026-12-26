@@ -23,10 +23,10 @@ use crate::config::{ListenConfig, Node, Protocol};
 use crate::fileutil;
 use crate::ruleset::{RoutingProfile, RuleSetSpec, TailscaleConfig};
 use crate::singbox::clashapi::ClashClient;
+use crate::singbox::compiler::ScopedTags;
 use crate::singbox::outbounds::{
-    cronet_available, group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag,
-    lb_shard_selector_tag, node_tag, parse_internal_group_tag, BLOCK_OUTBOUND_TAG,
-    LINUX_AUTO_REDIRECT_OUTPUT_MARK,
+    cronet_available, group_auto_tag, group_lb_tag, group_tag, lb_shard_selector_tag, node_tag,
+    BLOCK_OUTBOUND_TAG, LINUX_AUTO_REDIRECT_OUTPUT_MARK,
 };
 use crate::singbox::system_mesh::{SystemTailscaleInfo, SystemZeroTierInfo};
 use crate::singbox::{self, CompileInput, InterfaceDirectSubnet};
@@ -187,6 +187,8 @@ pub struct ProbeOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProbeResult {
+    #[serde(skip)]
+    pub superseded: bool,
     pub node_id: String,
     pub latency_ms: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -258,6 +260,7 @@ struct InnerState {
     started_at: Option<Instant>,
     stopping: bool,
     topology_hash: String,
+    scoped_tags: Arc<ScopedTags>,
     included_tags: HashSet<String>,
     group_selections: HashMap<String, String>,
     desired_group_selections: HashMap<String, String>,
@@ -372,6 +375,7 @@ impl Orchestrator {
                 started_at: None,
                 stopping: false,
                 topology_hash: String::new(),
+                scoped_tags: Arc::default(),
                 included_tags: HashSet::new(),
                 group_selections: HashMap::new(),
                 desired_group_selections: HashMap::new(),
@@ -522,6 +526,37 @@ impl Orchestrator {
     pub fn has_loaded_tag(&self, tag: &str) -> bool {
         let st = self.state.read().unwrap();
         st.running && st.included_tags.contains(tag)
+    }
+
+    pub(crate) fn scoped_member_tag(&self, node: &str, group: &str) -> String {
+        self.state.read().unwrap().scoped_tags.member(node, group)
+    }
+
+    pub(crate) fn original_tag(&self, tag: &str) -> String {
+        self.state
+            .read()
+            .unwrap()
+            .scoped_tags
+            .original(tag)
+            .to_owned()
+    }
+
+    pub(crate) fn is_scoped_tag(&self, tag: &str) -> bool {
+        self.state
+            .read()
+            .unwrap()
+            .scoped_tags
+            .originals
+            .contains_key(tag)
+    }
+
+    pub(crate) fn base_node_id(&self, tag: &str) -> String {
+        let st = self.state.read().unwrap();
+        let original = st.scoped_tags.original(tag.trim());
+        original
+            .strip_prefix("node-")
+            .unwrap_or(original)
+            .to_owned()
     }
 
     pub fn loaded_tags(&self) -> Vec<String> {
@@ -1288,8 +1323,12 @@ impl Orchestrator {
 
         let mut sel_map = HashMap::new();
         for g in &input.groups {
-            let target =
-                desired_group_target_tag(g, &compiled.included_tags, &input.health_priority_rule);
+            let target = desired_group_target_tag(
+                g,
+                &compiled.scoped_tags,
+                &compiled.included_tags,
+                &input.health_priority_rule,
+            );
             if !target.is_empty() {
                 sel_map.insert(g.id.clone(), target);
             }
@@ -1337,6 +1376,7 @@ impl Orchestrator {
             st.stopping = false;
             st.started_at = Some(Instant::now());
             st.topology_hash = topo_hash;
+            st.scoped_tags = Arc::new(compiled.scoped_tags);
             st.included_tags = compiled.included_tags;
             st.group_selections = sync.confirmed_group_selections;
             st.desired_group_selections = sel_map;
@@ -1413,6 +1453,7 @@ impl Orchestrator {
         let (
             running,
             prev_hash,
+            scoped_tags,
             included,
             clash,
             sb_alive,
@@ -1427,6 +1468,7 @@ impl Orchestrator {
             (
                 st.running,
                 st.topology_hash.clone(),
+                Arc::clone(&st.scoped_tags),
                 st.included_tags.clone(),
                 st.clash.clone(),
                 st.singbox_proc.as_ref().is_some_and(ManagedProc::is_alive),
@@ -1476,7 +1518,8 @@ impl Orchestrator {
 
         let mut next_selections = HashMap::new();
         for g in &input.groups {
-            let desired = desired_group_target_tag(g, &included, &input.health_priority_rule);
+            let desired =
+                desired_group_target_tag(g, &scoped_tags, &included, &input.health_priority_rule);
             if desired.is_empty() {
                 continue;
             }
@@ -2282,7 +2325,7 @@ impl Orchestrator {
                 resp.status()
             ));
         }
-        let parsed = Self::parse_lb_pool_response(resp).await?;
+        let parsed = self.parse_lb_pool_response(resp).await?;
         self.invalidate_lb_pool_cache();
         Ok(parsed)
     }
@@ -2318,7 +2361,7 @@ impl Orchestrator {
         if !resp.status().is_success() {
             return HashMap::new();
         }
-        let parsed = Self::parse_lb_pool_response(resp).await.unwrap_or_default();
+        let parsed = self.parse_lb_pool_response(resp).await.unwrap_or_default();
         if let Ok(mut g) = self.lb_pool_cache.lock() {
             *g = Some((Instant::now(), parsed.clone()));
         }
@@ -2326,6 +2369,7 @@ impl Orchestrator {
     }
 
     async fn parse_lb_pool_response(
+        &self,
         resp: reqwest::Response,
     ) -> Result<HashMap<String, NativeLbPoolStatus>, String> {
         #[derive(Deserialize, Default)]
@@ -2348,24 +2392,22 @@ impl Orchestrator {
             #[serde(default)]
             groups: HashMap<String, RawPool>,
         }
-        let doc: RespDoc = resp.json().await.map_err(|e| e.to_string())?;
+        let mut doc: RespDoc = resp.json().await.map_err(|e| e.to_string())?;
+        let st = self.state.read().unwrap();
         let strip_node = |tags: Vec<String>| -> Vec<String> {
             tags.into_iter()
                 .map(|t| {
-                    let s = t.strip_prefix("node-").unwrap_or(&t);
-                    s.split("--via-").next().unwrap_or(s).to_string()
+                    let tag = st.scoped_tags.original(&t);
+                    tag.strip_prefix("node-").unwrap_or(tag).to_owned()
                 })
                 .filter(|s| !s.is_empty())
                 .collect()
         };
         let mut out = HashMap::with_capacity(doc.groups.len());
-        for (raw_tag, pool) in doc.groups {
-            let gid = parse_internal_group_tag(&raw_tag)
-                .or_else(|| raw_tag.strip_prefix("group-"))
-                .unwrap_or(&raw_tag);
-            if gid.contains("--via-") {
+        for (gid, tag) in &st.lb_native_selectors {
+            let Some(pool) = doc.groups.remove(tag) else {
                 continue;
-            }
+            };
             out.insert(
                 gid.to_string(),
                 NativeLbPoolStatus {
@@ -2614,7 +2656,7 @@ impl Orchestrator {
             return out;
         };
         for tag in res.proxies.keys() {
-            if !tag.starts_with("group-") || tag.contains("--via-") {
+            if !tag.starts_with("group-") || self.is_scoped_tag(tag) {
                 continue;
             }
             let mut curr = tag.clone();
@@ -2628,13 +2670,10 @@ impl Orchestrator {
                     _ => break,
                 }
             }
-            if let Some(rest) = curr.strip_prefix("node-") {
-                let nid = rest.split("--via-").next().unwrap_or("");
+            if curr.starts_with("node-") {
+                let nid = self.base_node_id(&curr);
                 if !nid.is_empty() {
-                    out.insert(
-                        tag.strip_prefix("group-").unwrap().to_string(),
-                        nid.to_string(),
-                    );
+                    out.insert(tag.strip_prefix("group-").unwrap().to_string(), nid);
                 }
             }
         }
@@ -2686,6 +2725,7 @@ impl Orchestrator {
             st.lb_shard_selections.clear();
             st.desired_lb_shard_selections.clear();
             st.lb_native_selectors.clear();
+            st.scoped_tags = Arc::default();
             st.tun_enabled = false;
             st.active_tag.clear();
             st.app_packages.clear();
@@ -2761,6 +2801,15 @@ impl Orchestrator {
 
     pub async fn probe_nodes_with_options(
         self: &Arc<Self>,
+        nodes: &[Node],
+        opts: ProbeOptions,
+    ) -> HashMap<String, ProbeResult> {
+        self.probe_nodes_for_batch(None, nodes, opts).await
+    }
+
+    pub(crate) async fn probe_nodes_for_batch(
+        self: &Arc<Self>,
+        sequence: Option<u64>,
         nodes: &[Node],
         opts: ProbeOptions,
     ) -> HashMap<String, ProbeResult> {
@@ -2988,7 +3037,16 @@ impl Orchestrator {
         // Default urltest mode: live Clash API fast path + single sandbox batch
         let mut live_nodes: Vec<Node> = Vec::new();
         let mut sandbox_nodes: Vec<Node> = Vec::new();
-        let live_client = self.clash_client();
+        let (live_client, lb_endpoint) = {
+            let st = self.state.read().unwrap();
+            let client = st.running.then(|| st.clash.clone()).flatten();
+            let endpoint = (st.running
+                && !st.lb_native_selectors.is_empty()
+                && !st.core_ctrl_addr.is_empty()
+                && !st.core_ctrl_token.is_empty())
+            .then(|| (st.core_ctrl_addr.clone(), st.core_ctrl_token.clone()));
+            (client, endpoint.zip(sequence))
+        };
         if let Some(ref client) = live_client {
             if group_detour_id.is_empty() {
                 if let Ok(proxies_res) = client.get_proxies(Duration::from_secs(2)).await {
@@ -3064,9 +3122,30 @@ impl Orchestrator {
             Vec::new()
         };
 
+        let mut delays = HashMap::new();
         while let Some(res_join) = live_join_set.join_next().await {
             if let Ok(r) = res_join {
+                if lb_endpoint.is_some() {
+                    delays.insert(node_tag(&r.node_id), r.latency_ms);
+                }
                 results.insert(r.node_id.clone(), r);
+            }
+        }
+        if let Some(((addr, token), sequence)) = lb_endpoint.filter(|_| !delays.is_empty()) {
+            // Older wrappers return 404 and continue their normal periodic checks.
+            // A separate endpoint prevents accidentally triggering a full-group refresh.
+            if let Ok(client) = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(750))
+                .build()
+            {
+                let _ = client
+                    .post(format!("http://{addr}/load-balance/observations"))
+                    .bearer_auth(token)
+                    .json(&serde_json::json!({"url":test_url,"delays":delays,"sequence":sequence}))
+                    .send()
+                    .await;
+                self.invalidate_lb_pool_cache();
             }
         }
         for mut r in sandbox_results {
@@ -3387,7 +3466,7 @@ impl Orchestrator {
         for n in nodes {
             let mut tag = node_tag(&n.id);
             if !group_detour_id.is_empty() {
-                let scoped = group_scoped_node_tag(&n.id, SYN_PROBE_GROUP_ID);
+                let scoped = compiled.scoped_tags.member(&n.id, SYN_PROBE_GROUP_ID);
                 if proxies_res.proxies.contains_key(&scoped) {
                     tag = scoped;
                 }
@@ -4508,6 +4587,7 @@ impl Drop for ManagedProcGuard {
 
 fn desired_group_target_tag(
     g: &Group,
+    scoped_tags: &ScopedTags,
     included: &HashSet<String>,
     health_priority_rule: &str,
 ) -> String {
@@ -4517,7 +4597,7 @@ fn desired_group_target_tag(
                 return String::new();
             }
             if !g.detour_id.trim().is_empty() {
-                let scoped = group_scoped_node_tag(&g.selected_node_id, &g.id);
+                let scoped = scoped_tags.member(&g.selected_node_id, &g.id);
                 if included.contains(&scoped) {
                     return scoped;
                 }
@@ -4539,7 +4619,7 @@ fn desired_group_target_tag(
                 && !g.selected_node_id.is_empty()
             {
                 if !g.detour_id.trim().is_empty() {
-                    let scoped = group_scoped_node_tag(&g.selected_node_id, &g.id);
+                    let scoped = scoped_tags.member(&g.selected_node_id, &g.id);
                     if included.contains(&scoped) {
                         return scoped;
                     }

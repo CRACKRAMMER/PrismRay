@@ -171,8 +171,31 @@ pub struct CompileInput {
     pub supports_native_load_balance_v2: bool,
 }
 
+/// Exact mappings for compiler-generated detours. User IDs may themselves
+/// contain "--via-" or even match the first candidate for a generated tag.
+#[derive(Debug, Clone, Default)]
+pub struct ScopedTags {
+    pub(crate) originals: HashMap<String, String>,
+    members: HashMap<String, HashMap<String, String>>,
+}
+
+impl ScopedTags {
+    pub(crate) fn member(&self, node_id: &str, group_id: &str) -> String {
+        self.members
+            .get(group_id)
+            .and_then(|m| m.get(node_id))
+            .cloned()
+            .unwrap_or_else(|| node_tag(node_id))
+    }
+
+    pub(crate) fn original<'a>(&'a self, tag: &'a str) -> &'a str {
+        self.originals.get(tag).map(String::as_str).unwrap_or(tag)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompileOutput {
+    pub scoped_tags: ScopedTags,
     pub raw: Vec<u8>,
     pub active_tag: String,
     pub included_tags: HashSet<String>,
@@ -741,13 +764,15 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
     }
 
     // Synthesize scoped chained clones for policy groups defining Group.DetourID.
+    let mut scoped_tags = ScopedTags::default();
     struct ScopedCtx<'a> {
+        scoped_tags: &'a mut ScopedTags,
         node_map: &'a HashMap<String, Node>,
         group_map: &'a HashMap<String, Group>,
         outbounds: &'a mut Vec<Map<String, Value>>,
         endpoints: &'a mut Vec<Map<String, Value>>,
         included_tags: &'a mut HashSet<String>,
-        scoped_cache: HashMap<String, String>,
+        scoped_cache: HashMap<(String, String, String), String>,
         probe_url: &'a str,
         default_auto_interval: &'a str,
         high_latency_ms: i32,
@@ -792,7 +817,11 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             if target_id.is_empty() || depth > MAX_DEPTH {
                 return String::new();
             }
-            let cache_key = format!("{target_id}|{scope}|{terminal_detour_tag}");
+            let cache_key = (
+                target_id.to_owned(),
+                scope.to_owned(),
+                terminal_detour_tag.to_owned(),
+            );
             if let Some(existing) = self.scoped_cache.get(&cache_key) {
                 return existing.clone();
             }
@@ -854,6 +883,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                     );
                     self.outbounds.push(auto_ob);
                     self.included_tags.insert(auto_tag.clone());
+                    self.scoped_tags
+                        .originals
+                        .insert(auto_tag.clone(), group_auto_tag(&sub_g.id));
                     let mut sel_members = Vec::with_capacity(scoped_members.len() + 1);
                     sel_members.push(auto_tag.clone());
                     sel_members.extend(scoped_members.iter().cloned());
@@ -894,6 +926,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                     self.outbounds.push(sub_ob);
                 }
                 self.included_tags.insert(scoped_group_tag.clone());
+                self.scoped_tags
+                    .originals
+                    .insert(scoped_group_tag.clone(), group_tag(&sub_g.id));
                 return scoped_group_tag;
             }
 
@@ -933,6 +968,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 ep.remove("protect_path");
                 self.endpoints.push(ep);
                 self.included_tags.insert(scoped_tag.clone());
+                self.scoped_tags
+                    .originals
+                    .insert(scoped_tag.clone(), base_tag);
                 return scoped_tag;
             }
 
@@ -951,12 +989,16 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             ob.remove("protect_path");
             self.outbounds.push(ob);
             self.included_tags.insert(scoped_tag.clone());
+            self.scoped_tags
+                .originals
+                .insert(scoped_tag.clone(), base_tag);
             scoped_tag
         }
     }
 
     {
         let mut sctx = ScopedCtx {
+            scoped_tags: &mut scoped_tags,
             node_map: &node_map,
             group_map: &group_map,
             outbounds: &mut outbounds,
@@ -1070,6 +1112,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                     e.remove();
                 }
             }
+            sctx.scoped_tags
+                .members
+                .insert(g.id.clone(), scoped_by_member_id);
         }
     }
 
@@ -1409,6 +1454,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
     let raw = serde_json::to_vec_pretty(&Value::Object(doc))
         .map_err(|e| format!("json serialize error: {e}"))?;
     Ok(CompileOutput {
+        scoped_tags,
         raw,
         active_tag,
         included_tags,
@@ -1736,6 +1782,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scoped_tags_preserve_ids_even_when_the_generated_tag_is_taken() {
+        let out = compile(CompileInput {
+            nodes: vec![
+                dummy_trojan("n", "198.51.100.1"),
+                dummy_trojan("n--via-team", "198.51.100.2"),
+                dummy_trojan("relay", "198.51.100.3"),
+            ],
+            groups: vec![Group {
+                id: "team".into(),
+                name: "Team".into(),
+                strategy: "selector".into(),
+                selected_node_id: "n".into(),
+                node_ids: vec!["n".into(), "n--via-team".into()],
+                detour_id: "relay".into(),
+                ..Default::default()
+            }],
+            active_group_id: "team".into(),
+            routing: RoutingProfile::default_profile(),
+            mixed_listen: "127.0.0.1".into(),
+            mixed_port: 10808,
+            clash_api_port: 9090,
+            force_remote_rules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let first = out.scoped_tags.member("n", "team");
+        let second = out.scoped_tags.member("n--via-team", "team");
+        assert_ne!(first, "node-n--via-team");
+        assert_ne!(first, second);
+        assert_eq!(out.scoped_tags.original(&first), "node-n");
+        assert_eq!(out.scoped_tags.original(&second), "node-n--via-team");
+        assert_eq!(
+            out.scoped_tags.original("node-n--via-team"),
+            "node-n--via-team"
+        );
+        let config: Value = serde_json::from_slice(&out.raw).unwrap();
+        let group = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "group-team")
+            .unwrap();
+        assert_eq!(group["default"], first);
     }
 
     #[test]
