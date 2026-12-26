@@ -714,30 +714,34 @@ func TestLoadBalanceR2RecoveryViaTriggerRefreshAndEmergencyExhaustion(t *testing
 }
 
 func TestLoadBalancePickCandidatesTop2ZeroAllocs(t *testing.T) {
-	nodes := make([]*fakeLBOutbound, 256)
-	for i := range nodes {
-		nodes[i] = newFakeLBOutbound(fmt.Sprintf("node-%03d", i))
-	}
-	lb := makeTestLBWithOpts(t, loadBalanceOutboundOptions{
-		Strategy: lbStrategyRoundRobin,
-		MaxNodes: 2,
-	}, nodes)
-	for i, m := range lb.members {
-		m.markProbeSuccess(uint16(10 + i))
-	}
-	lb.rebuildActivePool()
+	for _, strategy := range []string{lbStrategyRoundRobin, lbStrategyRandom} {
+		t.Run(strategy, func(t *testing.T) {
+			nodes := make([]*fakeLBOutbound, 256)
+			for i := range nodes {
+				nodes[i] = newFakeLBOutbound(fmt.Sprintf("node-%03d", i))
+			}
+			lb := makeTestLBWithOpts(t, loadBalanceOutboundOptions{
+				Strategy: strategy,
+				MaxNodes: 2,
+			}, nodes)
+			for i, m := range lb.members {
+				m.markProbeSuccess(uint16(10 + i))
+			}
+			lb.rebuildActivePool()
 
-	ctx := context.Background()
-	dest := M.ParseSocksaddr("www.example.test:443")
-	var buf [8]*lbMember
-	allocs := testing.AllocsPerRun(200, func() {
-		cands := lb.pickCandidates(ctx, N.NetworkTCP, dest, &buf)
-		if len(cands) != 3 {
-			t.Fatalf("expected 3 candidates (2 active + 1 reserve retry), got %d", len(cands))
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("expected 0 heap allocs/op for Top-2 N=256 pickCandidates, got %.2f", allocs)
+			ctx := context.Background()
+			dest := M.ParseSocksaddr("www.example.test:443")
+			var buf [8]*lbMember
+			allocs := testing.AllocsPerRun(200, func() {
+				cands := lb.pickCandidates(ctx, N.NetworkTCP, dest, &buf)
+				if len(cands) != 3 {
+					t.Fatalf("expected 3 candidates (2 active + 1 reserve retry), got %d", len(cands))
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("expected 0 heap allocs/op for %s Top-2 N=256 pickCandidates, got %.2f", strategy, allocs)
+			}
+		})
 	}
 }
 

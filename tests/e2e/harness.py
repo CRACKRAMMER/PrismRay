@@ -181,6 +181,24 @@ class RangeDownloadServer:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     return
+                if self.path.startswith("/keepalive"):
+                    body = json.dumps(
+                        {
+                            "server": server_ref.name,
+                            "path": self.path,
+                            "host": self.headers.get("Host", ""),
+                            "seq": server_ref.request_count,
+                        }
+                    ).encode()
+                    self.close_connection = False
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    return
                 if self.path.startswith("/whoami"):
                     body = json.dumps(
                         {
@@ -496,6 +514,13 @@ class MockProxyNode:
                 t_up.start()
                 pump(upstream, active_conn, True)
                 t_up.join(timeout=2.0)
+                if host_lower == PROBE_DOMAIN and dst_port == 443:
+                    with self._lock:
+                        self.probe_completed += 1
+                try:
+                    active_conn.close()
+                except OSError:
+                    pass
                 return
 
             # SOCKS5 greeting
@@ -708,6 +733,95 @@ def socks5_http_get(
             pass
 
 
+class Socks5KeepAliveClient:
+    """Persistent HTTP/1.1 keep-alive client over a single SOCKS5h tunnel socket."""
+
+    def __init__(self, proxy_port: int, host: str, port: int, *, timeout: float = 10.0) -> None:
+        self.proxy_port = proxy_port
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.sock: socket.socket | None = None
+        self._buf = bytearray()
+
+    def __enter__(self) -> "Socks5KeepAliveClient":
+        sock = socket.create_connection(("127.0.0.1", self.proxy_port), timeout=self.timeout)
+        try:
+            sock.settimeout(self.timeout)
+            sock.sendall(b"\x05\x01\x00")
+            greeting = _recv_exact(sock, 2)
+            if greeting != b"\x05\x00":
+                raise RuntimeError(f"SOCKS5 greeting rejected: {greeting!r}")
+            host_bytes = self.host.encode("utf-8")
+            req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + struct.pack(">H", self.port)
+            sock.sendall(req)
+            rep = _recv_exact(sock, 4)
+            if len(rep) < 4 or rep[1] != 0x00:
+                raise RuntimeError(f"SOCKS5 CONNECT failed with code {rep[1] if len(rep) > 1 else -1}")
+            atyp = rep[3]
+            if atyp == 0x01:
+                _recv_exact(sock, 6)
+            elif atyp == 0x03:
+                alen = _recv_exact(sock, 1)[0]
+                _recv_exact(sock, alen + 2)
+            elif atyp == 0x04:
+                _recv_exact(sock, 18)
+            self.sock = sock
+            return self
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+    def get(self, path: str = "/keepalive", *, timeout: float | None = None) -> tuple[int, dict[str, str], bytes]:
+        if self.sock is None:
+            raise RuntimeError("Socks5KeepAliveClient is not connected")
+        self.sock.settimeout(timeout if timeout is not None else self.timeout)
+        req_text = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            f"Connection: keep-alive\r\n\r\n"
+        )
+        self.sock.sendall(req_text.encode("utf-8"))
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("keep-alive connection closed before response headers")
+            self._buf.extend(chunk)
+        sep = self._buf.find(b"\r\n\r\n")
+        head_text = bytes(self._buf[:sep]).decode("latin-1")
+        del self._buf[: sep + 4]
+        lines = head_text.split("\r\n")
+        status_code = int(lines[0].split(" ", 2)[1])
+        resp_headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+        content_len = int(resp_headers.get("content-length", "0"))
+        while len(self._buf) < content_len:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("keep-alive connection closed before response body completed")
+            self._buf.extend(chunk)
+        body = bytes(self._buf[:content_len])
+        del self._buf[:content_len]
+        return status_code, resp_headers, body
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
 def wait_until(predicate: Callable[[], Any], *, timeout: float = 15.0, interval: float = 0.25) -> Any:
     deadline = time.monotonic() + timeout
     last_val = None
@@ -743,6 +857,7 @@ class PrismRayStack:
         self.clash_api_port = 0
         self._stderr_path: pathlib.Path | None = None
         self._stderr_file: Any = None
+        self._spawn_env: dict[str, str] = {}
         self.cookie_jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -785,25 +900,11 @@ class PrismRayStack:
         if self.pki is not None:
             env["SSL_CERT_FILE"] = str(self.pki.cert_path)
         env.update(self.extra_env)
+        self._spawn_env = env
 
         self._stderr_path = self.workdir / "server.stderr.log"
         self._stderr_file = open(self._stderr_path, "w", encoding="utf-8")
-        self.process = subprocess.Popen(
-            [str(self.server_bin), "--desktop"],
-            cwd=str(self.workdir),
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self._stderr_file,
-            text=True,
-        )
-        assert self.process.stdout is not None
-        line = self.process.stdout.readline()
-        if not line:
-            raise RuntimeError(f"prismray-server exited prematurely:\n{self.read_stderr()}")
-        conn = json.loads(line)
-        self.endpoint = conn["url"]
-        self.token = conn["token"]
+        self._spawn_process()
 
         # Ensure sing_box settings are active via API
         st, cur = self.api("GET", "/settings")
@@ -846,7 +947,10 @@ class PrismRayStack:
                 parsed = json.loads(data.decode("utf-8")) if data else None
                 return resp.status, parsed
         except urllib.error.HTTPError as err:
-            data = err.read()
+            try:
+                data = err.read()
+            finally:
+                err.close()
             try:
                 parsed = json.loads(data.decode("utf-8")) if data else None
             except Exception:
@@ -905,13 +1009,60 @@ class PrismRayStack:
         assert st == 200, f"POST /process/connect failed: {st} {resp}\nLogs:\n{self.dump_diagnostics()}"
         return resp
 
+    def _spawn_process(self) -> None:
+        assert self.workdir is not None
+        self.process = subprocess.Popen(
+            [str(self.server_bin), "--desktop"],
+            cwd=str(self.workdir),
+            env=self._spawn_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr_file,
+            text=True,
+        )
+        assert self.process.stdout is not None
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError(f"prismray-server exited prematurely:\n{self.read_stderr()}")
+        conn = json.loads(line)
+        self.endpoint = conn["url"]
+        self.token = conn["token"]
+
+    def restart_server(self, *, clear_cookies: bool = True) -> None:
+        """Gracefully stop and respawn prismray-server against the same workdir/DB/keyring."""
+        self.stop_runtime()
+        if self.process is not None:
+            try:
+                if self.process.stdin:
+                    self.process.stdin.close()
+            except OSError:
+                pass
+            rc = self.process.wait(timeout=12)
+            try:
+                if self.process.stdout:
+                    self.process.stdout.close()
+            except OSError:
+                pass
+            assert rc == 0, f"prismray-server exited with code {rc} during restart:\n{self.read_stderr()}"
+            self.process = None
+        if clear_cookies:
+            self.cookie_jar.clear()
+        self._spawn_process()
+
     def stop_runtime(self) -> None:
         try:
             self.api("POST", "/process/stop", {}, timeout=10.0)
         except Exception:
             pass
 
-    def clash_api_get(self, path: str, *, timeout: float = 5.0) -> tuple[int, Any]:
+    def clash_api_request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        timeout: float = 5.0,
+    ) -> tuple[int, Any]:
         headers: dict[str, str] = {}
         if self.workdir is not None:
             for cand in (
@@ -924,9 +1075,13 @@ class PrismRayStack:
                     if secret:
                         headers["Authorization"] = f"Bearer {secret}"
                     break
+        raw = json.dumps(body).encode("utf-8") if body is not None else None
+        if raw is not None:
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.clash_api_port}{path}",
-            method="GET",
+            data=raw,
+            method=method.upper(),
             headers=headers,
         )
         try:
@@ -934,8 +1089,14 @@ class PrismRayStack:
                 data = resp.read()
                 return resp.status, json.loads(data.decode("utf-8")) if data else None
         except urllib.error.HTTPError as err:
-            data = err.read()
+            try:
+                data = err.read()
+            finally:
+                err.close()
             return err.code, data.decode("utf-8", errors="replace")
+
+    def clash_api_get(self, path: str, *, timeout: float = 5.0) -> tuple[int, Any]:
+        return self.clash_api_request("GET", path, timeout=timeout)
 
     def read_stderr(self) -> str:
         if self._stderr_path and self._stderr_path.is_file():
@@ -978,6 +1139,11 @@ class PrismRayStack:
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=3)
+            try:
+                if self.process.stdout:
+                    self.process.stdout.close()
+            except OSError:
+                pass
         if self._stderr_file is not None:
             try:
                 self._stderr_file.close()

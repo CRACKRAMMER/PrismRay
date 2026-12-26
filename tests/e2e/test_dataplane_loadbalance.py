@@ -15,6 +15,7 @@ from harness import (
     MockProxyNode,
     PrismRayStack,
     RangeDownloadServer,
+    find_free_port,
     socks5_http_get,
     wait_until,
 )
@@ -921,6 +922,596 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                         relay_hits,
                         [3, 3],
                         f"Expected upstream LB detour to balance across both relays [3, 3], got {relay_hits}",
+                    )
+                finally:
+                    landing.close()
+                    for r in relays:
+                        r.close()
+        finally:
+            origin.close()
+
+    def test_r1_full_suffix_collision_matrix_persists_across_server_restart(self) -> None:
+        origin = RangeDownloadServer("r1-restart-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                legacy_domains = [f"legacy{i}.example" for i in range(12)]
+                host_map = {
+                    DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port),
+                    CUSTOM_DOMAIN: ("127.0.0.1", origin.port),
+                    **{d: ("127.0.0.1", origin.port) for d in legacy_domains},
+                }
+                n_lb1 = MockProxyNode("r1m-lb1", pki=stack.pki, host_map=host_map)
+                n_lb2 = MockProxyNode("r1m-lb2", pki=stack.pki, host_map=host_map)
+                n_sel = MockProxyNode("r1m-sel", pki=stack.pki, host_map=host_map)
+                n_auto = MockProxyNode("r1m-auto", pki=stack.pki, host_map=host_map)
+                n_s0 = MockProxyNode("r1m-s0", pki=stack.pki, host_map=host_map)
+                listener_port = find_free_port()
+                try:
+                    for n in (n_lb1, n_lb2, n_sel, n_auto, n_s0):
+                        st, body = stack.api("POST", "/nodes", n.as_prismray_node())
+                        self.assertEqual(st, 200, body)
+
+                    # Legacy LB shape: omit load_balance_mode, pass load_balance_shards=0.
+                    st, g_lb = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "team",
+                            "name": "TeamLegacyLB",
+                            "strategy": "loadbalance",
+                            "load_balance_shards": 0,
+                            "node_ids": [n_lb1.node_id, n_lb2.node_id],
+                        },
+                    )
+                    self.assertEqual(st, 200, g_lb)
+                    # Coexisting suffix-colliding group IDs that previously broke compilation.
+                    for gid, strat, nid in (
+                        ("team-lb", "selector", n_sel.node_id),
+                        ("team-auto", "urltest", n_auto.node_id),
+                        ("team-s0", "selector", n_s0.node_id),
+                    ):
+                        payload = {
+                            "id": gid,
+                            "name": f"Grp-{gid}",
+                            "strategy": strat,
+                            "node_ids": [nid],
+                        }
+                        if strat == "selector":
+                            payload["selected_node_id"] = nid
+                        st_g, g_body = stack.api("POST", "/groups", payload)
+                        self.assertEqual(st_g, 200, g_body)
+
+                    st_lis, lis_body = stack.api(
+                        "POST",
+                        "/listeners",
+                        {
+                            "id": "lis-team-auto",
+                            "name": "TeamAutoListener",
+                            "protocol": "mixed",
+                            "address": "127.0.0.1",
+                            "port": listener_port,
+                            "target_group_id": "team-auto",
+                            "enabled": True,
+                            "node_ids": [],
+                        },
+                    )
+                    self.assertEqual(st_lis, 200, lis_body)
+
+                    stack.configure_e2e_defaults(
+                        connect_timeout_seconds=2,
+                        custom_rules=[
+                            {
+                                "id": "rule-to-team-lb",
+                                "name": "RuleToTeamLb",
+                                "enabled": True,
+                                "domain_suffix": [CUSTOM_DOMAIN],
+                                "outbound": "team-lb",
+                            }
+                        ],
+                    )
+
+                    for phase in ("initial", "after_restart"):
+                        if phase == "after_restart":
+                            stack.restart_server()
+                            st_gs, groups_now = stack.api("GET", "/groups")
+                            self.assertEqual(st_gs, 200, groups_now)
+                            self.assertEqual(
+                                sorted(g["id"] for g in groups_now),
+                                ["team", "team-auto", "team-lb", "team-s0"],
+                            )
+
+                        stack.start_group("team")
+                        st_cfg, cfg_resp = stack.api("GET", "/config/compiled")
+                        self.assertEqual(st_cfg, 200, cfg_resp)
+                        compiled = json.loads(cfg_resp["config"])
+                        tags = [o.get("tag") for o in compiled["outbounds"] if o.get("tag")]
+                        self.assertEqual(len(tags), len(set(tags)), f"Duplicate tags in {phase}: {tags}")
+                        lb_ob = next(o for o in compiled["outbounds"] if o.get("tag") == "prismray-lb-team")
+                        # Legacy omitted load_balance_mode defaults to domain_hash to preserve pre-v2.1 semantics.
+                        self.assertEqual(lb_ob["strategy"], "domain_hash")
+                        self.assertNotIn("max_nodes", lb_ob)
+
+                        self.assertTrue(
+                            wait_until(
+                                lambda: all(
+                                    n.snapshot_stats()["probe_completed"] >= 1 for n in (n_lb1, n_lb2)
+                                ),
+                                timeout=10.0,
+                                interval=0.15,
+                            ),
+                            f"LB startup probe did not finish ({phase})\n{stack.dump_diagnostics()}",
+                        )
+                        time.sleep(0.2)
+                        for n in (n_lb1, n_lb2, n_sel, n_auto):
+                            n.reset_stats()
+
+                        # 1. Main mixed port -> legacy LB group "team" spreads distinct domains across both nodes.
+                        for d in legacy_domains:
+                            code, _, _ = socks5_http_get(
+                                stack.mixed_port, d, 80, "/whoami", timeout=8.0
+                            )
+                            self.assertEqual(code, 200)
+                        lb_hits = [
+                            sum(n.snapshot_stats()["host_connects"].get(d, 0) for d in legacy_domains)
+                            for n in (n_lb1, n_lb2)
+                        ]
+                        self.assertEqual(sum(lb_hits), len(legacy_domains))
+                        self.assertTrue(
+                            all(c >= 1 for c in lb_hits),
+                            f"Expected legacy LB group to spread across both nodes on phase={phase}, got {lb_hits}",
+                        )
+
+                        # 2. Custom rule -> colliding selector group "team-lb".
+                        code_c, _, _ = socks5_http_get(
+                            stack.mixed_port, CUSTOM_DOMAIN, 80, "/whoami", timeout=8.0
+                        )
+                        self.assertEqual(code_c, 200)
+                        self.assertEqual(
+                            n_sel.snapshot_stats()["host_connects"].get(CUSTOM_DOMAIN, 0), 1
+                        )
+
+                        # 3. Dedicated listener -> colliding urltest group "team-auto".
+                        code_l, _, _ = socks5_http_get(
+                            listener_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                        )
+                        self.assertEqual(code_l, 200)
+                        self.assertEqual(
+                            n_auto.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0), 1
+                        )
+                finally:
+                    for n in (n_lb1, n_lb2, n_sel, n_auto, n_s0):
+                        n.close()
+        finally:
+            origin.close()
+
+    def test_r2_manual_probe_recovers_random_and_domain_hash_without_restart(self) -> None:
+        origin = RangeDownloadServer("r2-modes-origin", payload_size=4096)
+        try:
+            for mode, top_n in (("random", 0), ("domain_hash", 1)):
+                with self.subTest(mode=mode, max_nodes=top_n):
+                    with PrismRayStack(with_pki=True) as stack:
+                        assert stack.pki is not None
+                        host_map = {DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port)}
+                        n_a = MockProxyNode("r2m-a", pki=stack.pki, host_map=host_map, mode="healthy")
+                        n_b = MockProxyNode("r2m-b", pki=stack.pki, host_map=host_map, mode="reset")
+                        try:
+                            stack.configure_e2e_defaults(connect_timeout_seconds=2)
+                            for n in (n_a, n_b):
+                                st, body = stack.api("POST", "/nodes", n.as_prismray_node())
+                                self.assertEqual(st, 200, body)
+
+                            gid = f"g-r2-{mode}"
+                            st, g_body = stack.api(
+                                "POST",
+                                "/groups",
+                                {
+                                    "id": gid,
+                                    "name": f"R2-{mode}",
+                                    "strategy": "loadbalance",
+                                    "load_balance_mode": mode,
+                                    "load_balance_shards": top_n,
+                                    "interval": "10m",
+                                    "node_ids": [n_a.node_id, n_b.node_id],
+                                },
+                            )
+                            self.assertEqual(st, 200, g_body)
+                            stack.start_group(gid)
+
+                            self.assertTrue(
+                                wait_until(
+                                    lambda: n_a.snapshot_stats()["probe_completed"] >= 1
+                                    and n_b.snapshot_stats()["total_connects"] >= 1,
+                                    timeout=10.0,
+                                    interval=0.15,
+                                ),
+                                f"Startup probe incomplete for {mode}/{top_n}\n{stack.dump_diagnostics()}",
+                            )
+                            code0, _, _ = socks5_http_get(
+                                stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                            )
+                            self.assertEqual(code0, 200)
+
+                            def pool_matches(expected_active: str) -> dict[str, object] | None:
+                                st_p, doc = stack.api("GET", "/process/status")
+                                if st_p != 200 or not isinstance(doc, dict):
+                                    return None
+                                pool = (doc.get("live_lb_pools") or {}).get(gid) or {}
+                                return doc if pool.get("active") == [expected_active] else None
+
+                            st0 = wait_until(lambda: pool_matches(n_a.node_id), timeout=5.0, interval=0.2)
+                            self.assertIsNotNone(st0, f"Expected initial active=[{n_a.node_id}] for {mode}")
+                            pid_before = st0.get("singbox_pid", 0)
+                            self.assertGreater(pid_before, 0)
+
+                            # Swap health: A fails, B recovers; ONE manual group probe must restore immediately.
+                            n_a.set_mode("reset")
+                            n_b.set_mode("healthy")
+                            n_b.reset_stats()
+                            st_pr, pr_body = stack.api(
+                                "POST", f"/groups/{gid}/probe", {"mode": "urltest"}, timeout=15.0
+                            )
+                            self.assertEqual(st_pr, 200, pr_body)
+
+                            code1, _, _ = socks5_http_get(
+                                stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                            )
+                            self.assertEqual(code1, 200)
+                            self.assertGreaterEqual(
+                                n_b.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0), 1
+                            )
+                            st1 = wait_until(lambda: pool_matches(n_b.node_id), timeout=5.0, interval=0.2)
+                            self.assertIsNotNone(st1, f"Expected live_lb_pools active=[{n_b.node_id}] for {mode}")
+                            self.assertEqual(
+                                st1.get("singbox_pid"),
+                                pid_before,
+                                f"R2 manual probe recovery must not restart sing-box ({mode}/{top_n})",
+                            )
+                        finally:
+                            n_a.close()
+                            n_b.close()
+        finally:
+            origin.close()
+
+    def test_native_lb_direct_fallback_switches_to_direct_and_recovers(self) -> None:
+        origin = RangeDownloadServer("lb-df-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                host_map = {DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port)}
+                n_a = MockProxyNode("lbdf-a", pki=stack.pki, host_map=host_map, mode="healthy")
+                n_b = MockProxyNode("lbdf-b", pki=stack.pki, host_map=host_map, mode="reset")
+                try:
+                    stack.configure_e2e_defaults(
+                        connect_timeout_seconds=2, outage_policy="direct_fallback"
+                    )
+                    for n in (n_a, n_b):
+                        st, body = stack.api("POST", "/nodes", n.as_prismray_node())
+                        self.assertEqual(st, 200, body)
+
+                    st, _ = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "g-lb-df",
+                            "name": "DirectFallbackLB",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "round_robin",
+                            "load_balance_shards": 1,
+                            "interval": "3m",
+                            "node_ids": [n_a.node_id, n_b.node_id],
+                        },
+                    )
+                    self.assertEqual(st, 200)
+                    stack.start_group("g-lb-df")
+
+                    self.assertTrue(
+                        wait_until(lambda: n_a.snapshot_stats()["probe_completed"] >= 1, timeout=10.0)
+                    )
+                    code0, _, _ = socks5_http_get(
+                        stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code0, 200)
+                    st_s0, status0 = stack.api("GET", "/process/status")
+                    self.assertEqual(st_s0, 200)
+                    pid_before = status0.get("singbox_pid", 0)
+                    self.assertGreater(pid_before, 0)
+
+                    # Take down remaining node A -> outage must switch BOTH proxy & group-g-lb-df to direct.
+                    n_a.set_mode("reset")
+
+                    def fallback_engaged() -> bool:
+                        s_code, s_doc = stack.api("GET", "/process/status")
+                        if s_code != 200 or not s_doc.get("outage_active"):
+                            return False
+                        c1, grp_st = stack.clash_api_get("/proxies/group-g-lb-df")
+                        c2, prx_st = stack.clash_api_get("/proxies/proxy")
+                        return (
+                            c1 == 200
+                            and c2 == 200
+                            and grp_st.get("now") == "direct"
+                            and prx_st.get("now") == "direct"
+                        )
+
+                    for _ in range(6):
+                        if fallback_engaged():
+                            break
+                        stack.api("POST", "/groups/g-lb-df/probe", {"mode": "urltest"}, timeout=15.0)
+                        if wait_until(fallback_engaged, timeout=3.0, interval=0.25):
+                            break
+
+                    self.assertTrue(
+                        fallback_engaged(),
+                        f"Expected direct_fallback to switch proxy and group-g-lb-df to direct\n"
+                        f"{stack.dump_diagnostics()}",
+                    )
+
+                    # Restore node B and run manual group probe -> selectors must restore without restart.
+                    n_b.set_mode("healthy")
+                    n_b.reset_stats()
+                    st_pr, pr_body = stack.api(
+                        "POST", "/groups/g-lb-df/probe", {"mode": "urltest"}, timeout=15.0
+                    )
+                    self.assertEqual(st_pr, 200, pr_body)
+
+                    def fallback_restored() -> bool:
+                        s_code, s_doc = stack.api("GET", "/process/status")
+                        if s_code != 200 or s_doc.get("outage_active"):
+                            return False
+                        c1, grp_st = stack.clash_api_get("/proxies/group-g-lb-df")
+                        c2, prx_st = stack.clash_api_get("/proxies/proxy")
+                        return (
+                            c1 == 200
+                            and c2 == 200
+                            and grp_st.get("now") == "prismray-lb-g-lb-df"
+                            and prx_st.get("now") == "group-g-lb-df"
+                        )
+
+                    self.assertTrue(
+                        wait_until(fallback_restored, timeout=10.0, interval=0.25),
+                        f"Expected direct_fallback to restore group-g-lb-df cleanly\n{stack.dump_diagnostics()}",
+                    )
+                    code1, _, _ = socks5_http_get(
+                        stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code1, 200)
+                    self.assertGreaterEqual(
+                        n_b.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0), 1
+                    )
+                    st_s1, status1 = stack.api("GET", "/process/status")
+                    self.assertEqual(st_s1, 200)
+                    self.assertEqual(status1.get("singbox_pid"), pid_before)
+                finally:
+                    n_a.close()
+                    n_b.close()
+        finally:
+            origin.close()
+
+    def test_r4_domain_hash_psl_registrable_domains_and_private_suffixes(self) -> None:
+        origin = RangeDownloadServer("r4-psl-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                co_uk_subs = ["a.tenant1.co.uk", "b.tenant1.co.uk", "api.tenant1.co.uk"]
+                gh_subs = ["v1.proj1.github.io", "v2.proj1.github.io", "cdn.proj1.github.io"]
+                gh_distinct = [f"proj{i}.github.io" for i in range(12)]
+                ar_distinct = [f"site{i}.com.ar" for i in range(12)]
+                il_distinct = [f"shop{i}.co.il" for i in range(12)]
+                all_hosts = [*co_uk_subs, *gh_subs, *gh_distinct, *ar_distinct, *il_distinct]
+                host_map = {h: ("127.0.0.1", origin.port) for h in all_hosts}
+                nodes = [
+                    MockProxyNode(f"psl-{i}", pki=stack.pki, host_map=host_map)
+                    for i in range(1, 4)
+                ]
+                try:
+                    stack.configure_e2e_defaults(connect_timeout_seconds=2)
+                    for n in nodes:
+                        st, _ = stack.api("POST", "/nodes", n.as_prismray_node())
+                        self.assertEqual(st, 200)
+
+                    st, _ = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "g-psl",
+                            "name": "PSLDomainHash",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "domain_hash",
+                            "load_balance_shards": 0,
+                            "node_ids": [n.node_id for n in nodes],
+                        },
+                    )
+                    self.assertEqual(st, 200)
+                    stack.start_group("g-psl")
+
+                    self.assertTrue(
+                        wait_until(
+                            lambda: all(n.snapshot_stats()["probe_completed"] >= 1 for n in nodes),
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"Startup probe incomplete for PSL test\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.25)
+
+                    # 1. Subdomains of the same ICANN (co.uk) or Private (github.io) registrable domain stick to 1 node.
+                    for label, sub_group in (("co.uk", co_uk_subs), ("github.io", gh_subs)):
+                        for n in nodes:
+                            n.reset_stats()
+                        for _ in range(2):
+                            for h in sub_group:
+                                code, _, _ = socks5_http_get(
+                                    stack.mixed_port, h, 80, "/whoami", timeout=8.0
+                                )
+                                self.assertEqual(code, 200)
+                        hits = [
+                            sum(n.snapshot_stats()["host_connects"].get(h, 0) for h in sub_group)
+                            for n in nodes
+                        ]
+                        self.assertEqual(sum(hits), len(sub_group) * 2)
+                        self.assertEqual(
+                            sum(1 for c in hits if c > 0),
+                            1,
+                            f"Subdomains of same {label} registrable domain must stick to 1 node, got {hits}",
+                        )
+
+                    # 2. Distinct registrable domains under github.io, com.ar, and co.il MUST NOT collapse to 1 node.
+                    for suffix_label, host_list in (
+                        ("github.io", gh_distinct),
+                        ("com.ar", ar_distinct),
+                        ("co.il", il_distinct),
+                    ):
+                        for n in nodes:
+                            n.reset_stats()
+                        for h in host_list:
+                            code, _, _ = socks5_http_get(
+                                stack.mixed_port, h, 80, "/whoami", timeout=8.0
+                            )
+                            self.assertEqual(code, 200)
+                        spread = [
+                            sum(n.snapshot_stats()["host_connects"].get(h, 0) for h in host_list)
+                            for n in nodes
+                        ]
+                        self.assertEqual(sum(spread), len(host_list))
+                        self.assertGreaterEqual(
+                            sum(1 for c in spread if c > 0),
+                            2,
+                            f"Independent {suffix_label} sites collapsed to 1 node (broken PSL extraction): {spread}",
+                        )
+                finally:
+                    for n in nodes:
+                        n.close()
+        finally:
+            origin.close()
+
+    def test_load_balance_group_detour_for_group_cycle_guard_and_tailscale_reject(self) -> None:
+        origin = RangeDownloadServer("lb-grp-detour-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                landing = MockProxyNode(
+                    "lb-gd-landing",
+                    pki=stack.pki,
+                    host_map={DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port)},
+                )
+                relay_host_map = {"landing-grp.e2e.invalid": ("127.0.0.1", landing.port)}
+                relays = [
+                    MockProxyNode(f"lb-gd-r{i}", pki=stack.pki, host_map=relay_host_map)
+                    for i in (1, 2)
+                ]
+                try:
+                    stack.configure_e2e_defaults(connect_timeout_seconds=2)
+                    for r in relays:
+                        st, body = stack.api("POST", "/nodes", r.as_prismray_node())
+                        self.assertEqual(st, 200, body)
+
+                    landing_doc = landing.as_prismray_node()
+                    landing_doc["address"] = "landing-grp.e2e.invalid"
+                    st, body = stack.api("POST", "/nodes", landing_doc)
+                    self.assertEqual(st, 200, body)
+
+                    st, g_rel = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "g-gd-relay",
+                            "name": "GroupLBRelay",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "round_robin",
+                            "node_ids": [r.node_id for r in relays],
+                        },
+                    )
+                    self.assertEqual(st, 200, g_rel)
+
+                    # Downstream selector group uses the LB group as its upstream detour_id.
+                    st, g_down = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "g-gd-down",
+                            "name": "DownstreamSelector",
+                            "strategy": "selector",
+                            "selected_node_id": landing.node_id,
+                            "detour_id": "g-gd-relay",
+                            "node_ids": [landing.node_id],
+                        },
+                    )
+                    self.assertEqual(st, 200, g_down)
+
+                    # Negative guard 1: detour cycle g-gd-relay -> g-gd-down -> g-gd-relay MUST return 400
+                    # and leave DB clean (detour_id stays empty).
+                    st_cyc, cyc_body = stack.api(
+                        "PUT",
+                        "/groups/g-gd-relay",
+                        {
+                            "id": "g-gd-relay",
+                            "name": "GroupLBRelay",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "round_robin",
+                            "detour_id": "g-gd-down",
+                            "node_ids": [r.node_id for r in relays],
+                        },
+                    )
+                    self.assertEqual(st_cyc, 400, f"Expected 400 on LB detour cycle, got {st_cyc}: {cyc_body}")
+                    st_gs, groups_after = stack.api("GET", "/groups")
+                    self.assertEqual(st_gs, 200)
+                    rel_saved = next(g for g in groups_after if g["id"] == "g-gd-relay")
+                    self.assertEqual(rel_saved.get("detour_id", ""), "")
+
+                    # Negative guard 2: Tailscale detour_id MUST still reject LB groups with 400.
+                    st_ts, ts_body = stack.api(
+                        "PUT",
+                        "/tailscale",
+                        {"enabled": False, "detour_id": "g-gd-relay"},
+                    )
+                    self.assertEqual(
+                        st_ts,
+                        400,
+                        f"Tailscale detour_id must reject loadbalance groups with 400, got {st_ts}: {ts_body}",
+                    )
+
+                    # Positive data-plane proof: downstream group balances [3, 3] through upstream LB group.
+                    stack.start_group("g-gd-down")
+                    self.assertTrue(
+                        wait_until(
+                            lambda: all(r.snapshot_stats()["probe_completed"] >= 1 for r in relays),
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"Upstream LB relay startup probe incomplete\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.25)
+                    for r in relays:
+                        r.reset_stats()
+                    landing.reset_stats()
+
+                    for _ in range(6):
+                        code, _, _ = socks5_http_get(
+                            stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                        )
+                        self.assertEqual(code, 200)
+                    self.assertEqual(
+                        landing.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0), 6
+                    )
+                    relay_hits = [
+                        r.snapshot_stats()["host_connects"].get("landing-grp.e2e.invalid", 0)
+                        for r in relays
+                    ]
+                    self.assertEqual(
+                        relay_hits,
+                        [3, 3],
+                        f"Expected downstream group detour via LB to balance [3, 3], got {relay_hits}",
+                    )
+
+                    # Fail relay 1 -> upstream LB retries transparently onto relay 2.
+                    relays[0].set_mode("reset")
+                    relays[1].reset_stats()
+                    code_fo, _, _ = socks5_http_get(
+                        stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code_fo, 200)
+                    self.assertGreaterEqual(
+                        relays[1].snapshot_stats()["host_connects"].get("landing-grp.e2e.invalid", 0), 1
                     )
                 finally:
                     landing.close()
