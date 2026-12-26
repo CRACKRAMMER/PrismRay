@@ -28,6 +28,7 @@ class DataPlaneFailoverE2ETests(unittest.TestCase):
                 node_a = MockProxyNode("n-auto-a", pki=stack.pki, host_map=host_map, tls_proxy=True)
                 node_b = MockProxyNode("n-auto-b", pki=stack.pki, host_map=host_map, tls_proxy=True)
                 try:
+                    stack.isolate_rule_sync()
                     stack.configure_e2e_defaults(connect_timeout_seconds=2)
                     for n in (node_a, node_b):
                         st, body = stack.api("POST", "/nodes", n.as_prismray_node())
@@ -48,11 +49,23 @@ class DataPlaneFailoverE2ETests(unittest.TestCase):
                     self.assertEqual(st, 200, grp)
                     stack.start_group("g-auto")
 
-                    # Initial warm request succeeds
+                    # The initial URLTest pass may change the selected node
+                    # before the process status cache catches up.
+                    self.assertTrue(wait_until(
+                        lambda: all(n.snapshot_stats()["probe_completed"] > 0 for n in (node_a, node_b)),
+                        timeout=8.0,
+                    ))
                     code, _, body = socks5_http_get(
                         stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
                     )
                     self.assertEqual(code, 200, body)
+                    used = [
+                        n for n in (node_a, node_b)
+                        if n.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0) > 0
+                    ]
+                    self.assertEqual(len(used), 1)
+                    active_node = used[0]
+                    backup_node = node_b if active_node is node_a else node_a
 
                     def current_live() -> str:
                         s_code, s_body = stack.api("GET", "/process/status")
@@ -60,10 +73,7 @@ class DataPlaneFailoverE2ETests(unittest.TestCase):
                             return ""
                         return (s_body.get("live_group_nodes") or {}).get("g-auto", "")
 
-                    active_id = wait_until(current_live, timeout=8.0)
-                    self.assertIn(active_id, (node_a.node_id, node_b.node_id))
-                    active_node = node_a if active_id == node_a.node_id else node_b
-                    backup_node = node_b if active_id == node_a.node_id else node_a
+                    self.assertTrue(wait_until(lambda: current_live() == active_node.node_id, timeout=8.0))
 
                     # Blackhole the currently selected node — DO NOT call any manual /probe API!
                     active_node.set_mode("blackhole")

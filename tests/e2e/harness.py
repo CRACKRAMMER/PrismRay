@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
@@ -956,6 +957,19 @@ class PrismRayStack:
             except Exception:
                 parsed = data.decode("utf-8", errors="replace")
             return err.code, parsed
+
+    def isolate_rule_sync(self) -> None:
+        """Exclude remote built-ins from this disposable profile before starting a core.
+
+        A first-run ruleset download can independently reload sing-box during
+        a failover test, changing both the PID and the selected outbound.
+        """
+        status, specs = self.api("GET", "/rulesets")
+        assert status == 200, f"GET /rulesets failed: {status}"
+        for spec in specs:
+            if spec["id"].startswith("builtin-") and spec["source_type"] == "remote" and spec["enabled"]:
+                code, _ = self.api("DELETE", f"/rulesets/{urllib.parse.quote(spec['id'], safe='')}")
+                assert code == 200, f"Failed to isolate {spec['id']}: {code}"
 
     def configure_e2e_defaults(
         self,

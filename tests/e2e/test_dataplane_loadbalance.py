@@ -1268,6 +1268,7 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                 n_a = MockProxyNode("lbdf-a", pki=stack.pki, host_map=host_map, mode="healthy")
                 n_b = MockProxyNode("lbdf-b", pki=stack.pki, host_map=host_map, mode="reset")
                 try:
+                    stack.isolate_rule_sync()
                     stack.configure_e2e_defaults(
                         connect_timeout_seconds=2, outage_policy="direct_fallback"
                     )
@@ -1322,6 +1323,12 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     for _ in range(6):
                         if fallback_engaged():
                             break
+                        # Drive the passive failure detector with actual user traffic.
+                        # Group probes alone do not simulate failed client connections.
+                        with self.assertRaises((OSError, EOFError, RuntimeError)):
+                            socks5_http_get(
+                                stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=4.0
+                            )
                         stack.api("POST", "/groups/g-lb-df/probe", {"mode": "urltest"}, timeout=15.0)
                         if wait_until(fallback_engaged, timeout=3.0, interval=0.25):
                             break
