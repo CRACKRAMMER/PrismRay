@@ -224,13 +224,13 @@
     "block-out",
     "direct",
     "group-g-auto",
-    "group-g-auto-auto",
     "group-g-fail",
-    "group-g-fail-auto",
     "group-g-sel",
     "node-n-hy2",
     "node-n-trojan",
     "node-n-vless-reality",
+    "prismray-auto-g-auto",
+    "prismray-auto-g-fail",
     "proxy"
   ],
   "expected": {
@@ -462,23 +462,23 @@
         "type": "selector"
       },
       {
-        "interrupt_exist_connections": true,
+        "interrupt_exist_connections": false,
         "interval": "5m",
         "outbounds": [
           "node-n-vless-reality",
           "node-n-trojan",
           "node-n-hy2"
         ],
-        "tag": "group-g-auto-auto",
+        "tag": "prismray-auto-g-auto",
         "tolerance": 80,
         "type": "urltest",
         "url": "https://www.gstatic.com/generate_204"
       },
       {
-        "default": "group-g-auto-auto",
+        "default": "prismray-auto-g-auto",
         "interrupt_exist_connections": true,
         "outbounds": [
-          "group-g-auto-auto",
+          "prismray-auto-g-auto",
           "node-n-vless-reality",
           "node-n-trojan",
           "node-n-hy2"
@@ -487,13 +487,13 @@
         "type": "selector"
       },
       {
-        "interrupt_exist_connections": true,
+        "interrupt_exist_connections": false,
         "interval": "3m",
         "outbounds": [
           "node-n-hy2",
           "node-n-trojan"
         ],
-        "tag": "group-g-fail-auto",
+        "tag": "prismray-auto-g-fail",
         "tolerance": 150,
         "type": "urltest",
         "url": "https://www.gstatic.com/generate_204"
@@ -502,7 +502,7 @@
         "default": "node-n-hy2",
         "interrupt_exist_connections": true,
         "outbounds": [
-          "group-g-fail-auto",
+          "prismray-auto-g-fail",
           "node-n-hy2",
           "node-n-trojan"
         ],

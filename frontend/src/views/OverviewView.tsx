@@ -899,6 +899,7 @@ export function OverviewView({ isActive = true }: { isActive?: boolean } = {}) {
                             activeGroup.load_balance_mode,
                             status?.capabilities?.native_load_balance !== false,
                             status?.capabilities?.native_load_balance_v2 !== false,
+                            isProxyRunning ? status?.live_lb_pools?.[activeGroup.id] : undefined,
                           );
                           const modeShort =
                             pool.mode === "round_robin"

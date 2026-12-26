@@ -530,43 +530,22 @@ pub async fn handle_put_session_policy(
         let pol = SessionPolicy::default();
         return Ok(Json(serde_json::to_value(pol).unwrap_or_default()));
     };
-    let mut pol = auth.session_policy();
-    if let Some(v) = req.idle_lock_minutes {
-        if !matches!(v, 0 | 5 | 15 | 30 | 60) {
-            return Err(ApiError::bad_request(
-                "空闲自动上锁时长仅支持：关闭(0)、5、15、30 或 60 分钟",
-            ));
-        }
-        if v > 0 && !auth.password_locked() {
-            return Err(ApiError::bad_request(
-                "请先启用启动密码锁，再配置空闲自动上锁",
-            ));
-        }
-        pol.idle_lock_minutes = v;
-    }
-    if let Some(v) = req.biometric_auto_prompt {
-        pol.biometric_auto_prompt = v;
-    }
-    if let Some(want_auto) = req.auto_start_proxy_when_locked {
-        if auth.appliance_supported() && want_auto != auth.appliance_auto_unlock_enabled() {
-            let auth_clone = auth.clone();
-            let pw = Zeroizing::new(req.current_password);
-            let ip = client_ip_str(connect_info);
-            tokio::task::spawn_blocking(move || {
-                auth_clone.set_appliance_auto_unlock(want_auto, &pw, &ip)
-            })
+    let patch = crate::auth::SessionPolicyPatch {
+        idle_lock_minutes: req.idle_lock_minutes,
+        auto_start_proxy_when_locked: req.auto_start_proxy_when_locked,
+        biometric_auto_prompt: req.biometric_auto_prompt,
+    };
+    let auth_save = auth.clone();
+    let pw = Zeroizing::new(req.current_password);
+    let ip = client_ip_str(connect_info);
+    let updated =
+        tokio::task::spawn_blocking(move || auth_save.update_session_policy(patch, &pw, &ip))
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_err(ApiError::bad_request)?;
-        }
-        pol.auto_start_proxy_when_locked = want_auto;
-    }
-    let auth_save = auth.clone();
-    tokio::task::spawn_blocking(move || auth_save.set_session_policy(pol))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(ApiError::internal)?;
-    let updated = auth.session_policy();
+            .map_err(|e| match e {
+                crate::auth::AuthPolicyError::BadRequest(msg) => ApiError::bad_request(msg),
+                crate::auth::AuthPolicyError::Internal(msg) => ApiError::internal(msg),
+            })?;
     Ok(Json(json!({
         "idle_lock_minutes": updated.idle_lock_minutes,
         "auto_start_proxy_when_locked": updated.auto_start_proxy_when_locked,

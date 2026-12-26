@@ -287,6 +287,18 @@ impl ClashClient {
             .await
     }
 
+    pub async fn get_mode(&self, timeout: Duration) -> Result<String, String> {
+        #[derive(Deserialize, Default)]
+        struct ConfigsResp {
+            #[serde(default)]
+            mode: String,
+        }
+        let resp: ConfigsResp = self
+            .do_json(Method::GET, "/configs", None::<&()>, timeout)
+            .await?;
+        Ok(resp.mode)
+    }
+
     pub async fn set_mode(&self, mode: &str, timeout: Duration) -> Result<(), String> {
         let body = serde_json::json!({ "mode": mode });
         self.do_void(Method::PATCH, "/configs", Some(&body), timeout)

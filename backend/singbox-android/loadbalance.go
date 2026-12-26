@@ -28,6 +28,7 @@ import (
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -46,6 +47,8 @@ const (
 	defaultLBMaxRetries      = 2
 	maxLBRetriesCap          = 7 // 1 initial attempt + 7 retries = 8 stack-allocated slots
 	lbProbeWorkers           = 6
+	lbManualRefreshMinGap    = 500 * time.Millisecond
+	lbEmergencyRefreshMinGap = 2 * time.Second
 )
 
 type loadBalanceOutboundOptions struct {
@@ -144,6 +147,16 @@ type lbActivePool struct {
 	refTags    []string
 }
 
+type lbPoolStatusSnapshot struct {
+	Tag      string   `json:"tag"`
+	Strategy string   `json:"strategy"`
+	MaxNodes int      `json:"max_nodes"`
+	Active   []string `json:"active"`
+	Reserve  []string `json:"reserve"`
+	Cooled   []string `json:"cooled"`
+	Failed   []string `json:"failed"`
+}
+
 // loadBalanceOutbound distributes connections per dial across a dynamically maintained
 // Top-N fastest healthy pool using round_robin, random, or Rendezvous (HRW) domain_hash
 // selection with DNS & affinity fast-paths, active URLTest probing, passive backoff,
@@ -171,14 +184,22 @@ type loadBalanceOutbound struct {
 	maxRetries      int
 	affinityDomains []string
 
-	members    []*lbMember
-	activePool atomic.Pointer[lbActivePool]
-	rrCounter  atomic.Uint64
+	members      []*lbMember
+	activePool   atomic.Pointer[lbActivePool]
+	rrTCPCounter atomic.Uint64
+	rrUDPCounter atomic.Uint64
 
 	started    atomic.Bool
 	lastActive atomic.Int64
 
 	probeMu sync.Mutex
+
+	refreshMu       sync.Mutex
+	refreshInFlight bool
+	refreshPending  bool
+	refreshDoneCh   chan struct{}
+	lastRefreshAt   time.Time
+	lastEmergencyAt time.Time
 
 	loopMu        sync.Mutex
 	probeCtx      context.Context
@@ -335,19 +356,21 @@ func (lb *loadBalanceOutbound) Start(stage adapter.StartStage, scope *adapter.Sc
 	case adapter.StartStateStarted:
 		lb.started.Store(true)
 		lb.lastActive.Store(time.Now().UnixNano())
-		if lb.interval > 0 && lb.probeURL != "" {
-			lb.loopMu.Lock()
-			if !lb.closed {
-				probeCtx, cancel := context.WithCancel(lb.ctx)
-				lb.probeCtx = probeCtx
-				lb.probeCancel = cancel
+		lb.loopMu.Lock()
+		if !lb.closed {
+			probeCtx, cancel := context.WithCancel(lb.ctx)
+			lb.probeCtx = probeCtx
+			lb.probeCancel = cancel
+			if lb.interval > 0 && lb.probeURL != "" {
 				lb.probeWG.Add(1)
 				go func() {
 					defer lb.probeWG.Done()
-					lb.probeAllMembers(probeCtx)
+					lb.TriggerRefresh(probeCtx, false)
 				}()
 			}
-			lb.loopMu.Unlock()
+		}
+		lb.loopMu.Unlock()
+		if lb.interval > 0 && lb.probeURL != "" {
 			lb.Touch()
 		}
 		if scope != nil {
@@ -445,7 +468,7 @@ func (lb *loadBalanceOutbound) InterfaceUpdated(ctx context.Context) {
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
-		lb.probeAllMembers(probeCtx)
+		lb.TriggerRefresh(probeCtx, true)
 	}()
 }
 
@@ -473,7 +496,7 @@ func (lb *loadBalanceOutbound) probeLoop(ctx context.Context, ticker *time.Ticke
 				lb.loopMu.Unlock()
 				return
 			}
-			lb.probeAllMembers(ctx)
+			lb.TriggerRefresh(ctx, false)
 		}
 	}
 }
@@ -482,11 +505,10 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 	if len(lb.members) == 0 {
 		return
 	}
-	if !lb.probeMu.TryLock() {
-		return
-	}
+	lb.probeMu.Lock()
 	defer lb.probeMu.Unlock()
 
+	probeURL := lb.effectiveProbeURL()
 	probeTimeout := lb.connectTimeout + 2*time.Second
 	if probeTimeout < 4*time.Second {
 		probeTimeout = 4 * time.Second
@@ -519,7 +541,7 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 					m.markProbeFailure()
 					continue
 				}
-				delay, err := runBoundedURLTest(ctx, probeTimeout, lb.probeURL, target)
+				delay, err := runBoundedURLTest(ctx, probeTimeout, probeURL, target)
 				if ctx.Err() != nil {
 					return
 				}
@@ -545,9 +567,288 @@ func (lb *loadBalanceOutbound) probeAllMembers(ctx context.Context) {
 		return
 	}
 	lb.rebuildActivePool()
+	lb.refreshMu.Lock()
+	lb.lastRefreshAt = time.Now()
+	lb.refreshMu.Unlock()
 	if lb.history != nil {
 		lb.history.NotifyUpdated()
 	}
+}
+
+func (lb *loadBalanceOutbound) StatusSnapshot() lbPoolStatusSnapshot {
+	pool := lb.activePool.Load()
+	if pool == nil {
+		pool = lb.rebuildActivePool()
+	}
+	now := time.Now().UnixNano()
+	snap := lbPoolStatusSnapshot{
+		Tag:      lb.Tag(),
+		Strategy: lb.strategy,
+		MaxNodes: lb.maxNodes,
+		Active:   make([]string, 0, len(pool.tcp)),
+		Reserve:  make([]string, 0, len(pool.reserveTCP)),
+		Cooled:   make([]string, 0),
+		Failed:   make([]string, 0),
+	}
+	seenActive := make(map[string]struct{}, len(pool.tcp)+len(pool.udp))
+	seenReserve := make(map[string]struct{}, len(pool.reserveTCP)+len(pool.reserveUDP))
+	seenCooled := make(map[string]struct{})
+	seenFailed := make(map[string]struct{})
+
+	for _, m := range lb.members {
+		if m.probeFailed.Load() {
+			if _, ok := seenFailed[m.tag]; !ok {
+				seenFailed[m.tag] = struct{}{}
+				snap.Failed = append(snap.Failed, m.tag)
+			}
+		} else if !m.isPassivelyHealthy(now) {
+			if _, ok := seenCooled[m.tag]; !ok {
+				seenCooled[m.tag] = struct{}{}
+				snap.Cooled = append(snap.Cooled, m.tag)
+			}
+		}
+	}
+
+	addActive := func(list []*lbMember) {
+		for _, m := range list {
+			if m.probeFailed.Load() || !m.isPassivelyHealthy(now) {
+				continue
+			}
+			if _, ok := seenActive[m.tag]; !ok {
+				seenActive[m.tag] = struct{}{}
+				snap.Active = append(snap.Active, m.tag)
+			}
+		}
+	}
+	addReserve := func(list []*lbMember) {
+		for _, m := range list {
+			if m.probeFailed.Load() || !m.isPassivelyHealthy(now) {
+				continue
+			}
+			if _, ok := seenActive[m.tag]; ok {
+				continue
+			}
+			if _, ok := seenReserve[m.tag]; !ok {
+				seenReserve[m.tag] = struct{}{}
+				snap.Reserve = append(snap.Reserve, m.tag)
+			}
+		}
+	}
+
+	// Reflect instant Top-N backfill in reported active/reserve sets when primary members are cooled.
+	addActive(pool.tcp)
+	addActive(pool.udp)
+	addReserve(pool.reserveTCP)
+	addReserve(pool.reserveUDP)
+	if lb.maxNodes > 0 && len(snap.Active) < lb.maxNodes && len(snap.Reserve) > 0 {
+		need := lb.maxNodes - len(snap.Active)
+		if need > len(snap.Reserve) {
+			need = len(snap.Reserve)
+		}
+		snap.Active = append(snap.Active, snap.Reserve[:need]...)
+		snap.Reserve = snap.Reserve[need:]
+	}
+	return snap
+}
+
+func (lb *loadBalanceOutbound) effectiveProbeURL() string {
+	if lb.probeURL != "" {
+		return lb.probeURL
+	}
+	return defaultLBProbeURL
+}
+
+// TriggerRefresh performs a rate-limited, coalesced active probe of all members without
+// restarting sing-box. Concurrent callers coalesce onto the in-flight pass plus at most one
+// trailing pass so state transitions occurring mid-probe are never missed.
+func (lb *loadBalanceOutbound) TriggerRefresh(ctx context.Context, force bool) lbPoolStatusSnapshot {
+	if len(lb.members) == 0 {
+		return lb.StatusSnapshot()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	minGap := lbEmergencyRefreshMinGap
+	if force {
+		minGap = lbManualRefreshMinGap
+	}
+
+	for {
+		lb.loopMu.Lock()
+		closed := lb.closed
+		if !closed && lb.probeCtx == nil {
+			base := lb.ctx
+			if base == nil {
+				base = context.Background()
+			}
+			probeCtx, cancel := context.WithCancel(base)
+			lb.probeCtx = probeCtx
+			lb.probeCancel = cancel
+		}
+		baseCtx := lb.probeCtx
+		lb.loopMu.Unlock()
+		if closed {
+			return lb.StatusSnapshot()
+		}
+
+		lb.refreshMu.Lock()
+		if lb.refreshInFlight {
+			if force {
+				lb.refreshPending = true
+			}
+			doneCh := lb.refreshDoneCh
+			lb.refreshMu.Unlock()
+			select {
+			case <-doneCh:
+				if !force {
+					return lb.StatusSnapshot()
+				}
+				// Re-check whether a trailing coalesced pass is still running for our request.
+				lb.refreshMu.Lock()
+				nextCh := lb.refreshDoneCh
+				stillRunning := lb.refreshInFlight
+				lb.refreshMu.Unlock()
+				if stillRunning && nextCh != nil {
+					select {
+					case <-nextCh:
+					case <-ctx.Done():
+					}
+				}
+				return lb.StatusSnapshot()
+			case <-ctx.Done():
+				return lb.StatusSnapshot()
+			}
+		}
+
+		if !lb.lastRefreshAt.IsZero() {
+			elapsed := time.Since(lb.lastRefreshAt)
+			if elapsed < minGap {
+				if !force {
+					lb.refreshMu.Unlock()
+					return lb.StatusSnapshot()
+				}
+				waitDur := minGap - elapsed
+				lb.refreshMu.Unlock()
+				timer := time.NewTimer(waitDur)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return lb.StatusSnapshot()
+				case <-baseCtx.Done():
+					timer.Stop()
+					return lb.StatusSnapshot()
+				}
+				continue
+			}
+		}
+
+		lb.refreshInFlight = true
+		lb.refreshPending = false
+		doneCh := make(chan struct{})
+		lb.refreshDoneCh = doneCh
+		lb.refreshMu.Unlock()
+
+		// Execute the shared coalesced probe loop on a tracked goroutine bound to baseCtx so
+		// Close() cleanly drains it and a short caller timeout does not abort an in-flight probe.
+		lb.loopMu.Lock()
+		if lb.closed {
+			lb.loopMu.Unlock()
+			lb.refreshMu.Lock()
+			close(doneCh)
+			lb.refreshInFlight = false
+			lb.refreshDoneCh = nil
+			lb.refreshMu.Unlock()
+			return lb.StatusSnapshot()
+		}
+		lb.probeWG.Add(1)
+		lb.loopMu.Unlock()
+
+		go func(firstDone chan struct{}) {
+			defer lb.probeWG.Done()
+			curDone := firstDone
+			for {
+				lb.probeAllMembers(baseCtx)
+				lb.refreshMu.Lock()
+				close(curDone)
+				lb.loopMu.Lock()
+				isClosed := lb.closed
+				lb.loopMu.Unlock()
+				if lb.refreshPending && !isClosed && baseCtx.Err() == nil {
+					lb.refreshPending = false
+					curDone = make(chan struct{})
+					lb.refreshDoneCh = curDone
+					lb.refreshMu.Unlock()
+					continue
+				}
+				lb.refreshInFlight = false
+				lb.refreshDoneCh = nil
+				lb.refreshMu.Unlock()
+				return
+			}
+		}(doneCh)
+
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+		}
+		return lb.StatusSnapshot()
+	}
+}
+
+func (lb *loadBalanceOutbound) scheduleEmergencyRefresh() {
+	if len(lb.members) == 0 {
+		return
+	}
+	lb.refreshMu.Lock()
+	if lb.refreshInFlight {
+		lb.refreshPending = true
+		lb.refreshMu.Unlock()
+		return
+	}
+	if !lb.lastEmergencyAt.IsZero() && time.Since(lb.lastEmergencyAt) < lbEmergencyRefreshMinGap {
+		lb.refreshMu.Unlock()
+		return
+	}
+	if !lb.lastRefreshAt.IsZero() && time.Since(lb.lastRefreshAt) < lbEmergencyRefreshMinGap {
+		lb.refreshMu.Unlock()
+		return
+	}
+	lb.lastEmergencyAt = time.Now()
+	lb.refreshMu.Unlock()
+
+	lb.loopMu.Lock()
+	if lb.closed {
+		lb.loopMu.Unlock()
+		return
+	}
+	if lb.probeCtx == nil {
+		base := lb.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		probeCtx, cancel := context.WithCancel(base)
+		lb.probeCtx = probeCtx
+		lb.probeCancel = cancel
+	}
+	probeCtx := lb.probeCtx
+	lb.probeWG.Add(1)
+	lb.loopMu.Unlock()
+
+	go func() {
+		defer lb.probeWG.Done()
+		lb.TriggerRefresh(probeCtx, false)
+	}()
+}
+
+func (lb *loadBalanceOutbound) hasExcludedFailedMembers() bool {
+	for _, m := range lb.members {
+		if m.probeFailed.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 type urlTestResult struct {
@@ -725,37 +1026,25 @@ func extractDomainFromContext(ctx context.Context, destination M.Socksaddr) stri
 	return ""
 }
 
-// commonSecondLevelTLDs covers widely used two-label public suffixes so eTLD+1 grouping
-// keeps sites like bbc.co.uk or yahoo.co.jp pinned to a single Rendezvous bucket.
-var commonSecondLevelTLDs = map[string]struct{}{
-	"co.uk": {}, "org.uk": {}, "ac.uk": {}, "gov.uk": {},
-	"com.cn": {}, "net.cn": {}, "org.cn": {}, "gov.cn": {}, "edu.cn": {},
-	"com.hk": {}, "org.hk": {}, "edu.hk": {}, "gov.hk": {},
-	"com.tw": {}, "org.tw": {}, "edu.tw": {}, "gov.tw": {}, "idv.tw": {},
-	"co.jp": {}, "ne.jp": {}, "or.jp": {}, "ac.jp": {}, "go.jp": {},
-	"co.kr": {}, "or.kr": {}, "go.kr": {},
-	"com.au": {}, "net.au": {}, "org.au": {}, "edu.au": {}, "gov.au": {},
-	"com.sg": {}, "org.sg": {}, "edu.sg": {}, "gov.sg": {},
-	"com.my": {}, "com.br": {}, "com.mx": {}, "com.tr": {}, "co.in": {},
-	"co.nz": {}, "co.za": {}, "co.id": {}, "com.vn": {}, "com.ua": {},
-}
-
+// extractLBHashKey normalizes a destination domain to its registrable domain (eTLD+1)
+// using the full Mozilla Public Suffix List (golang.org/x/net/publicsuffix).
+//
+// Private-suffix policy: both ICANN suffixes (e.g. co.uk, com.ar, co.il, com.tw) and
+// PSL private suffixes (e.g. github.io, pages.dev, cloudfront.net) are honored via
+// EffectiveTLDPlusOne so unrelated tenant sites under shared hosting domains receive
+// independent hash keys (a.github.io != b.github.io), while subdomains of the same site
+// stay pinned together (www.a.github.io == api.a.github.io == a.github.io). Explicit
+// affinity_domains are evaluated before this function and always take precedence.
 func extractLBHashKey(domain string, destination M.Socksaddr) string {
 	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	if d != "" {
 		if ip, err := netip.ParseAddr(d); err == nil {
 			return ip.Unmap().String()
 		}
-		parts := strings.Split(d, ".")
-		n := len(parts)
-		if n <= 2 {
-			return d
+		if etld1, err := publicsuffix.EffectiveTLDPlusOne(d); err == nil && etld1 != "" {
+			return etld1
 		}
-		lastTwo := parts[n-2] + "." + parts[n-1]
-		if _, isTwoLevel := commonSecondLevelTLDs[lastTwo]; isTwoLevel && n >= 3 {
-			return parts[n-3] + "." + lastTwo
-		}
-		return lastTwo
+		return d
 	}
 	if destination.Addr.IsValid() {
 		return destination.Addr.Unmap().String()
@@ -888,8 +1177,9 @@ func (lb *loadBalanceOutbound) pickCandidates(
 	if pool == nil {
 		pool = lb.rebuildActivePool()
 	}
+	isUDP := N.NetworkName(network) == N.NetworkUDP
 	var primary, reserve []*lbMember
-	if network == N.NetworkUDP {
+	if isUDP {
 		primary = pool.udp
 		reserve = pool.reserveUDP
 	} else {
@@ -933,10 +1223,14 @@ func (lb *loadBalanceOutbound) pickCandidates(
 
 	var resHealthyBuf [32]*lbMember
 	resHealthy := resHealthyBuf[:0]
-	if len(reserve) > 0 {
+	reserveNeed := max(lb.maxNodes, limit) - len(healthy)
+	if len(reserve) > 0 && reserveNeed > 0 {
 		for _, m := range reserve {
 			if m.isPassivelyHealthy(now) {
 				resHealthy = append(resHealthy, m)
+				if len(resHealthy) >= reserveNeed {
+					break
+				}
 			}
 		}
 	}
@@ -953,18 +1247,28 @@ func (lb *loadBalanceOutbound) pickCandidates(
 		resHealthy = resHealthy[need:]
 	}
 
+	rrCounter := &lb.rrTCPCounter
+	if isUDP {
+		rrCounter = &lb.rrUDPCounter
+	}
+
 	out := buf[:0]
 	var rrStart uint64
 	var rrInit bool
-	out = appendOrderedCandidates(out, healthy, limit, lb.strategy, &rrStart, &rrInit, &lb.rrCounter, hashKey, preferFastest)
+	out = appendOrderedCandidates(out, healthy, limit, lb.strategy, &rrStart, &rrInit, rrCounter, hashKey, preferFastest)
 
 	if len(out) < limit && len(resHealthy) > 0 {
 		// Spillover retries to remaining reserve fastest-healthy nodes before touching cooled primary nodes.
-		out = appendOrderedCandidates(out, resHealthy, limit, lb.strategy, &rrStart, &rrInit, &lb.rrCounter, hashKey, true)
+		out = appendOrderedCandidates(out, resHealthy, limit, lb.strategy, &rrStart, &rrInit, rrCounter, hashKey, true)
 	}
 
 	if len(out) < limit && len(cooled) > 0 {
-		out = appendOrderedCandidates(out, cooled, limit, lb.strategy, &rrStart, &rrInit, &lb.rrCounter, hashKey, true)
+		// All active and reserve members are currently in passive cooldown; if previously
+		// probe-failed members exist, kick off a rate-limited background refresh in parallel.
+		if len(healthy) == 0 && len(resHealthy) == 0 && lb.hasExcludedFailedMembers() {
+			lb.scheduleEmergencyRefresh()
+		}
+		out = appendOrderedCandidates(out, cooled, limit, lb.strategy, &rrStart, &rrInit, rrCounter, hashKey, true)
 	}
 	return out
 }
@@ -1035,6 +1339,7 @@ func (lb *loadBalanceOutbound) DialContext(ctx context.Context, network string, 
 			lb.logger.WarnContext(ctx, "outbound/load-balance[", lb.Tag(), "] ", member.tag, " failed (", err, "), retrying ", candidates[attempt+1].tag)
 		}
 	}
+	lb.scheduleEmergencyRefresh()
 	return nil, E.Cause(lastErr, "outbound/load-balance[", lb.Tag(), "] all ", len(candidates), " attempts failed")
 }
 
@@ -1083,5 +1388,6 @@ func (lb *loadBalanceOutbound) ListenPacket(ctx context.Context, destination M.S
 			lb.logger.WarnContext(ctx, "outbound/load-balance[", lb.Tag(), "] ", member.tag, " udp failed (", err, "), retrying ", candidates[attempt+1].tag)
 		}
 	}
+	lb.scheduleEmergencyRefresh()
 	return nil, E.Cause(lastErr, "outbound/load-balance[", lb.Tag(), "] all ", len(candidates), " udp attempts failed")
 }

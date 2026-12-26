@@ -15,7 +15,7 @@ use crate::config::models::Node;
 use crate::orchestrator::ProbeResult;
 use crate::singbox::compiler::{effective_load_balance_shards, group_uses_any_native_load_balance};
 use crate::singbox::outbounds::{
-    group_auto_tag, group_scoped_node_tag, group_tag, node_tag, validate_all_detours,
+    group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag, node_tag, validate_all_detours,
     validate_group_interval,
 };
 use crate::storage::{
@@ -687,6 +687,7 @@ impl ApiServer {
                 .map_err(|e| ApiError::internal(e.to_string()))?;
 
             if orch.status().running {
+                let mut need_native_lb_refresh = false;
                 {
                     let _op = self.op_mu.lock().await;
                     if !user_changed_selection
@@ -718,7 +719,9 @@ impl ApiServer {
                             sb_meta.has_load_balance,
                             sb_meta.has_load_balance_v2,
                         );
-                        if !native_lb {
+                        if native_lb {
+                            need_native_lb_refresh = true;
+                        } else {
                             let mut updated_lat_map = initial_lat_map.clone();
                             for (id, res) in &raw_results {
                                 let lat = if !res.error.is_empty() || res.latency_ms < 0 {
@@ -741,6 +744,18 @@ impl ApiServer {
                                     .await;
                             }
                         }
+                    }
+                }
+
+                if need_native_lb_refresh && norm_mode != "ping" {
+                    let lb_tag = group_lb_tag(&target.id);
+                    if orch.has_loaded_tag(&lb_tag) {
+                        let _ = orch
+                            .refresh_native_lb(
+                                Some(&lb_tag),
+                                Duration::from_millis((probe_timeout_ms + 3500) as u64),
+                            )
+                            .await;
                     }
                 }
 
@@ -794,21 +809,36 @@ pub async fn handle_post_groups(
         group.id = new_random_id("grp-");
     }
     validate_and_normalize_group_fields(&mut group).map_err(ApiError::bad_request)?;
-    if let Ok(mut existing) = s.store.list_groups() {
-        if group.sort_order <= 0 {
-            group.sort_order = (existing.len() + 1) as i32;
-        }
-        existing.push(group.clone());
-        validate_all_detours(&s.store.list_nodes(), &existing).map_err(ApiError::bad_request)?;
+    let mut existing = s
+        .store
+        .list_groups()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let prev_group = existing.iter().find(|g| g.id == group.id).cloned();
+    if group.sort_order <= 0 {
+        group.sort_order = (existing.len() + 1) as i32;
     }
+    if let Some(slot) = existing.iter_mut().find(|g| g.id == group.id) {
+        *slot = group.clone();
+    } else {
+        existing.push(group.clone());
+    }
+    validate_all_detours(&s.store.list_nodes(), &existing).map_err(ApiError::bad_request)?;
     s.store
         .save_group(group.clone())
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if s.ensure_orchestrator().status().running {
         let rs = s.runtime_state();
-        let _ = s
+        if let Err(err) = s
             .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-            .await;
+            .await
+        {
+            if let Some(prev) = prev_group {
+                let _ = s.store.save_group(prev);
+            } else {
+                let _ = s.store.delete_group(&group.id);
+            }
+            return Err(err);
+        }
     }
     Ok(Json(group))
 }
@@ -824,14 +854,25 @@ pub async fn handle_reorder_groups(
     Json(req): Json<ReorderGroupsReq>,
 ) -> Result<Json<Vec<Group>>, ApiError> {
     let _op = s.op_mu.lock().await;
+    let prev_order: Vec<String> = s
+        .store
+        .list_groups()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| g.id)
+        .collect();
     s.store
         .reorder_groups(&req.group_ids)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if s.ensure_orchestrator().status().running {
         let rs = s.runtime_state();
-        let _ = s
+        if let Err(err) = s
             .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-            .await;
+            .await
+        {
+            let _ = s.store.reorder_groups(&prev_order);
+            return Err(err);
+        }
     }
     let groups = s
         .store
@@ -852,30 +893,42 @@ pub async fn handle_put_group(
     let _op = s.op_mu.lock().await;
     group.id = id.to_string();
     validate_and_normalize_group_fields(&mut group).map_err(ApiError::bad_request)?;
-    if let Ok(existing) = s.store.list_groups() {
-        let mut candidate = Vec::with_capacity(existing.len() + 1);
-        let mut replaced = false;
-        for eg in existing {
-            if eg.id == group.id {
-                candidate.push(group.clone());
-                replaced = true;
-            } else {
-                candidate.push(eg);
-            }
-        }
-        if !replaced {
+    let existing = s
+        .store
+        .list_groups()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut prev_group: Option<Group> = None;
+    let mut candidate = Vec::with_capacity(existing.len() + 1);
+    let mut replaced = false;
+    for eg in existing {
+        if eg.id == group.id {
+            prev_group = Some(eg);
             candidate.push(group.clone());
+            replaced = true;
+        } else {
+            candidate.push(eg);
         }
-        validate_all_detours(&s.store.list_nodes(), &candidate).map_err(ApiError::bad_request)?;
     }
+    if !replaced {
+        candidate.push(group.clone());
+    }
+    validate_all_detours(&s.store.list_nodes(), &candidate).map_err(ApiError::bad_request)?;
     s.store
         .save_group(group.clone())
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if s.ensure_orchestrator().status().running {
         let rs = s.runtime_state();
-        let _ = s
+        if let Err(err) = s
             .reconcile_runtime(&rs.active_node_id, &rs.active_group_id, rs.tun_enabled)
-            .await;
+            .await
+        {
+            if let Some(prev) = prev_group {
+                let _ = s.store.save_group(prev);
+            } else {
+                let _ = s.store.delete_group(&group.id);
+            }
+            return Err(err);
+        }
     }
     Ok(Json(group))
 }

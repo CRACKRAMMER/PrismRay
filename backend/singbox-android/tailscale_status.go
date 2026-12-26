@@ -74,7 +74,7 @@ func startTailscaleRuntime(ctx context.Context, instance *box.Box, statusPath, s
 		}
 	}
 
-	ctrlSrv, ctrlErr := newCoreControlServer(ctrlAddr, ctrlToken, tsEp)
+	ctrlSrv, ctrlErr := newCoreControlServer(ctrlAddr, ctrlToken, tsEp, instance.Outbound())
 	if ctrlErr != nil {
 		fmt.Fprintf(os.Stderr, "WARN[0000] core control server failed on %s: %v\n", ctrlAddr, ctrlErr)
 	}

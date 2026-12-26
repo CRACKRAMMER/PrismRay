@@ -266,7 +266,10 @@ fn build_group_outbound(
             ob.insert("url".into(), json!(probe_url));
             ob.insert("interval".into(), json!(interval));
             ob.insert("tolerance".into(), json!(tol));
-            ob.insert("interrupt_exist_connections".into(), json!(true));
+            // Keep existing healthy TCP/UDP streams alive during periodic background latency
+            // re-ranking; dead-node eviction explicitly closes stale connections on failed tags,
+            // while outer selector switches (manual / Kill Switch) still interrupt immediately.
+            ob.insert("interrupt_exist_connections".into(), json!(false));
             if !idle_timeout.is_empty() {
                 ob.insert("idle_timeout".into(), json!(idle_timeout));
             }
@@ -306,7 +309,7 @@ fn build_group_outbound(
             ob.insert("url".into(), json!(probe_url));
             ob.insert("interval".into(), json!(interval));
             ob.insert("tolerance".into(), json!(tol));
-            ob.insert("interrupt_exist_connections".into(), json!(true));
+            ob.insert("interrupt_exist_connections".into(), json!(false));
             if !idle_timeout.is_empty() {
                 ob.insert("idle_timeout".into(), json!(idle_timeout));
             }
@@ -362,7 +365,7 @@ fn build_group_outbound(
             ob.insert("url".into(), json!(probe_url));
             ob.insert("interval".into(), json!(interval));
             ob.insert("tolerance".into(), json!(tol));
-            ob.insert("interrupt_exist_connections".into(), json!(true));
+            ob.insert("interrupt_exist_connections".into(), json!(false));
             if !idle_timeout.is_empty() {
                 ob.insert("idle_timeout".into(), json!(idle_timeout));
             }
@@ -431,16 +434,20 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         5
     };
     let connect_timeout_str = format!("{connect_timeout_sec}s");
-    // Floor direct TLS handshake_timeout at 5s (and +3s headroom for multi-hop clones)
-    // so jittery mobile/high-RTT links do not prematurely time out and trigger failover storms.
+    // Load-balance DialContext covers TCP connect + TLS/REALITY handshake; give 2x headroom
+    // (4..=10s) so evening cross-border handshakes (e.g. 4.8s) are not prematurely aborted and
+    // passively cooled down while genuinely blackholed nodes still fail over promptly.
+    let lb_connect_timeout_str = format!("{}s", (connect_timeout_sec * 2).clamp(4, 10));
+    // Give TLS/REALITY handshakes 2x connect_timeout headroom (5..=15s; +3s for multi-hop clones)
+    // so congested cross-border links do not suffer spurious TLS timeouts.
     let tls_handshake_timeout_owned = if (2..=30).contains(&input.connect_timeout_seconds) {
-        format!("{}s", connect_timeout_sec.max(5))
+        format!("{}s", (connect_timeout_sec * 2).clamp(5, 15))
     } else {
         String::new()
     };
     let tls_handshake_timeout_str = tls_handshake_timeout_owned.as_str();
     let chained_tls_handshake_timeout_owned = if (2..=30).contains(&input.connect_timeout_seconds) {
-        format!("{}s", (connect_timeout_sec.max(5) + 3).min(30))
+        format!("{}s", ((connect_timeout_sec * 2).clamp(5, 15) + 3).min(30))
     } else {
         String::new()
     };
@@ -616,7 +623,7 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 default_auto_interval,
                 input.high_latency_ms,
                 input.android_mode,
-                &connect_timeout_str,
+                &lb_connect_timeout_str,
                 input.supports_native_load_balance,
                 input.supports_native_load_balance_v2,
             );
@@ -746,7 +753,10 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
         high_latency_ms: i32,
         android_mode: bool,
         connect_timeout_str: &'a str,
+        lb_connect_timeout_str: &'a str,
         tls_handshake_timeout_str: &'a str,
+        supports_native_load_balance: bool,
+        supports_native_load_balance_v2: bool,
     }
 
     impl<'a> ScopedCtx<'a> {
@@ -808,10 +818,11 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                     }
                 }
                 let mut scoped_members = Vec::new();
+                let mut seen_scoped_members = HashSet::new();
                 let mut scoped_default = String::new();
                 for mid in &sub_g.node_ids {
                     let mtag = self.ensure_scoped_target(mid, scope, &eff_terminal, depth + 1);
-                    if !mtag.is_empty() {
+                    if !mtag.is_empty() && seen_scoped_members.insert(mtag.clone()) {
                         if sub_g.selected_node_id == *mid {
                             scoped_default = mtag.clone();
                         }
@@ -824,8 +835,10 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                 }
                 let sub_strat = canonical_group_strategy(&sub_g.strategy);
                 if sub_strat == "urltest" || sub_strat == "failover" {
-                    let auto_tag = self
-                        .unique_scoped_tag(format!("{scoped_group_tag}-auto"), terminal_detour_tag);
+                    let auto_tag = self.unique_scoped_tag(
+                        format!("{}{scope}", group_auto_tag(&sub_g.id)),
+                        terminal_detour_tag,
+                    );
                     let auto_ob = build_group_outbound(
                         &sub_g,
                         &auto_tag,
@@ -860,6 +873,11 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                     sel_ob.insert("interrupt_exist_connections".into(), json!(true));
                     self.outbounds.push(sel_ob);
                 } else {
+                    let eff_timeout = if sub_strat == "loadbalance" {
+                        self.lb_connect_timeout_str
+                    } else {
+                        self.connect_timeout_str
+                    };
                     let sub_ob = build_group_outbound(
                         &sub_g,
                         &scoped_group_tag,
@@ -869,9 +887,9 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
                         self.default_auto_interval,
                         self.high_latency_ms,
                         self.android_mode,
-                        self.connect_timeout_str,
-                        false,
-                        false,
+                        eff_timeout,
+                        self.supports_native_load_balance,
+                        self.supports_native_load_balance_v2,
                     );
                     self.outbounds.push(sub_ob);
                 }
@@ -950,7 +968,10 @@ pub fn compile(mut input: CompileInput) -> Result<CompileOutput, String> {
             high_latency_ms: input.high_latency_ms,
             android_mode: input.android_mode,
             connect_timeout_str: &connect_timeout_str,
+            lb_connect_timeout_str: &lb_connect_timeout_str,
             tls_handshake_timeout_str: chained_tls_handshake_timeout_owned.as_str(),
+            supports_native_load_balance: input.supports_native_load_balance,
+            supports_native_load_balance_v2: input.supports_native_load_balance_v2,
         };
 
         for g in &input.groups {
@@ -1446,8 +1467,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|o| o["tag"] == "lb-shard-glb-0")
-            .expect("missing lb-shard-glb-0");
+            .find(|o| o["tag"] == "prismray-shard-0-glb")
+            .expect("missing prismray-shard-0-glb");
         let obs: Vec<&str> = shard0["outbounds"]
             .as_array()
             .unwrap()
@@ -1525,18 +1546,19 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|o| o["tag"] == "group-gf-auto")
-            .expect("missing group-gf-auto");
+            .find(|o| o["tag"] == "prismray-auto-gf")
+            .expect("missing prismray-auto-gf");
         let tol = auto["tolerance"].as_u64().unwrap();
         assert!(tol <= 30000, "tolerance {tol} risks u16 overflow");
-        // Runtime connect_timeout_seconds also populates tls.handshake_timeout.
+        assert_eq!(auto["interrupt_exist_connections"], false);
+        // Runtime connect_timeout_seconds=5 gives 2x (10s) TLS handshake headroom.
         let n1 = doc["outbounds"]
             .as_array()
             .unwrap()
             .iter()
             .find(|o| o["tag"] == "node-n1")
             .unwrap();
-        assert_eq!(n1["tls"]["handshake_timeout"], "5s");
+        assert_eq!(n1["tls"]["handshake_timeout"], "10s");
     }
 
     #[test]
@@ -1576,7 +1598,7 @@ mod tests {
         assert!(native_v2.lb_shard_targets.is_empty());
         assert_eq!(
             native_v2.lb_native_selectors.get("glb").map(String::as_str),
-            Some("group-glb-lb")
+            Some("prismray-lb-glb")
         );
         let doc: Value = serde_json::from_slice(&native_v2.raw).unwrap();
         let outer = doc["outbounds"]
@@ -1586,16 +1608,17 @@ mod tests {
             .find(|o| o["tag"] == "group-glb")
             .expect("missing outer selector group-glb");
         assert_eq!(outer["type"], "selector");
-        assert_eq!(outer["default"], "group-glb-lb");
+        assert_eq!(outer["default"], "prismray-lb-glb");
         let inner = doc["outbounds"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|o| o["tag"] == "group-glb-lb")
-            .expect("missing inner load-balance group-glb-lb");
+            .find(|o| o["tag"] == "prismray-lb-glb")
+            .expect("missing inner load-balance prismray-lb-glb");
         assert_eq!(inner["type"], "load-balance");
         assert_eq!(inner["strategy"], "domain_hash");
         assert_eq!(inner["max_nodes"], 2);
+        assert_eq!(inner["connect_timeout"], "10s");
         assert!(inner.get("affinity_domains").is_some());
 
         // v1 only: random compiles without v2-only fields; domain_hash falls back to regex shards.
@@ -1605,7 +1628,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|o| o["tag"] == "group-glb-lb")
+            .find(|o| o["tag"] == "prismray-lb-glb")
             .expect("missing v1 inner load-balance");
         assert_eq!(v1_inner["type"], "load-balance");
         assert_eq!(v1_inner["strategy"], "random");
@@ -1631,5 +1654,127 @@ mod tests {
             .find(|o| o["tag"] == "group-glb")
             .unwrap();
         assert_eq!(fb_grp["type"], "urltest");
+        assert_eq!(fb_grp["interrupt_exist_connections"], false);
+    }
+
+    #[test]
+    fn r1_internal_tags_never_collide_with_conflicting_user_group_ids() {
+        let nodes = vec![
+            dummy_trojan("n1", "198.51.100.1"),
+            dummy_trojan("n2", "198.51.100.2"),
+        ];
+        let mut groups = vec![
+            Group {
+                id: "team".into(),
+                name: "Team LB".into(),
+                strategy: "loadbalance".into(),
+                load_balance_mode: "round_robin".into(),
+                node_ids: vec!["n1".into(), "n2".into()],
+                ..Default::default()
+            },
+            Group {
+                id: "team-lb".into(),
+                name: "Team LB Selector".into(),
+                strategy: "selector".into(),
+                node_ids: vec!["n1".into(), "n2".into()],
+                ..Default::default()
+            },
+            Group {
+                id: "pool".into(),
+                name: "Pool Auto".into(),
+                strategy: "urltest".into(),
+                node_ids: vec!["n1".into(), "n2".into()],
+                ..Default::default()
+            },
+            Group {
+                id: "pool-auto".into(),
+                name: "Pool Auto Selector".into(),
+                strategy: "selector".into(),
+                node_ids: vec!["n1".into(), "n2".into()],
+                ..Default::default()
+            },
+        ];
+        for reversed in [false, true] {
+            if reversed {
+                groups.reverse();
+            }
+            for native_v2 in [true, false] {
+                let out = compile(CompileInput {
+                    nodes: nodes.clone(),
+                    groups: groups.clone(),
+                    active_group_id: "team".into(),
+                    routing: RoutingProfile::default_profile(),
+                    mixed_listen: "127.0.0.1".into(),
+                    mixed_port: 10808,
+                    clash_api_port: 9090,
+                    clash_api_secret: "sec".into(),
+                    supports_native_load_balance: native_v2,
+                    supports_native_load_balance_v2: native_v2,
+                    force_remote_rules: true,
+                    ..Default::default()
+                })
+                .unwrap();
+                let doc: Value = serde_json::from_slice(&out.raw).unwrap();
+                let obs = doc["outbounds"].as_array().unwrap();
+                let mut seen = HashSet::new();
+                for ob in obs {
+                    let tag = ob["tag"].as_str().unwrap();
+                    assert!(
+                        seen.insert(tag.to_string()),
+                        "duplicate outbound tag {tag} (reversed={reversed}, native_v2={native_v2})"
+                    );
+                }
+                assert!(seen.contains("group-team"));
+                assert!(seen.contains("group-team-lb"));
+                assert!(seen.contains("group-pool"));
+                assert!(seen.contains("group-pool-auto"));
+                assert!(seen.contains("prismray-auto-pool"));
+                if native_v2 {
+                    assert!(seen.contains("prismray-lb-team"));
+                } else {
+                    assert!(seen.contains("prismray-shard-0-team"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loadbalance_group_supported_as_upstream_detour() {
+        let mut landing = dummy_trojan("landing", "198.51.100.99");
+        landing.detour_id = "g-front-lb".into();
+        let out = compile(CompileInput {
+            nodes: vec![
+                dummy_trojan("f1", "198.51.100.1"),
+                dummy_trojan("f2", "198.51.100.2"),
+                landing,
+            ],
+            groups: vec![Group {
+                id: "g-front-lb".into(),
+                name: "Front LB".into(),
+                strategy: "loadbalance".into(),
+                load_balance_mode: "round_robin".into(),
+                node_ids: vec!["f1".into(), "f2".into()],
+                ..Default::default()
+            }],
+            active_node_id: "landing".into(),
+            routing: RoutingProfile::default_profile(),
+            mixed_listen: "127.0.0.1".into(),
+            mixed_port: 10808,
+            clash_api_port: 9090,
+            clash_api_secret: "sec".into(),
+            supports_native_load_balance: true,
+            supports_native_load_balance_v2: true,
+            force_remote_rules: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let doc: Value = serde_json::from_slice(&out.raw).unwrap();
+        let landing_ob = doc["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "node-landing")
+            .unwrap();
+        assert_eq!(landing_ob["detour"], "group-g-front-lb");
     }
 }

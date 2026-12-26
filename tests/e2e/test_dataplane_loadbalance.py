@@ -94,8 +94,8 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     compiled = json.loads(cfg_resp["config"])
                     outer_ob = next(o for o in compiled["outbounds"] if o.get("tag") == "group-g-lb-rand")
                     self.assertEqual(outer_ob["type"], "selector")
-                    self.assertEqual(outer_ob["default"], "group-g-lb-rand-lb")
-                    lb_ob = next(o for o in compiled["outbounds"] if o.get("tag") == "group-g-lb-rand-lb")
+                    self.assertEqual(outer_ob["default"], "prismray-lb-g-lb-rand")
+                    lb_ob = next(o for o in compiled["outbounds"] if o.get("tag") == "prismray-lb-g-lb-rand")
                     self.assertEqual(lb_ob["type"], "load-balance")
                     self.assertEqual(lb_ob["strategy"], "random")
                     self.assertNotIn("max_nodes", lb_ob)
@@ -369,8 +369,8 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     doc = json.loads(resp["config"])
                     outer = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-dh")
                     self.assertEqual(outer["type"], "selector")
-                    self.assertEqual(outer["default"], "group-g-dh-lb")
-                    inner = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-dh-lb")
+                    self.assertEqual(outer["default"], "prismray-lb-g-dh")
+                    inner = next(o for o in doc["outbounds"] if o.get("tag") == "prismray-lb-g-dh")
                     self.assertEqual(inner["type"], "load-balance")
                     self.assertEqual(inner["strategy"], "domain_hash")
                     self.assertNotIn("max_nodes", inner)
@@ -486,7 +486,7 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     st_c, resp = stack.api("GET", "/config/compiled")
                     self.assertEqual(st_c, 200, resp)
                     doc = json.loads(resp["config"])
-                    lb_ob = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-topn-lb")
+                    lb_ob = next(o for o in doc["outbounds"] if o.get("tag") == "prismray-lb-g-topn")
                     self.assertEqual(lb_ob["type"], "load-balance")
                     self.assertEqual(lb_ob["strategy"], "round_robin")
                     self.assertEqual(lb_ob.get("max_nodes"), 2)
@@ -595,7 +595,7 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                     doc = json.loads(resp["config"])
                     outer = next(o for o in doc["outbounds"] if o.get("tag") == "group-g-lb-ks")
                     self.assertEqual(outer["type"], "selector")
-                    self.assertIn("group-g-lb-ks-lb", outer["outbounds"])
+                    self.assertIn("prismray-lb-g-lb-ks", outer["outbounds"])
                     self.assertIn("block-out", outer["outbounds"])
 
                     code, _, _ = socks5_http_get(
@@ -646,7 +646,7 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                         "Kill Switch must block CUSTOM_DOMAIN at outer selector group-g-lb-ks without hitting n2",
                     )
 
-                    # Run recovery probe -> outer thin selector restores group-g-lb-ks-lb
+                    # Run recovery probe -> outer thin selector restores prismray-lb-g-lb-ks
                     st_np, _ = stack.api(
                         "POST",
                         "/nodes/probe",
@@ -663,7 +663,7 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                         st_cl, grp_state = stack.clash_api_get("/proxies/group-g-lb-ks")
                         if st_cl != 200 or not isinstance(grp_state, dict):
                             return False
-                        if grp_state.get("now") != "group-g-lb-ks-lb":
+                        if grp_state.get("now") != "prismray-lb-g-lb-ks":
                             return False
                         try:
                             c, _, _ = socks5_http_get(
@@ -680,6 +680,252 @@ class DataPlaneLoadBalanceE2ETests(unittest.TestCase):
                 finally:
                     n1.close()
                     n2.close()
+        finally:
+            origin.close()
+
+    def test_r1_conflicting_group_ids_and_r2_manual_probe_recovers_without_restart(self) -> None:
+        origin = RangeDownloadServer("r1-r2-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                host_map = {
+                    DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port),
+                    CUSTOM_DOMAIN: ("127.0.0.1", origin.port),
+                }
+                n_a = MockProxyNode("r12-a", pki=stack.pki, host_map=host_map, mode="healthy")
+                n_b = MockProxyNode("r12-b", pki=stack.pki, host_map=host_map, mode="reset")
+                n_c = MockProxyNode("r12-c", pki=stack.pki, host_map=host_map, mode="healthy")
+                try:
+                    for n in (n_a, n_b, n_c):
+                        st, body = stack.api("POST", "/nodes", n.as_prismray_node())
+                        self.assertEqual(st, 200, body)
+
+                    # R1: LB group "team" alongside selector group "team-lb" must never collide.
+                    st, g1 = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "team",
+                            "name": "TeamLB",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "round_robin",
+                            "load_balance_shards": 1,
+                            "interval": "10m",
+                            "node_ids": [n_a.node_id, n_b.node_id],
+                        },
+                    )
+                    self.assertEqual(st, 200, g1)
+                    st, g2 = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "team-lb",
+                            "name": "TeamSelectorSuffix",
+                            "strategy": "selector",
+                            "selected_node_id": n_c.node_id,
+                            "node_ids": [n_c.node_id],
+                        },
+                    )
+                    self.assertEqual(st, 200, g2)
+
+                    stack.configure_e2e_defaults(
+                        connect_timeout_seconds=2,
+                        custom_rules=[
+                            {
+                                "id": "rule-team-lb-suffix",
+                                "name": "RouteToSuffixSelector",
+                                "enabled": True,
+                                "domain_suffix": [CUSTOM_DOMAIN],
+                                "outbound": "team-lb",
+                            }
+                        ],
+                    )
+                    stack.start_group("team")
+
+                    # Wait for startup probe so n_a is active and n_b is marked probeFailed.
+                    self.assertTrue(
+                        wait_until(
+                            lambda: n_a.snapshot_stats()["probe_completed"] >= 1
+                            and n_b.snapshot_stats()["total_connects"] >= 1,
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"Initial LB startup probe did not complete\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.25)
+
+                    # Both groups serve traffic cleanly without collision.
+                    code1, _, _ = socks5_http_get(
+                        stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code1, 200)
+                    code2, _, _ = socks5_http_get(
+                        stack.mixed_port, CUSTOM_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code2, 200)
+                    self.assertGreaterEqual(
+                        n_c.snapshot_stats()["host_connects"].get(CUSTOM_DOMAIN, 0), 1
+                    )
+
+                    def initial_pool_ready() -> dict[str, object] | None:
+                        st_p, status_doc = stack.api("GET", "/process/status")
+                        if st_p != 200 or not isinstance(status_doc, dict):
+                            return None
+                        pool = (status_doc.get("live_lb_pools") or {}).get("team") or {}
+                        if pool.get("active") == [n_a.node_id] and n_b.node_id in (pool.get("failed") or []):
+                            return status_doc
+                        return None
+
+                    status0 = wait_until(initial_pool_ready, timeout=5.0, interval=0.25)
+                    self.assertIsNotNone(
+                        status0,
+                        f"Expected live_lb_pools['team'] active=[{n_a.node_id}] failed=[{n_b.node_id}], "
+                        f"got {stack.api('GET', '/process/status')[1]}",
+                    )
+                    pid_before = status0.get("singbox_pid", 0)
+                    self.assertGreater(pid_before, 0)
+
+                    # R2: Flip health (A fails, B becomes healthy) and run manual /groups/team/probe.
+                    n_a.set_mode("reset")
+                    n_b.set_mode("healthy")
+                    n_b.reset_stats()
+                    st_pr, pr_body = stack.api(
+                        "POST", "/groups/team/probe", {"mode": "urltest"}, timeout=15.0
+                    )
+                    self.assertEqual(st_pr, 200, pr_body)
+
+                    # Business traffic must recover onto n_b immediately without restarting sing-box!
+                    code3, _, _ = socks5_http_get(
+                        stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code3, 200)
+                    self.assertGreaterEqual(
+                        n_b.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0), 1
+                    )
+                    st_p1, status1 = stack.api("GET", "/process/status")
+                    self.assertEqual(st_p1, 200, status1)
+                    self.assertEqual(
+                        status1.get("singbox_pid"),
+                        pid_before,
+                        "R2 recovery must not restart sing-box",
+                    )
+                    live_pools1 = status1.get("live_lb_pools") or {}
+                    self.assertEqual((live_pools1.get("team") or {}).get("active"), [n_b.node_id])
+
+                    # Flip back (B fails, A healthy) and recover via POST /nodes/probe (single-node probe path).
+                    n_b.set_mode("reset")
+                    n_a.set_mode("healthy")
+                    n_a.reset_stats()
+                    st_np, np_body = stack.api(
+                        "POST",
+                        "/nodes/probe",
+                        {"node_ids": [n_a.node_id], "mode": "urltest"},
+                        timeout=15.0,
+                    )
+                    self.assertEqual(st_np, 200, np_body)
+                    code4, _, _ = socks5_http_get(
+                        stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                    )
+                    self.assertEqual(code4, 200)
+                    self.assertGreaterEqual(
+                        n_a.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0), 1
+                    )
+                    st_p2, status2 = stack.api("GET", "/process/status")
+                    self.assertEqual(st_p2, 200, status2)
+                    self.assertEqual(status2.get("singbox_pid"), pid_before)
+                finally:
+                    n_a.close()
+                    n_b.close()
+                    n_c.close()
+        finally:
+            origin.close()
+
+    def test_load_balance_group_supported_as_upstream_detour(self) -> None:
+        origin = RangeDownloadServer("lb-detour-origin", payload_size=4096)
+        try:
+            with PrismRayStack(with_pki=True) as stack:
+                assert stack.pki is not None
+                # Landing node connects to origin; relay nodes forward to landing node.
+                landing = MockProxyNode(
+                    "lb-dt-landing",
+                    pki=stack.pki,
+                    host_map={DOWNLOAD_DOMAIN: ("127.0.0.1", origin.port)},
+                )
+                relay_host_map = {
+                    "landing.e2e.invalid": ("127.0.0.1", landing.port),
+                }
+                relays = [
+                    MockProxyNode(f"lb-dt-r{i}", pki=stack.pki, host_map=relay_host_map)
+                    for i in (1, 2)
+                ]
+                try:
+                    stack.configure_e2e_defaults(connect_timeout_seconds=2)
+                    for r in relays:
+                        st, body = stack.api("POST", "/nodes", r.as_prismray_node())
+                        self.assertEqual(st, 200, body)
+
+                    st, g_rel = stack.api(
+                        "POST",
+                        "/groups",
+                        {
+                            "id": "g-lb-relay",
+                            "name": "LBRelay",
+                            "strategy": "loadbalance",
+                            "load_balance_mode": "round_robin",
+                            "node_ids": [r.node_id for r in relays],
+                        },
+                    )
+                    self.assertEqual(st, 200, g_rel)
+
+                    landing_doc = landing.as_prismray_node()
+                    landing_doc["address"] = "landing.e2e.invalid"
+                    landing_doc["detour_id"] = "g-lb-relay"
+                    st, body = stack.api("POST", "/nodes", landing_doc)
+                    self.assertEqual(st, 200, body)
+
+                    st_conn, conn_resp = stack.api(
+                        "POST",
+                        "/process/connect",
+                        {"node_id": landing.node_id, "tun": False},
+                        timeout=20.0,
+                    )
+                    self.assertEqual(st_conn, 200, conn_resp)
+
+                    self.assertTrue(
+                        wait_until(
+                            lambda: all(r.snapshot_stats()["probe_completed"] >= 1 for r in relays),
+                            timeout=10.0,
+                            interval=0.15,
+                        ),
+                        f"LB relay startup probe did not complete\n{stack.dump_diagnostics()}",
+                    )
+                    time.sleep(0.25)
+                    for r in relays:
+                        r.reset_stats()
+                    landing.reset_stats()
+
+                    for _ in range(6):
+                        code, _, _ = socks5_http_get(
+                            stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0
+                        )
+                        self.assertEqual(code, 200)
+
+                    self.assertEqual(
+                        landing.snapshot_stats()["host_connects"].get(DOWNLOAD_DOMAIN, 0), 6
+                    )
+                    relay_hits = [
+                        r.snapshot_stats()["host_connects"].get("landing.e2e.invalid", 0)
+                        for r in relays
+                    ]
+                    self.assertEqual(
+                        relay_hits,
+                        [3, 3],
+                        f"Expected upstream LB detour to balance across both relays [3, 3], got {relay_hits}",
+                    )
+                finally:
+                    landing.close()
+                    for r in relays:
+                        r.close()
         finally:
             origin.close()
 

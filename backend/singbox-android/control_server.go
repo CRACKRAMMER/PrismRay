@@ -61,10 +61,11 @@ type tailscalePingResponse struct {
 }
 
 type coreControlServer struct {
-	token string
-	tsEp  adapter.TailscaleEndpoint
-	srv   *http.Server
-	ln    net.Listener
+	token  string
+	tsEp   adapter.TailscaleEndpoint
+	outMgr adapter.OutboundManager
+	srv    *http.Server
+	ln     net.Listener
 
 	mu         sync.RWMutex
 	lastStatus *tailscaleStatusSnapshot
@@ -102,7 +103,7 @@ func sanitizeTaildropFileName(raw string) (string, error) {
 	return name, nil
 }
 
-func newCoreControlServer(addr, token string, tsEp adapter.TailscaleEndpoint) (*coreControlServer, error) {
+func newCoreControlServer(addr, token string, tsEp adapter.TailscaleEndpoint, outMgr adapter.OutboundManager) (*coreControlServer, error) {
 	addr = strings.TrimSpace(addr)
 	token = strings.TrimSpace(token)
 	if addr == "" || token == "" {
@@ -118,6 +119,7 @@ func newCoreControlServer(addr, token string, tsEp adapter.TailscaleEndpoint) (*
 	cs := &coreControlServer{
 		token:     token,
 		tsEp:      tsEp,
+		outMgr:    outMgr,
 		ln:        ln,
 		lastInbox: taildropInboxSnapshot{Files: []taildropFileSnapshot{}},
 	}
@@ -199,6 +201,8 @@ func (c *coreControlServer) handler() http.Handler {
 	mux.HandleFunc("POST /tailscale/taildrop/send", c.handleTaildropSend)
 	mux.HandleFunc("GET /tailscale/taildrop/file/{name}", c.handleTaildropFile)
 	mux.HandleFunc("DELETE /tailscale/taildrop/file/{name}", c.handleTaildropFile)
+	mux.HandleFunc("GET /load-balance/status", c.handleLoadBalanceStatus)
+	mux.HandleFunc("POST /load-balance/refresh", c.handleLoadBalanceRefresh)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !c.authorized(r) {
@@ -522,4 +526,89 @@ func (c *coreControlServer) handleTaildropFile(w http.ResponseWriter, r *http.Re
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
 	}
 	_, _ = io.Copy(w, rc)
+}
+
+func (c *coreControlServer) findLoadBalanceOutbounds(targetTag string) []*loadBalanceOutbound {
+	if c.outMgr == nil {
+		return nil
+	}
+	targetTag = strings.TrimSpace(targetTag)
+	if targetTag != "" {
+		ob, ok := c.outMgr.Outbound(targetTag)
+		if !ok {
+			return nil
+		}
+		lb, ok := ob.(*loadBalanceOutbound)
+		if !ok {
+			return nil
+		}
+		return []*loadBalanceOutbound{lb}
+	}
+	outbounds := c.outMgr.Outbounds()
+	res := make([]*loadBalanceOutbound, 0, 4)
+	for _, ob := range outbounds {
+		if lb, ok := ob.(*loadBalanceOutbound); ok {
+			res = append(res, lb)
+		}
+	}
+	return res
+}
+
+func (c *coreControlServer) handleLoadBalanceStatus(w http.ResponseWriter, r *http.Request) {
+	targetTag := strings.TrimSpace(r.URL.Query().Get("tag"))
+	lbs := c.findLoadBalanceOutbounds(targetTag)
+	groups := make(map[string]lbPoolStatusSnapshot, len(lbs))
+	for _, lb := range lbs {
+		groups[lb.Tag()] = lb.StatusSnapshot()
+	}
+	writeCtrlJSON(w, http.StatusOK, map[string]any{
+		"groups": groups,
+	})
+}
+
+func (c *coreControlServer) handleLoadBalanceRefresh(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Tag string `json:"tag"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+	}
+	targetTag := strings.TrimSpace(req.Tag)
+	lbs := c.findLoadBalanceOutbounds(targetTag)
+	if targetTag != "" && len(lbs) == 0 {
+		http.Error(w, "load-balance outbound not found", http.StatusNotFound)
+		return
+	}
+
+	refreshCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	groups := make(map[string]lbPoolStatusSnapshot, len(lbs))
+	var wg sync.WaitGroup
+	for _, lb := range lbs {
+		wg.Add(1)
+		go func(inst *loadBalanceOutbound) {
+			defer wg.Done()
+			snap := inst.TriggerRefresh(refreshCtx, true)
+			mu.Lock()
+			groups[inst.Tag()] = snap
+			mu.Unlock()
+		}(lb)
+	}
+	wg.Wait()
+
+	writeCtrlJSON(w, http.StatusOK, map[string]any{
+		"groups": groups,
+	})
 }

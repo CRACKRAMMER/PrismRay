@@ -864,6 +864,11 @@ impl ApiServer {
         } else {
             HashMap::new()
         };
+        let live_lb_pools = if st.running {
+            orch.native_lb_status(Duration::from_millis(500)).await
+        } else {
+            HashMap::new()
+        };
         if !active_group_id.is_empty() {
             let mut selected_node_id = String::new();
             if let Ok(groups) = self.store.list_groups() {
@@ -956,6 +961,7 @@ impl ApiServer {
             "active_group_name": active_group_name,
             "active_resolved_node_name": active_resolved_node_name,
             "live_group_nodes": live_group_nodes,
+            "live_lb_pools": live_lb_pools,
             "active_tag": st.active_tag,
             "tun_enabled": st.tun_enabled,
             "tproxy_enabled": tproxy_active,

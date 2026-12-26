@@ -1486,6 +1486,18 @@ export function ProxiesView() {
             <div ref={groupListRef} className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,19rem),1fr))] gap-3">
               {displayedGroups.map((g, idx) => {
                 const strat = canonicalStrategy(g.strategy);
+                const lbPool =
+                  strat === "loadbalance"
+                    ? computeLoadBalancePool(
+                        g.node_ids || [],
+                        nodeMap,
+                        g.load_balance_shards,
+                        g.load_balance_mode,
+                        nativeLbV1,
+                        nativeLbV2,
+                        isProxyRunning ? status?.live_lb_pools?.[g.id] : undefined,
+                      )
+                    : null;
                 const dragging = groupDragIndex === idx;
                 return (
                   <div
@@ -1645,23 +1657,16 @@ export function ProxiesView() {
                               })}
                         </span>
                       ) : null}
-                      {strat === "loadbalance"
+                      {lbPool
                         ? (() => {
-                            const lbPool = computeLoadBalancePool(
-                              g.node_ids || [],
-                              nodeMap,
-                              g.load_balance_shards,
-                              g.load_balance_mode,
-                              nativeLbV1,
-                              nativeLbV2,
-                            );
                             const poolTotal = lbPool.healthyCount > 0 ? lbPool.healthyCount : lbPool.totalCount;
-                            const countText = lbPool.limitedTopN
-                              ? tr("proxies.loadBalanceCountTopN", {
-                                  active: lbPool.activeCount,
-                                  total: poolTotal,
-                                })
-                              : tr("proxies.loadBalanceCountAll", { count: lbPool.activeCount });
+                            const countText =
+                              lbPool.limitedTopN || (lbPool.activeCount === 0 && lbPool.totalCount > 0)
+                                ? tr("proxies.loadBalanceCountTopN", {
+                                    active: lbPool.activeCount,
+                                    total: poolTotal,
+                                  })
+                                : tr("proxies.loadBalanceCountAll", { count: lbPool.activeCount });
                             const modeBadgeText =
                               lbPool.mode === "random"
                                 ? tr("proxies.loadBalanceModeBadgeRandom", { count: countText })
@@ -1672,6 +1677,18 @@ export function ProxiesView() {
                               <>
                                 <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300 tabular-nums">
                                   {modeBadgeText}
+                                </span>
+                                <span
+                                  className={[
+                                    "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] leading-none",
+                                    lbPool.source === "live"
+                                      ? "border-primary/35 bg-primary/10 text-primary"
+                                      : "border-border bg-background text-muted-foreground",
+                                  ].join(" ")}
+                                >
+                                  {lbPool.source === "live"
+                                    ? tr("proxies.loadBalancePoolLiveBadge")
+                                    : tr("proxies.loadBalancePoolEstimatedBadge")}
                                 </span>
                                 {lbPool.degradedLegacy ? (
                                   <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300">
@@ -1692,11 +1709,11 @@ export function ProxiesView() {
                       ) : null}
                     </div>
 
-                    {strat === "loadbalance" ? (
+                    {lbPool ? (
                       <p className="text-[11px] leading-snug text-muted-foreground">
-                        {g.load_balance_mode === "random"
+                        {lbPool.mode === "random"
                           ? tr("proxies.lbRandomReadonlyHint")
-                          : g.load_balance_mode === "round_robin"
+                          : lbPool.mode === "round_robin"
                             ? tr("proxies.lbRoundRobinReadonlyHint")
                             : tr("proxies.lbReadonlyHint")}
                       </p>
@@ -1704,17 +1721,6 @@ export function ProxiesView() {
 
                     {(() => {
                       const liveNodeId = isProxyRunning ? status?.live_group_nodes?.[g.id] : undefined;
-                      const lbPool =
-                        strat === "loadbalance"
-                          ? computeLoadBalancePool(
-                              g.node_ids || [],
-                              nodeMap,
-                              g.load_balance_shards,
-                              g.load_balance_mode,
-                              nativeLbV1,
-                              nativeLbV2,
-                            )
-                          : null;
                       return (
                         <div className="flex flex-wrap gap-1.5">
                           {(g.node_ids || []).map((nid, idx) => {
@@ -1725,15 +1731,28 @@ export function ProxiesView() {
                             if (strat === "loadbalance" && lbPool) {
                               const activeRank = lbPool.activeRankMap.get(nid);
                               const reserveRank = lbPool.reserveRankMap.get(nid);
+                              const isCooled = lbPool.cooledSet.has(nid);
+                              const isFailed = lbPool.failedSet.has(nid);
+                              const liveStatusNote = isFailed
+                                ? ` · ${tr("proxies.loadBalanceFailedTag")}`
+                                : isCooled
+                                  ? ` · ${tr("proxies.loadBalanceCooledTag")}`
+                                  : reserveRank
+                                    ? ` · ${tr("proxies.loadBalanceReserveRank", { rank: reserveRank })}`
+                                    : "";
                               return (
                                 <div
                                   key={nid}
-                                  title={`${node.user_alias || node.name} · ${nodeHealthLabel(healthState)} (${formatLatency(node.latency)})`}
+                                  title={`${node.user_alias || node.name} · ${nodeHealthLabel(healthState)} (${formatLatency(node.latency)})${liveStatusNote}`}
                                   className={[
                                     "inline-flex max-w-full select-none items-center gap-1.5 rounded-lg border px-2 py-1 text-left font-sans text-xs leading-none tabular-nums",
                                     activeRank
                                       ? "border-emerald-500/35 bg-emerald-500/8 text-foreground"
-                                      : "border-border/70 bg-background/70 text-muted-foreground opacity-80",
+                                      : isFailed
+                                        ? "border-destructive/35 bg-destructive/5 text-muted-foreground opacity-80"
+                                        : isCooled
+                                          ? "border-amber-500/35 bg-amber-500/5 text-muted-foreground opacity-85"
+                                          : "border-border/70 bg-background/70 text-muted-foreground opacity-80",
                                   ].join(" ")}
                                 >
                                   <span
@@ -1741,16 +1760,24 @@ export function ProxiesView() {
                                       "inline-flex shrink-0 items-center rounded px-1 py-0.5 text-[10px] font-semibold leading-none tabular-nums",
                                       activeRank
                                         ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
-                                        : "bg-muted text-muted-foreground",
+                                        : isFailed
+                                          ? "bg-destructive/15 text-destructive"
+                                          : isCooled
+                                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                            : "bg-muted text-muted-foreground",
                                     ].join(" ")}
                                   >
                                     {activeRank
                                       ? lbPool.mode === "domain_hash"
                                         ? `S${activeRank}`
                                         : "LB"
-                                      : reserveRank
-                                        ? tr("proxies.loadBalanceReserveRank", { rank: reserveRank })
-                                        : tr("proxies.priorityRank", { rank: idx + 1 })}
+                                      : isFailed
+                                        ? tr("proxies.loadBalanceFailedTag")
+                                        : isCooled
+                                          ? tr("proxies.loadBalanceCooledTag")
+                                          : reserveRank
+                                            ? tr("proxies.loadBalanceReserveRank", { rank: reserveRank })
+                                            : tr("proxies.priorityRank", { rank: idx + 1 })}
                                   </span>
                                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${health.dotClass}`} aria-hidden="true" />
                                   <span className="truncate leading-normal">{node.user_alias || node.name}</span>
@@ -2780,6 +2807,9 @@ export function ProxiesView() {
                         placeholder={tr("proxies.loadBalanceShardsPlaceholder")}
                         className="font-mono text-xs"
                       />
+                      <p className="text-[11px] leading-snug text-muted-foreground">
+                        {tr("proxies.loadBalanceUpgradeZeroHint")}
+                      </p>
                     </div>
                     {(!nativeLbV1 || (!nativeLbV2 && groupLoadBalanceMode === "domain_hash")) ? (
                       <p className="text-[11px] leading-snug text-amber-700 dark:text-amber-300">
@@ -2808,16 +2838,10 @@ export function ProxiesView() {
                   onChange={(e) => setGroupDetourId(e.target.value)}
                 >
                   <option value="">{tr("node.detourNone")}</option>
-                  {groups.filter((g) => {
-                    const st = canonicalStrategy(g.strategy);
-                    return g.id !== editingGroupId && st !== "loadbalance" && (g.node_ids || []).length > 0;
-                  }).length > 0 ? (
+                  {groups.filter((g) => g.id !== editingGroupId && (g.node_ids || []).length > 0).length > 0 ? (
                     <optgroup label={tr("node.detourGroups")}>
                       {groups
-                        .filter((g) => {
-                          const st = canonicalStrategy(g.strategy);
-                          return g.id !== editingGroupId && st !== "loadbalance" && (g.node_ids || []).length > 0;
-                        })
+                        .filter((g) => g.id !== editingGroupId && (g.node_ids || []).length > 0)
                         .map((g) => (
                           <option key={g.id} value={g.id}>
                             {g.name} ({canonicalStrategy(g.strategy)})

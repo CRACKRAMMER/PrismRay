@@ -204,10 +204,7 @@ export function NodeEditorForm({ initialNode, onClose, onSaved, embedded = false
   const showsTransport = ["vless", "vmess", "trojan", "shadowsocks", "anytls"].includes(proto);
   const showsTLS = proto !== "wireguard";
   const isXrayExclusive = nodeNeedsXray(form);
-  const eligibleDetourGroups = groups.filter((g) => {
-    const st = (g.strategy || "").trim().toLowerCase();
-    return st !== "loadbalance" && st !== "load-balance" && st !== "hash" && (g.node_ids || []).length > 0;
-  });
+  const eligibleDetourGroups = groups.filter((g) => (g.node_ids || []).length > 0);
   const eligibleDetourNodes = nodes.filter((n) => n.id !== initialNode?.id);
 
   const lockedSubSources: LockedSourceTab[] = (() => {

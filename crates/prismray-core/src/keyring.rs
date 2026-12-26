@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use base64::{engine::general_purpose, Engine as _};
 use sha2::{Digest, Sha256};
@@ -51,12 +52,23 @@ impl Default for KeyringOptions {
     }
 }
 
+pub trait KeyringBackend: Send + Sync + std::fmt::Debug {
+    fn load(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError>;
+    fn save(&self, service: &str, account: &str, key: &[u8]) -> Result<(), KeyringError>;
+    fn delete(&self, service: &str, account: &str) -> Result<(), KeyringError>;
+}
+
 #[derive(Debug, Clone)]
 pub struct KeyringStore {
     service: String,
     account: String,
     fallback_path: Option<PathBuf>,
     disable_os: bool,
+    backend: Option<Arc<dyn KeyringBackend>>,
 }
 
 impl KeyringStore {
@@ -79,6 +91,21 @@ impl KeyringStore {
             account,
             fallback_path: opts.fallback_path,
             disable_os: opts.disable_os_keyring || env_file,
+            backend: None,
+        }
+    }
+
+    pub fn with_backend(
+        service: impl Into<String>,
+        account: impl Into<String>,
+        backend: Arc<dyn KeyringBackend>,
+    ) -> Self {
+        Self {
+            service: service.into(),
+            account: account.into(),
+            fallback_path: None,
+            disable_os: true,
+            backend: Some(backend),
         }
     }
 
@@ -99,10 +126,14 @@ impl KeyringStore {
             account: format!("{}-{}", self.account, clean),
             fallback_path: fb,
             disable_os: self.disable_os,
+            backend: self.backend.clone(),
         }
     }
 
     pub fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyringError> {
+        if let Some(ref b) = self.backend {
+            return b.load(&self.service, &self.account);
+        }
         if !self.disable_os && os_keyring_available() {
             match self.load_os() {
                 Ok(key) => return Ok(Some(key)),
@@ -139,6 +170,9 @@ impl KeyringStore {
         if key.len() != KEY_SIZE {
             return Err(KeyringError::InvalidKeyLength(key.len()));
         }
+        if let Some(ref b) = self.backend {
+            return b.save(&self.service, &self.account, key);
+        }
         if !self.disable_os && os_keyring_available() && self.save_os(key).is_ok() {
             if let Some(ref fb) = self.fallback_path {
                 let _ = std::fs::remove_file(fb);
@@ -163,6 +197,12 @@ impl KeyringStore {
     }
 
     pub fn delete(&self) -> Result<(), KeyringError> {
+        if let Some(ref b) = self.backend {
+            return match b.delete(&self.service, &self.account) {
+                Ok(()) | Err(KeyringError::NotFound) => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
         let mut first_err: Option<KeyringError> = None;
         if !self.disable_os && os_keyring_available() {
             if let Err(e) = self.delete_os() {

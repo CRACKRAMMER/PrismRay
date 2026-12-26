@@ -205,16 +205,16 @@
     "block-out",
     "direct",
     "group-g-lb",
-    "lb-shard-g-lb-0",
-    "lb-shard-g-lb-1",
-    "lb-shard-g-lb-2",
-    "lb-shard-g-lb-3",
-    "lb-shard-g-lb-4",
     "node-lb1",
     "node-lb2",
     "node-lb3",
     "node-lb4",
     "node-lb5",
+    "prismray-shard-0-g-lb",
+    "prismray-shard-1-g-lb",
+    "prismray-shard-2-g-lb",
+    "prismray-shard-3-g-lb",
+    "prismray-shard-4-g-lb",
     "proxy"
   ],
   "lb_shard_targets": {
@@ -461,7 +461,7 @@
         "type": "trojan"
       },
       {
-        "interrupt_exist_connections": true,
+        "interrupt_exist_connections": false,
         "interval": "10m",
         "outbounds": [
           "node-lb1",
@@ -482,7 +482,7 @@
           "node-lb1",
           "block-out"
         ],
-        "tag": "lb-shard-g-lb-0",
+        "tag": "prismray-shard-0-g-lb",
         "type": "selector"
       },
       {
@@ -492,7 +492,7 @@
           "node-lb2",
           "block-out"
         ],
-        "tag": "lb-shard-g-lb-1",
+        "tag": "prismray-shard-1-g-lb",
         "type": "selector"
       },
       {
@@ -502,7 +502,7 @@
           "node-lb3",
           "block-out"
         ],
-        "tag": "lb-shard-g-lb-2",
+        "tag": "prismray-shard-2-g-lb",
         "type": "selector"
       },
       {
@@ -512,7 +512,7 @@
           "node-lb4",
           "block-out"
         ],
-        "tag": "lb-shard-g-lb-3",
+        "tag": "prismray-shard-3-g-lb",
         "type": "selector"
       },
       {
@@ -522,7 +522,7 @@
           "node-lb5",
           "block-out"
         ],
-        "tag": "lb-shard-g-lb-4",
+        "tag": "prismray-shard-4-g-lb",
         "type": "selector"
       },
       {
@@ -725,7 +725,7 @@
         },
         {
           "mode": "and",
-          "outbound": "lb-shard-g-lb-0",
+          "outbound": "prismray-shard-0-g-lb",
           "rules": [
             {
               "clash_mode": "Global"
@@ -756,7 +756,7 @@
         },
         {
           "mode": "and",
-          "outbound": "lb-shard-g-lb-0",
+          "outbound": "prismray-shard-0-g-lb",
           "rules": [
             {
               "clash_mode": "Global"
@@ -771,7 +771,7 @@
         },
         {
           "mode": "and",
-          "outbound": "lb-shard-g-lb-1",
+          "outbound": "prismray-shard-1-g-lb",
           "rules": [
             {
               "clash_mode": "Global"
@@ -786,7 +786,7 @@
         },
         {
           "mode": "and",
-          "outbound": "lb-shard-g-lb-2",
+          "outbound": "prismray-shard-2-g-lb",
           "rules": [
             {
               "clash_mode": "Global"
@@ -801,7 +801,7 @@
         },
         {
           "mode": "and",
-          "outbound": "lb-shard-g-lb-3",
+          "outbound": "prismray-shard-3-g-lb",
           "rules": [
             {
               "clash_mode": "Global"
@@ -816,7 +816,7 @@
         },
         {
           "mode": "and",
-          "outbound": "lb-shard-g-lb-4",
+          "outbound": "prismray-shard-4-g-lb",
           "rules": [
             {
               "clash_mode": "Global"
@@ -924,37 +924,37 @@
             "ytimg.com",
             "ippure.com"
           ],
-          "outbound": "lb-shard-g-lb-0"
+          "outbound": "prismray-shard-0-g-lb"
         },
         {
           "domain_regex": [
             "(?:^|\\.)[stgewx49][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
-          "outbound": "lb-shard-g-lb-0"
+          "outbound": "prismray-shard-0-g-lb"
         },
         {
           "domain_regex": [
             "(?:^|\\.)[cbhuy05][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
-          "outbound": "lb-shard-g-lb-1"
+          "outbound": "prismray-shard-1-g-lb"
         },
         {
           "domain_regex": [
             "(?:^|\\.)[mdrij16][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
-          "outbound": "lb-shard-g-lb-2"
+          "outbound": "prismray-shard-2-g-lb"
         },
         {
           "domain_regex": [
             "(?:^|\\.)[pfnvq27][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
-          "outbound": "lb-shard-g-lb-3"
+          "outbound": "prismray-shard-3-g-lb"
         },
         {
           "domain_regex": [
             "(?:^|\\.)[alokz38][a-z0-9-]*\\.(?:(?:co|com|org|net|gov|edu|ac)\\.[a-z]{2}|[a-z]{2,10})$"
           ],
-          "outbound": "lb-shard-g-lb-4"
+          "outbound": "prismray-shard-4-g-lb"
         }
       ]
     }

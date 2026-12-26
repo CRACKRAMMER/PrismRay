@@ -651,6 +651,15 @@ export interface NetworkInterfaceInfo {
   is_primary_default?: boolean;
 }
 
+export interface LiveLbPoolStatus {
+  strategy: string;
+  max_nodes: number;
+  active: string[];
+  reserve: string[];
+  cooled: string[];
+  failed: string[];
+}
+
 export interface ProcessStatus {
   status: string;
   app_version?: string;
@@ -666,6 +675,7 @@ export interface ProcessStatus {
   active_group_name?: string;
   active_resolved_node_name?: string;
   live_group_nodes?: Record<string, string>;
+  live_lb_pools?: Record<string, LiveLbPoolStatus>;
   active_tag: string;
   tun_enabled: boolean;
   tproxy_enabled?: boolean;

@@ -196,17 +196,46 @@ export function resolveConnectionRoute(
   const list = chains || [];
   let nodeId = "";
   let groupId = "";
+  let internalGroupId = "";
   let rawLeaf = "";
+
+  const extractInternalGroupId = (tag: string): string => {
+    if (tag.startsWith("prismray-lb-")) {
+      const rest = tag.slice("prismray-lb-".length);
+      return rest.split("--via-")[0] || rest;
+    }
+    if (tag.startsWith("prismray-auto-")) {
+      const rest = tag.slice("prismray-auto-".length);
+      return rest.split("--via-")[0] || rest;
+    }
+    if (tag.startsWith("prismray-shard-")) {
+      const rest = tag.slice("prismray-shard-".length);
+      const sep = rest.indexOf("-");
+      if (sep > 0 && /^\d+$/.test(rest.slice(0, sep))) {
+        const gid = rest.slice(sep + 1);
+        return gid.split("--via-")[0] || gid;
+      }
+    }
+    return "";
+  };
 
   for (const tag of list) {
     const t = (tag || "").trim();
     if (!t) continue;
-    if (!rawLeaf) rawLeaf = t;
+    const isInternal = t.startsWith("prismray-");
+    if (!rawLeaf && !isInternal) rawLeaf = t;
     if (!nodeId && t.startsWith("node-")) {
-      nodeId = t.slice(5);
+      const stripped = t.slice(5);
+      nodeId = stripped.split("--via-")[0] || stripped;
     } else if (!groupId && t.startsWith("group-")) {
-      groupId = t.slice(6);
+      const stripped = t.slice(6);
+      groupId = stripped.split("--via-")[0] || stripped;
+    } else if (!internalGroupId && isInternal) {
+      internalGroupId = extractInternalGroupId(t);
     }
+  }
+  if (!groupId && internalGroupId) {
+    groupId = internalGroupId;
   }
 
   const groupObj = groupId ? (groupMap ? groupMap.get(groupId) : groups.find((g) => g.id === groupId)) : undefined;
@@ -239,7 +268,7 @@ export function resolveConnectionRoute(
     return {
       outboundKind: "node",
       nodeId,
-      nodeName: found?.user_alias || found?.name || rawLeaf || nodeId,
+      nodeName: found?.user_alias || found?.name || nodeId,
       groupId,
       groupName,
       engine,
@@ -249,7 +278,7 @@ export function resolveConnectionRoute(
   return {
     outboundKind: "proxy",
     nodeId: "",
-    nodeName: rawLeaf || groupName || "proxy",
+    nodeName: (rawLeaf && !rawLeaf.startsWith("group-") ? rawLeaf : "") || groupName || rawLeaf || "proxy",
     groupId,
     groupName,
     engine: "sing-box",
@@ -587,12 +616,24 @@ export function serializeLoadBalanceShards(
   return Math.min(maxLimit, Math.max(1, parsed));
 }
 
+export interface LiveLbPoolStatusLike {
+  strategy?: string;
+  max_nodes?: number;
+  active?: string[];
+  reserve?: string[];
+  cooled?: string[];
+  failed?: string[];
+}
+
 export interface LoadBalancePoolSummary {
   mode: LoadBalanceMode;
+  source: "live" | "estimated";
   activeIds: string[];
   reserveIds: string[];
   activeRankMap: Map<string, number>;
   reserveRankMap: Map<string, number>;
+  cooledSet: Set<string>;
+  failedSet: Set<string>;
   activeCount: number;
   healthyCount: number;
   totalCount: number;
@@ -607,10 +648,56 @@ export function computeLoadBalancePool(
   rawMode: string | undefined,
   nativeV1 = true,
   nativeV2 = true,
+  livePool?: LiveLbPoolStatusLike | null,
 ): LoadBalancePoolSummary {
-  const mode = normalizeLoadBalanceMode(rawMode, "domain_hash");
-  const degradedLegacy = !nativeV1 || (mode === "domain_hash" && !nativeV2);
+  const configuredMode = normalizeLoadBalanceMode(rawMode, "domain_hash");
+  const degradedLegacy = !nativeV1 || (configuredMode === "domain_hash" && !nativeV2);
   const existingIds = Array.from(new Set(memberIds)).filter((id) => nodeMap.has(id));
+  const existingSet = new Set(existingIds);
+
+  if (livePool && !degradedLegacy) {
+    const filterKnown = (arr?: string[]) =>
+      Array.from(new Set((arr || []).filter((id) => existingSet.has(id))));
+    const activeIds = filterKnown(livePool.active);
+    const activeSet = new Set(activeIds);
+    const cooledSet = new Set(filterKnown(livePool.cooled).filter((id) => !activeSet.has(id)));
+    const failedSet = new Set(
+      filterKnown(livePool.failed).filter((id) => !activeSet.has(id) && !cooledSet.has(id)),
+    );
+    const reserveIds = filterKnown(livePool.reserve).filter(
+      (id) => !activeSet.has(id) && !cooledSet.has(id) && !failedSet.has(id),
+    );
+    const matchedCount = activeIds.length + reserveIds.length + cooledSet.size + failedSet.size;
+    if (existingIds.length === 0 || matchedCount > 0) {
+      const liveMode = livePool.strategy?.trim()
+        ? normalizeLoadBalanceMode(livePool.strategy, configuredMode)
+        : configuredMode;
+      const activeRankMap = new Map<string, number>();
+      activeIds.forEach((id, idx) => activeRankMap.set(id, idx + 1));
+      const reserveRankMap = new Map<string, number>();
+      reserveIds.forEach((id, idx) => reserveRankMap.set(id, activeIds.length + idx + 1));
+      const healthyCount = activeIds.length + reserveIds.length;
+      const requested = livePool.max_nodes && livePool.max_nodes > 0 ? livePool.max_nodes : 0;
+      return {
+        mode: liveMode,
+        source: "live",
+        activeIds,
+        reserveIds,
+        activeRankMap,
+        reserveRankMap,
+        cooledSet,
+        failedSet,
+        activeCount: activeIds.length,
+        healthyCount,
+        totalCount: existingIds.length,
+        limitedTopN: requested > 0 && activeIds.length < healthyCount,
+        degradedLegacy: false,
+      };
+    }
+  }
+
+  const mode = configuredMode;
+
   const healthy = existingIds.filter((id) => ((nodeMap.get(id)?.latency ?? 0) >= 0));
   const candidates = healthy.length > 0 ? [...healthy] : [...existingIds];
 
@@ -641,10 +728,13 @@ export function computeLoadBalancePool(
 
   return {
     mode,
+    source: "estimated",
     activeIds,
     reserveIds,
     activeRankMap,
     reserveRankMap,
+    cooledSet: new Set<string>(),
+    failedSet: new Set<string>(),
     activeCount: activeIds.length,
     healthyCount: healthy.length,
     totalCount: existingIds.length,

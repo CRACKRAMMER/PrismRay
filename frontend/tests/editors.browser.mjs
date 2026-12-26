@@ -316,6 +316,7 @@ const tests = {
     assert(await button(page, "subs.refreshAll").isDisabled());
     await page.evaluate(() => window.finishRefresh());
     await page.waitForFunction(() => window.notice === "Subscription refreshed");
+    await button(page, "subs.refreshAll").locator("xpath=self::button[not(@disabled)]").waitFor();
     assert(await button(page, "subs.refreshAll").isEnabled());
     await openAction(page, "action.delete", "Feed");
     await form.getByText(/all nodes imported/).waitFor();

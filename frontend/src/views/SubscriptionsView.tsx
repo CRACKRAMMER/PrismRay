@@ -167,6 +167,7 @@ export function SubscriptionsView() {
       setImportUrl("");
       setRawContent("");
       await refreshAll();
+      setImporting(false);
 
       if ((res.skipped?.length || 0) > 0 || (res.warnings?.length || 0) > 0) {
         setDiagnostic({ warnings: res.warnings || [], skipped: res.skipped || [] });
@@ -174,6 +175,7 @@ export function SubscriptionsView() {
         notify(tr("subs.importedCount", { count: res.imported }));
       }
     } catch (err) {
+      setImporting(false);
       notify(formatApiError(err), "error");
     } finally {
       setImporting(false);
@@ -183,22 +185,28 @@ export function SubscriptionsView() {
   const handleRefresh = async (id: string) => {
     if (refreshingAll || refreshingIds.has(id)) return;
     setRefreshingIds((prev) => new Set(prev).add(id));
+    const clearRefreshing = () => {
+      setRefreshingIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    };
     try {
       const updated = await api.refreshSubscription(id);
       await refreshAll();
+      clearRefreshing();
       if (updated.diff) {
         notify(tr("subs.refreshDiff", { added: updated.diff.added, removed: updated.diff.removed }));
       } else {
         notify(locale === "zh-CN" ? "订阅已刷新" : "Subscription refreshed");
       }
     } catch (err) {
+      clearRefreshing();
       notify(formatApiError(err), "error");
     } finally {
-      setRefreshingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
+      clearRefreshing();
     }
   };
 
@@ -208,6 +216,7 @@ export function SubscriptionsView() {
     try {
       const res = await api.refreshAllSubscriptions();
       await refreshAll();
+      setRefreshingAll(false);
       notify(
         tr("subs.refreshAllDone", {
           ok: res.succeeded,
@@ -218,6 +227,7 @@ export function SubscriptionsView() {
         res.failed > 0 ? "warning" : "success",
       );
     } catch (err) {
+      setRefreshingAll(false);
       notify(formatApiError(err), "error");
     } finally {
       setRefreshingAll(false);

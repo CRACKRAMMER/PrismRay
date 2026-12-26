@@ -936,6 +936,8 @@ pub async fn handle_node_health(
     let Some(res) = ordered.into_iter().next() else {
         return Err(ApiError::bad_gateway("probe produced no result"));
     };
+    s.refresh_affected_native_lb_groups(&raw_results, timeout_ms)
+        .await;
     s.maybe_recover_outage_from_manual_probe(&raw_results).await;
     if !res.error.is_empty() && mode == "urltest" {
         return Err(ApiError::bad_gateway(res.error));
@@ -1047,6 +1049,8 @@ pub async fn handle_probe_nodes(
 
     let (ordered, raw_results) = s
         .probe_nodes_and_persist(&targets, norm_mode, &clean_url, &down_url, &up_url, timeout)
+        .await;
+    s.refresh_affected_native_lb_groups(&raw_results, timeout.as_millis().min(15_000) as i32)
         .await;
     s.maybe_recover_outage_from_manual_probe(&raw_results).await;
     Ok(Json(json!({

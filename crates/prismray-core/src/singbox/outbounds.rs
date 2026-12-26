@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::config::{Node, Protocol};
 use crate::singbox::compiler::CompileInput;
-use crate::storage::{canonical_group_strategy, Group};
+use crate::storage::Group;
 
 pub const LINUX_AUTO_REDIRECT_OUTPUT_MARK: u32 = 0x21782;
 pub const BLOCK_OUTBOUND_TAG: &str = "block-out";
@@ -21,6 +21,10 @@ pub const ANDROID_APP_OTHER_USER: &str = "__other__";
 
 const MAX_DETOUR_CHAIN_DEPTH: usize = 8;
 
+pub const INTERNAL_AUTO_PREFIX: &str = "prismray-auto-";
+pub const INTERNAL_LB_PREFIX: &str = "prismray-lb-";
+pub const INTERNAL_SHARD_PREFIX: &str = "prismray-shard-";
+
 pub fn node_tag(id: &str) -> String {
     format!("node-{id}")
 }
@@ -30,15 +34,35 @@ pub fn group_tag(id: &str) -> String {
 }
 
 pub fn group_auto_tag(id: &str) -> String {
-    format!("group-{id}-auto")
+    format!("{INTERNAL_AUTO_PREFIX}{id}")
 }
 
 pub fn group_lb_tag(id: &str) -> String {
-    format!("group-{id}-lb")
+    format!("{INTERNAL_LB_PREFIX}{id}")
 }
 
 pub fn lb_shard_selector_tag(group_id: &str, idx: usize) -> String {
-    format!("lb-shard-{group_id}-{idx}")
+    format!("{INTERNAL_SHARD_PREFIX}{idx}-{group_id}")
+}
+
+pub fn is_internal_lb_tag(tag: &str) -> bool {
+    tag.starts_with(INTERNAL_LB_PREFIX)
+}
+
+pub fn parse_internal_group_tag(tag: &str) -> Option<&str> {
+    tag.strip_prefix(INTERNAL_AUTO_PREFIX)
+        .or_else(|| tag.strip_prefix(INTERNAL_LB_PREFIX))
+        .filter(|id| !id.is_empty())
+}
+
+pub fn parse_lb_shard_selector_tag(tag: &str) -> Option<(&str, usize)> {
+    let rest = tag.strip_prefix(INTERNAL_SHARD_PREFIX)?;
+    let (idx_str, gid) = rest.split_once('-')?;
+    if gid.is_empty() {
+        return None;
+    }
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((gid, idx))
 }
 
 pub fn group_scoped_node_tag(node_id: &str, group_id: &str) -> String {
@@ -297,14 +321,7 @@ fn validate_detour_graph(
         .map(|g| (g.id.as_str(), g))
         .collect();
 
-    if let Some(g) = group_map.get(detour_id) {
-        if canonical_group_strategy(&g.strategy) == "loadbalance" {
-            return Err(format!(
-                "负载均衡分组 {:?} 不可作为前置中转，请选择自动测速 / 故障切换 / 手动选择分组或单节点",
-                g.name
-            ));
-        }
-    } else if !node_map.contains_key(detour_id) {
+    if !group_map.contains_key(detour_id) && !node_map.contains_key(detour_id) {
         return Err(format!("前置中转目标 {detour_id:?} 不存在"));
     }
 
@@ -339,9 +356,6 @@ fn validate_detour_graph(
             ));
         }
         if let Some(g) = group_map.get(target_id) {
-            if canonical_group_strategy(&g.strategy) == "loadbalance" {
-                return Err(format!("链式路径包含不支持的负载均衡分组 {:?}", g.name));
-            }
             if vis_groups.contains(&g.id) {
                 return Err(format!("链式代理存在策略分组循环依赖 ({})", g.name));
             }

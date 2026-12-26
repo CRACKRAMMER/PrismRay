@@ -143,8 +143,9 @@ class DataPlaneFailoverE2ETests(unittest.TestCase):
                     st_cfg, cfg_resp = stack.api("GET", "/config/compiled")
                     self.assertEqual(st_cfg, 200, cfg_resp)
                     compiled_cfg = json.loads(cfg_resp["config"])
-                    auto_ob = next(o for o in compiled_cfg["outbounds"] if o.get("tag") == "group-g-fo-auto")
+                    auto_ob = next(o for o in compiled_cfg["outbounds"] if o.get("tag") == "prismray-auto-g-fo")
                     self.assertLessEqual(auto_ob["tolerance"], 30000)
+                    self.assertIs(auto_ob["interrupt_exist_connections"], False)
 
                     # Warm request & probe
                     code, _, _ = socks5_http_get(stack.mixed_port, DOWNLOAD_DOMAIN, 80, "/whoami", timeout=8.0)

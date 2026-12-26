@@ -25,7 +25,8 @@ use crate::ruleset::{RoutingProfile, RuleSetSpec, TailscaleConfig};
 use crate::singbox::clashapi::ClashClient;
 use crate::singbox::outbounds::{
     cronet_available, group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag,
-    lb_shard_selector_tag, node_tag, BLOCK_OUTBOUND_TAG, LINUX_AUTO_REDIRECT_OUTPUT_MARK,
+    lb_shard_selector_tag, node_tag, parse_internal_group_tag, BLOCK_OUTBOUND_TAG,
+    LINUX_AUTO_REDIRECT_OUTPUT_MARK,
 };
 use crate::singbox::system_mesh::{SystemTailscaleInfo, SystemZeroTierInfo};
 use crate::singbox::{self, CompileInput, InterfaceDirectSubnet};
@@ -221,6 +222,32 @@ impl ManagedProc {
 type OutboundFailCallback = Arc<dyn Fn(String, String) + Send + Sync>;
 type UnexpectedExitCallback = Arc<dyn Fn(String) + Send + Sync>;
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NativeLbPoolStatus {
+    #[serde(default)]
+    pub strategy: String,
+    #[serde(default)]
+    pub max_nodes: i32,
+    #[serde(default)]
+    pub active: Vec<String>,
+    #[serde(default)]
+    pub reserve: Vec<String>,
+    #[serde(default)]
+    pub cooled: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+}
+
+pub(crate) struct StartupSelectorSync {
+    pub(crate) mode_synced: bool,
+    pub(crate) active_tag_synced: bool,
+    pub(crate) confirmed_active_tag: String,
+    pub(crate) confirmed_group_selections: HashMap<String, String>,
+    pub(crate) confirmed_lb_shard_selections: HashMap<String, String>,
+    pub(crate) drift_pending: bool,
+    pub(crate) errors: Vec<String>,
+}
+
 struct InnerState {
     singbox_binary: String,
     xray_binary: String,
@@ -233,8 +260,18 @@ struct InnerState {
     topology_hash: String,
     included_tags: HashSet<String>,
     group_selections: HashMap<String, String>,
+    desired_group_selections: HashMap<String, String>,
+    desired_clash_mode: String,
+    clash_mode_synced: bool,
+    desired_active_tag: String,
+    active_tag_synced: bool,
+    selector_drift_pending: bool,
     lb_shard_targets: HashMap<String, Vec<String>>,
+    lb_shard_selections: HashMap<String, String>,
+    desired_lb_shard_selections: HashMap<String, String>,
     lb_native_selectors: HashMap<String, String>,
+    #[cfg(test)]
+    mock_running: bool,
     active_node_id: String,
     active_group_id: String,
     active_tag: String,
@@ -266,6 +303,19 @@ struct TsTelemetry {
     status_path: String,
 }
 
+fn refresh_selector_drift_flag(st: &mut InnerState) {
+    let groups_aligned = st
+        .desired_group_selections
+        .iter()
+        .all(|(gid, desired)| st.group_selections.get(gid) == Some(desired));
+    let shards_aligned = st
+        .desired_lb_shard_selections
+        .iter()
+        .all(|(sel_tag, desired)| st.lb_shard_selections.get(sel_tag) == Some(desired));
+    st.selector_drift_pending =
+        !(st.clash_mode_synced && st.active_tag_synced && groups_aligned && shards_aligned);
+}
+
 pub struct Orchestrator {
     op_mu: AsyncMutex<()>,
     work_dir: PathBuf,
@@ -281,6 +331,7 @@ pub struct Orchestrator {
     ephemeral_secrets: RwLock<Vec<(u64, String)>>,
     ephemeral_secret_seq: AtomicU64,
     group_sel_cache: Mutex<Option<(Instant, HashMap<String, String>)>>,
+    lb_pool_cache: Mutex<Option<(Instant, HashMap<String, NativeLbPoolStatus>)>>,
     on_outbound_failure: RwLock<Option<OutboundFailCallback>>,
     last_fail_emit: Mutex<HashMap<String, Instant>>,
     ts_telemetry: RwLock<TsTelemetry>,
@@ -323,8 +374,18 @@ impl Orchestrator {
                 topology_hash: String::new(),
                 included_tags: HashSet::new(),
                 group_selections: HashMap::new(),
+                desired_group_selections: HashMap::new(),
+                desired_clash_mode: String::new(),
+                clash_mode_synced: true,
+                desired_active_tag: String::new(),
+                active_tag_synced: true,
+                selector_drift_pending: false,
                 lb_shard_targets: HashMap::new(),
+                lb_shard_selections: HashMap::new(),
+                desired_lb_shard_selections: HashMap::new(),
                 lb_native_selectors: HashMap::new(),
+                #[cfg(test)]
+                mock_running: false,
                 active_node_id: String::new(),
                 active_group_id: String::new(),
                 active_tag: String::new(),
@@ -355,6 +416,7 @@ impl Orchestrator {
             ephemeral_secrets: RwLock::new(Vec::new()),
             ephemeral_secret_seq: AtomicU64::new(1),
             group_sel_cache: Mutex::new(None),
+            lb_pool_cache: Mutex::new(None),
             on_outbound_failure: RwLock::new(None),
             last_fail_emit: Mutex::new(HashMap::new()),
             ts_telemetry: RwLock::new(TsTelemetry::default()),
@@ -474,7 +536,11 @@ impl Orchestrator {
 
     pub fn status(&self) -> OrchestratorStatus {
         let st = self.state.read().unwrap();
-        let sb_up = st.singbox_proc.as_ref().is_some_and(ManagedProc::is_alive);
+        #[cfg(test)]
+        let mock_up = st.mock_running;
+        #[cfg(not(test))]
+        let mock_up = false;
+        let sb_up = st.singbox_proc.as_ref().is_some_and(ManagedProc::is_alive) || mock_up;
         let x_up = st.xray_proc.as_ref().is_some_and(ManagedProc::is_alive);
         let running = st.running && sb_up;
         OrchestratorStatus {
@@ -1051,7 +1117,9 @@ impl Orchestrator {
         let mut core_ctrl_token = String::new();
         let mut startup_files = Vec::new();
         let mut ts_status_token = String::new();
-        if input.tailscale.as_ref().is_some_and(|t| t.enabled) {
+        let tailscale_enabled = input.tailscale.as_ref().is_some_and(|t| t.enabled);
+        let need_core_ctrl = tailscale_enabled || !compiled.lb_native_selectors.is_empty();
+        if tailscale_enabled {
             ts_status_token = random_hex_secret(16);
             self.register_literal_secret(&ts_status_token);
             if use_sudo {
@@ -1083,6 +1151,8 @@ impl Orchestrator {
                     input.tailscale_state_dir.trim().into(),
                 ));
             }
+        }
+        if need_core_ctrl {
             if let Ok(ctrl_port) = free_port() {
                 core_ctrl_addr = format!("127.0.0.1:{ctrl_port}");
                 core_ctrl_token = random_hex_secret(32);
@@ -1226,47 +1296,31 @@ impl Orchestrator {
         }
 
         // Guard against stale cache.db resurrecting clash_mode, block-out, or old selections
-        // across proxy, group-<id>, and lb-shard-<id>-<i> selectors.
+        // across proxy, group-<id>, and prismray-shard-<i>-<id> selectors.
+        // Track confirmed vs drifted state so failed syncs are never published as active and
+        // are automatically reconciled on subsequent ticks or hot-switches (R6).
         let desired_clash_mode = match input.routing.mode.trim().to_ascii_lowercase().as_str() {
             "direct" => "Direct",
             "global" => "Global",
             _ => "Rule",
         };
-        let _ = clash_client
-            .set_mode(desired_clash_mode, Duration::from_secs(3))
-            .await;
-        if let Ok(p_resp) = clash_client.get_proxies(Duration::from_secs(3)).await {
-            if !compiled.active_tag.is_empty() {
-                if let Some(proxy_info) = p_resp.proxies.get("proxy") {
-                    if !proxy_info.now.is_empty() && proxy_info.now != compiled.active_tag {
-                        let _ = clash_client
-                            .select_proxy("proxy", &compiled.active_tag, Duration::from_secs(3))
-                            .await;
-                    }
-                }
-            }
-            for (gid, desired_target) in &sel_map {
-                let gtag = group_tag(gid);
-                if let Some(g_info) = p_resp.proxies.get(&gtag) {
-                    if !g_info.now.is_empty() && g_info.now != *desired_target {
-                        let _ = clash_client
-                            .select_proxy(&gtag, desired_target, Duration::from_secs(3))
-                            .await;
-                    }
-                }
-            }
-            for (gid, targets) in &compiled.lb_shard_targets {
-                for (i, member_tag) in targets.iter().enumerate() {
-                    let sel_tag = lb_shard_selector_tag(gid, i);
-                    if let Some(s_info) = p_resp.proxies.get(&sel_tag) {
-                        if !s_info.now.is_empty() && s_info.now != *member_tag {
-                            let _ = clash_client
-                                .select_proxy(&sel_tag, member_tag, Duration::from_secs(3))
-                                .await;
-                        }
-                    }
-                }
-            }
+        let sync = Self::sync_startup_selectors(
+            &clash_client,
+            desired_clash_mode,
+            &compiled.active_tag,
+            &sel_map,
+            &compiled.lb_shard_targets,
+        )
+        .await;
+        if sync.drift_pending {
+            self.append_log(
+                "system",
+                "warn",
+                &format!(
+                    "启动时部分选择器或路由模式同步未确认（{}），后台将自动重试对齐",
+                    sync.errors.join("; ")
+                ),
+            );
         }
 
         // No suspension point between disarming the guards and publication.
@@ -1284,12 +1338,26 @@ impl Orchestrator {
             st.started_at = Some(Instant::now());
             st.topology_hash = topo_hash;
             st.included_tags = compiled.included_tags;
-            st.group_selections = sel_map;
+            st.group_selections = sync.confirmed_group_selections;
+            st.desired_group_selections = sel_map;
+            st.desired_clash_mode = desired_clash_mode.to_string();
+            st.clash_mode_synced = sync.mode_synced;
+            st.desired_active_tag = compiled.active_tag.clone();
+            st.active_tag_synced = sync.active_tag_synced;
+            st.selector_drift_pending = sync.drift_pending;
+            let mut desired_shards = HashMap::new();
+            for (gid, targets) in &compiled.lb_shard_targets {
+                for (i, member_tag) in targets.iter().enumerate() {
+                    desired_shards.insert(lb_shard_selector_tag(gid, i), member_tag.clone());
+                }
+            }
             st.lb_shard_targets = compiled.lb_shard_targets;
+            st.desired_lb_shard_selections = desired_shards;
+            st.lb_shard_selections = sync.confirmed_lb_shard_selections;
             st.lb_native_selectors = compiled.lb_native_selectors;
             st.active_node_id = input.active_node_id.clone();
             st.active_group_id = input.active_group_id.clone();
-            st.active_tag = compiled.active_tag.clone();
+            st.active_tag = sync.confirmed_active_tag;
             st.tun_enabled = input.enable_tun;
             st.android_mode = input.android_mode;
             st.mixed_port = input.mixed_port;
@@ -1308,6 +1376,7 @@ impl Orchestrator {
         }
 
         self.invalidate_group_selections_cache();
+        self.invalidate_lb_pool_cache();
         self.watch_exit(sb_watch, "sing-box");
         if let Some(xw) = x_watch {
             self.watch_exit(xw, "xray");
@@ -1350,6 +1419,9 @@ impl Orchestrator {
             x_alive,
             prev_selections,
             lb_shards_snapshot,
+            drift_pending,
+            clash_mode_synced,
+            desired_clash_mode,
         ) = {
             let st = self.state.read().unwrap();
             (
@@ -1368,6 +1440,9 @@ impl Orchestrator {
                 },
                 st.group_selections.clone(),
                 st.lb_shard_targets.clone(),
+                st.selector_drift_pending,
+                st.clash_mode_synced,
+                st.desired_clash_mode.clone(),
             )
         };
         if !running || prev_hash != new_topo_hash || !sb_alive || !x_alive {
@@ -1376,6 +1451,16 @@ impl Orchestrator {
         let Some(clash) = clash else {
             return false;
         };
+
+        if !clash_mode_synced
+            && !desired_clash_mode.is_empty()
+            && clash
+                .set_mode(&desired_clash_mode, Duration::from_secs(3))
+                .await
+                .is_err()
+        {
+            return false;
+        }
 
         let target_tag = if !input.active_group_id.is_empty()
             && included.contains(&group_tag(&input.active_group_id))
@@ -1396,7 +1481,9 @@ impl Orchestrator {
                 continue;
             }
             next_selections.insert(g.id.clone(), desired.clone());
-            if prev_selections.get(&g.id).map(String::as_str) == Some(desired.as_str()) {
+            if !drift_pending
+                && prev_selections.get(&g.id).map(String::as_str) == Some(desired.as_str())
+            {
                 continue;
             }
             let gtag = group_tag(&g.id);
@@ -1411,13 +1498,19 @@ impl Orchestrator {
                 return false;
             }
         }
+        let mut next_shard_selections = HashMap::new();
         for (gid, targets) in &lb_shards_snapshot {
             for (i, member_tag) in targets.iter().enumerate() {
                 let sel_tag = lb_shard_selector_tag(gid, i);
                 if included.contains(&sel_tag) && included.contains(member_tag) {
-                    let _ = clash
+                    if clash
                         .select_proxy(&sel_tag, member_tag, Duration::from_secs(3))
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    next_shard_selections.insert(sel_tag, member_tag.clone());
                 }
             }
         }
@@ -1434,7 +1527,14 @@ impl Orchestrator {
             st.active_node_id = input.active_node_id.clone();
             st.active_group_id = input.active_group_id.clone();
             st.active_tag = target_tag.clone();
-            st.group_selections = next_selections;
+            st.desired_active_tag = target_tag.clone();
+            st.active_tag_synced = true;
+            st.clash_mode_synced = true;
+            st.selector_drift_pending = false;
+            st.group_selections = next_selections.clone();
+            st.desired_group_selections = next_selections;
+            st.lb_shard_selections = next_shard_selections.clone();
+            st.desired_lb_shard_selections = next_shard_selections;
             st.last_error.clear();
         }
         self.invalidate_group_selections_cache();
@@ -1462,13 +1562,28 @@ impl Orchestrator {
                 "selector {selector_tag:?} or target {target_tag:?} not loaded in active topology"
             ));
         }
-        clash
+        if let Err(err) = clash
             .select_proxy(selector_tag, target_tag, Duration::from_secs(5))
-            .await?;
+            .await
+        {
+            let mut st = self.state.write().unwrap();
+            if selector_tag == "proxy" {
+                st.desired_active_tag = target_tag.to_string();
+                st.active_tag_synced = false;
+                st.selector_drift_pending = true;
+            } else if let Some(gid) = selector_tag.strip_prefix("group-") {
+                st.desired_group_selections
+                    .insert(gid.to_string(), target_tag.to_string());
+                st.selector_drift_pending = true;
+            }
+            return Err(err);
+        }
 
         let mut st = self.state.write().unwrap();
         if selector_tag == "proxy" {
             st.active_tag = target_tag.to_string();
+            st.desired_active_tag = target_tag.to_string();
+            st.active_tag_synced = true;
             if let Some(nid) = target_tag.strip_prefix("node-") {
                 st.active_node_id = nid.to_string();
                 st.active_group_id.clear();
@@ -1476,14 +1591,13 @@ impl Orchestrator {
                 st.active_group_id = gid.to_string();
                 st.active_node_id.clear();
             }
-        } else if selector_tag.starts_with("group-")
-            && !selector_tag.ends_with("-auto")
-            && !selector_tag.ends_with("-lb")
-        {
-            let gid = selector_tag.strip_prefix("group-").unwrap();
+        } else if let Some(gid) = selector_tag.strip_prefix("group-") {
             st.group_selections
                 .insert(gid.to_string(), target_tag.to_string());
+            st.desired_group_selections
+                .insert(gid.to_string(), target_tag.to_string());
         }
+        refresh_selector_drift_flag(&mut st);
         drop(st);
         self.invalidate_group_selections_cache();
         Ok(())
@@ -1546,15 +1660,16 @@ impl Orchestrator {
             .unwrap_or_default()
     }
 
-    pub async fn set_lb_shards_direct(&self, group_id: &str) {
+    pub async fn set_lb_shards_direct(&self, group_id: &str) -> Result<(), String> {
+        let _guard = self.op_mu.lock().await;
         let gid = group_id.trim();
         if gid.is_empty() {
-            return;
+            return Ok(());
         }
         let (clash, included, targets, native_lb) = {
             let st = self.state.read().unwrap();
             if !st.running {
-                return;
+                return Err("proxy core is not running".into());
             }
             (
                 st.clash.clone(),
@@ -1563,40 +1678,77 @@ impl Orchestrator {
                 st.lb_native_selectors.get(gid).cloned(),
             )
         };
-        let Some(clash) = clash else { return };
+        let Some(clash) = clash else {
+            return Err("clash api client unavailable".into());
+        };
+        let mut errs: Vec<String> = Vec::new();
         if native_lb.is_some() {
             let gtag = group_tag(gid);
-            if included.contains(&gtag)
-                && clash
+            if included.contains(&gtag) {
+                {
+                    let mut st = self.state.write().unwrap();
+                    st.desired_group_selections
+                        .insert(gid.to_string(), "direct".to_string());
+                }
+                match clash
                     .select_proxy(&gtag, "direct", Duration::from_secs(3))
                     .await
-                    .is_ok()
-            {
-                let mut st = self.state.write().unwrap();
-                st.group_selections
-                    .insert(gid.to_string(), "direct".to_string());
+                {
+                    Ok(()) => {
+                        let mut st = self.state.write().unwrap();
+                        st.group_selections
+                            .insert(gid.to_string(), "direct".to_string());
+                    }
+                    Err(e) => {
+                        self.state.write().unwrap().selector_drift_pending = true;
+                        errs.push(format!("{gtag}->direct: {e}"));
+                    }
+                }
             }
         }
         for i in 0..targets.len() {
             let sel_tag = lb_shard_selector_tag(gid, i);
             if included.contains(&sel_tag) {
-                let _ = clash
+                {
+                    let mut st = self.state.write().unwrap();
+                    st.desired_lb_shard_selections
+                        .insert(sel_tag.clone(), "direct".to_string());
+                }
+                match clash
                     .select_proxy(&sel_tag, "direct", Duration::from_secs(3))
-                    .await;
+                    .await
+                {
+                    Ok(()) => {
+                        let mut st = self.state.write().unwrap();
+                        st.lb_shard_selections.insert(sel_tag, "direct".to_string());
+                    }
+                    Err(e) => {
+                        self.state.write().unwrap().selector_drift_pending = true;
+                        errs.push(format!("{sel_tag}->direct: {e}"));
+                    }
+                }
             }
         }
         self.invalidate_group_selections_cache();
+        if errs.is_empty() {
+            let mut st = self.state.write().unwrap();
+            refresh_selector_drift_flag(&mut st);
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
     }
 
-    pub async fn set_lb_shards_blocked(&self, group_id: &str, blocked: bool) {
+    pub async fn set_lb_shards_blocked(&self, group_id: &str, blocked: bool) -> Result<(), String> {
+        let _guard = self.op_mu.lock().await;
         let gid = group_id.trim();
         if gid.is_empty() {
-            return;
+            return Ok(());
         }
         let (clash, included, targets, native_lb) = {
             let st = self.state.read().unwrap();
             if !st.running {
-                return;
+                return Err("proxy core is not running".into());
             }
             (
                 st.clash.clone(),
@@ -1605,7 +1757,10 @@ impl Orchestrator {
                 st.lb_native_selectors.get(gid).cloned(),
             )
         };
-        let Some(clash) = clash else { return };
+        let Some(clash) = clash else {
+            return Err("clash api client unavailable".into());
+        };
+        let mut errs: Vec<String> = Vec::new();
         if let Some(lb_tag) = native_lb {
             let gtag = group_tag(gid);
             let desired = if blocked {
@@ -1613,16 +1768,26 @@ impl Orchestrator {
             } else {
                 lb_tag.as_str()
             };
-            if included.contains(&gtag)
-                && included.contains(desired)
-                && clash
+            if included.contains(&gtag) && included.contains(desired) {
+                {
+                    let mut st = self.state.write().unwrap();
+                    st.desired_group_selections
+                        .insert(gid.to_string(), desired.to_string());
+                }
+                match clash
                     .select_proxy(&gtag, desired, Duration::from_secs(3))
                     .await
-                    .is_ok()
-            {
-                let mut st = self.state.write().unwrap();
-                st.group_selections
-                    .insert(gid.to_string(), desired.to_string());
+                {
+                    Ok(()) => {
+                        let mut st = self.state.write().unwrap();
+                        st.group_selections
+                            .insert(gid.to_string(), desired.to_string());
+                    }
+                    Err(e) => {
+                        self.state.write().unwrap().selector_drift_pending = true;
+                        errs.push(format!("{gtag}->{desired}: {e}"));
+                    }
+                }
             }
         }
         for (i, member_tag) in targets.iter().enumerate() {
@@ -1633,19 +1798,42 @@ impl Orchestrator {
                 member_tag.as_str()
             };
             if included.contains(&sel_tag) && included.contains(desired) {
-                let _ = clash
+                {
+                    let mut st = self.state.write().unwrap();
+                    st.desired_lb_shard_selections
+                        .insert(sel_tag.clone(), desired.to_string());
+                }
+                match clash
                     .select_proxy(&sel_tag, desired, Duration::from_secs(3))
-                    .await;
+                    .await
+                {
+                    Ok(()) => {
+                        let mut st = self.state.write().unwrap();
+                        st.lb_shard_selections.insert(sel_tag, desired.to_string());
+                    }
+                    Err(e) => {
+                        self.state.write().unwrap().selector_drift_pending = true;
+                        errs.push(format!("{sel_tag}->{desired}: {e}"));
+                    }
+                }
             }
         }
         self.invalidate_group_selections_cache();
+        if errs.is_empty() {
+            let mut st = self.state.write().unwrap();
+            refresh_selector_drift_flag(&mut st);
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
     }
 
-    pub async fn restore_all_lb_shards(&self) {
+    pub async fn block_all_lb_shards(&self) -> Result<(), String> {
+        let _guard = self.op_mu.lock().await;
         let (clash, included, snapshot, native_snapshot) = {
             let st = self.state.read().unwrap();
             if !st.running {
-                return;
+                return Err("proxy core is not running".into());
             }
             (
                 st.clash.clone(),
@@ -1654,38 +1842,152 @@ impl Orchestrator {
                 st.lb_native_selectors.clone(),
             )
         };
-        let Some(clash) = clash else { return };
+        let Some(clash) = clash else {
+            return Err("clash api client unavailable".into());
+        };
+        let mut errs: Vec<String> = Vec::new();
+        for gid in native_snapshot.keys() {
+            let gtag = group_tag(gid);
+            if included.contains(&gtag) && included.contains(BLOCK_OUTBOUND_TAG) {
+                {
+                    let mut st = self.state.write().unwrap();
+                    st.desired_group_selections
+                        .insert(gid.clone(), BLOCK_OUTBOUND_TAG.to_string());
+                }
+                match clash
+                    .select_proxy(&gtag, BLOCK_OUTBOUND_TAG, Duration::from_secs(3))
+                    .await
+                {
+                    Ok(()) => {
+                        let mut st = self.state.write().unwrap();
+                        st.group_selections
+                            .insert(gid.clone(), BLOCK_OUTBOUND_TAG.to_string());
+                    }
+                    Err(e) => {
+                        self.state.write().unwrap().selector_drift_pending = true;
+                        errs.push(format!("{gtag}->{BLOCK_OUTBOUND_TAG}: {e}"));
+                    }
+                }
+            }
+        }
+        for (gid, targets) in snapshot {
+            for i in 0..targets.len() {
+                let sel_tag = lb_shard_selector_tag(&gid, i);
+                if included.contains(&sel_tag) && included.contains(BLOCK_OUTBOUND_TAG) {
+                    {
+                        let mut st = self.state.write().unwrap();
+                        st.desired_lb_shard_selections
+                            .insert(sel_tag.clone(), BLOCK_OUTBOUND_TAG.to_string());
+                    }
+                    match clash
+                        .select_proxy(&sel_tag, BLOCK_OUTBOUND_TAG, Duration::from_secs(3))
+                        .await
+                    {
+                        Ok(()) => {
+                            let mut st = self.state.write().unwrap();
+                            st.lb_shard_selections
+                                .insert(sel_tag, BLOCK_OUTBOUND_TAG.to_string());
+                        }
+                        Err(e) => {
+                            self.state.write().unwrap().selector_drift_pending = true;
+                            errs.push(format!("{sel_tag}->{BLOCK_OUTBOUND_TAG}: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        self.invalidate_group_selections_cache();
+        if errs.is_empty() {
+            let mut st = self.state.write().unwrap();
+            refresh_selector_drift_flag(&mut st);
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
+    pub async fn restore_all_lb_shards(&self) -> Result<(), String> {
+        let _guard = self.op_mu.lock().await;
+        let (clash, included, snapshot, native_snapshot) = {
+            let st = self.state.read().unwrap();
+            if !st.running {
+                return Err("proxy core is not running".into());
+            }
+            (
+                st.clash.clone(),
+                st.included_tags.clone(),
+                st.lb_shard_targets.clone(),
+                st.lb_native_selectors.clone(),
+            )
+        };
+        let Some(clash) = clash else {
+            return Err("clash api client unavailable".into());
+        };
+        let mut errs: Vec<String> = Vec::new();
         for (gid, lb_tag) in native_snapshot {
             let gtag = group_tag(&gid);
-            if included.contains(&gtag)
-                && included.contains(&lb_tag)
-                && clash
+            if included.contains(&gtag) && included.contains(&lb_tag) {
+                {
+                    let mut st = self.state.write().unwrap();
+                    st.desired_group_selections
+                        .insert(gid.clone(), lb_tag.clone());
+                }
+                match clash
                     .select_proxy(&gtag, &lb_tag, Duration::from_secs(3))
                     .await
-                    .is_ok()
-            {
-                let mut st = self.state.write().unwrap();
-                st.group_selections.insert(gid, lb_tag);
+                {
+                    Ok(()) => {
+                        let mut st = self.state.write().unwrap();
+                        st.group_selections.insert(gid, lb_tag);
+                    }
+                    Err(e) => {
+                        self.state.write().unwrap().selector_drift_pending = true;
+                        errs.push(format!("{gtag}->{lb_tag}: {e}"));
+                    }
+                }
             }
         }
         for (gid, targets) in snapshot {
             for (i, member_tag) in targets.iter().enumerate() {
                 let sel_tag = lb_shard_selector_tag(&gid, i);
                 if included.contains(&sel_tag) && included.contains(member_tag) {
-                    let _ = clash
+                    {
+                        let mut st = self.state.write().unwrap();
+                        st.desired_lb_shard_selections
+                            .insert(sel_tag.clone(), member_tag.clone());
+                    }
+                    match clash
                         .select_proxy(&sel_tag, member_tag, Duration::from_secs(3))
-                        .await;
+                        .await
+                    {
+                        Ok(()) => {
+                            let mut st = self.state.write().unwrap();
+                            st.lb_shard_selections.insert(sel_tag, member_tag.clone());
+                        }
+                        Err(e) => {
+                            self.state.write().unwrap().selector_drift_pending = true;
+                            errs.push(format!("{sel_tag}->{member_tag}: {e}"));
+                        }
+                    }
                 }
             }
         }
         self.invalidate_group_selections_cache();
+        if errs.is_empty() {
+            let mut st = self.state.write().unwrap();
+            refresh_selector_drift_flag(&mut st);
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
     }
 
-    pub async fn direct_all_lb_shards(&self) {
+    pub async fn direct_all_lb_shards(&self) -> Result<(), String> {
+        let _guard = self.op_mu.lock().await;
         let (clash, included, snapshot, native_snapshot) = {
             let st = self.state.read().unwrap();
             if !st.running {
-                return;
+                return Err("proxy core is not running".into());
             }
             (
                 st.clash.clone(),
@@ -1694,31 +1996,571 @@ impl Orchestrator {
                 st.lb_native_selectors.clone(),
             )
         };
-        let Some(clash) = clash else { return };
+        let Some(clash) = clash else {
+            return Err("clash api client unavailable".into());
+        };
+        let mut errs: Vec<String> = Vec::new();
         for gid in native_snapshot.keys() {
             let gtag = group_tag(gid);
-            if included.contains(&gtag)
-                && clash
+            if included.contains(&gtag) {
+                {
+                    let mut st = self.state.write().unwrap();
+                    st.desired_group_selections
+                        .insert(gid.clone(), "direct".to_string());
+                }
+                match clash
                     .select_proxy(&gtag, "direct", Duration::from_secs(3))
                     .await
-                    .is_ok()
-            {
-                let mut st = self.state.write().unwrap();
-                st.group_selections
-                    .insert(gid.clone(), "direct".to_string());
+                {
+                    Ok(()) => {
+                        let mut st = self.state.write().unwrap();
+                        st.group_selections
+                            .insert(gid.clone(), "direct".to_string());
+                    }
+                    Err(e) => {
+                        self.state.write().unwrap().selector_drift_pending = true;
+                        errs.push(format!("{gtag}->direct: {e}"));
+                    }
+                }
             }
         }
         for (gid, targets) in snapshot {
             for i in 0..targets.len() {
                 let sel_tag = lb_shard_selector_tag(&gid, i);
                 if included.contains(&sel_tag) {
-                    let _ = clash
+                    {
+                        let mut st = self.state.write().unwrap();
+                        st.desired_lb_shard_selections
+                            .insert(sel_tag.clone(), "direct".to_string());
+                    }
+                    match clash
                         .select_proxy(&sel_tag, "direct", Duration::from_secs(3))
-                        .await;
+                        .await
+                    {
+                        Ok(()) => {
+                            let mut st = self.state.write().unwrap();
+                            st.lb_shard_selections.insert(sel_tag, "direct".to_string());
+                        }
+                        Err(e) => {
+                            self.state.write().unwrap().selector_drift_pending = true;
+                            errs.push(format!("{sel_tag}->direct: {e}"));
+                        }
+                    }
                 }
             }
         }
         self.invalidate_group_selections_cache();
+        if errs.is_empty() {
+            let mut st = self.state.write().unwrap();
+            refresh_selector_drift_flag(&mut st);
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
+    pub fn has_selector_drift(&self) -> bool {
+        let st = self.state.read().unwrap();
+        st.running && (st.selector_drift_pending || !st.clash_mode_synced || !st.active_tag_synced)
+    }
+
+    pub async fn reconcile_selector_drift(&self) -> Result<(), String> {
+        let Ok(_guard) = self.op_mu.try_lock() else {
+            return Ok(());
+        };
+        let (
+            running,
+            clash,
+            included,
+            desired_mode,
+            desired_active,
+            desired_groups,
+            desired_shards,
+        ) = {
+            let st = self.state.read().unwrap();
+            (
+                st.running,
+                st.clash.clone(),
+                st.included_tags.clone(),
+                st.desired_clash_mode.clone(),
+                st.desired_active_tag.clone(),
+                st.desired_group_selections.clone(),
+                st.desired_lb_shard_selections.clone(),
+            )
+        };
+        let Some(clash) = clash.filter(|_| running) else {
+            return Ok(());
+        };
+        let mut errs: Vec<String> = Vec::new();
+        let mut mode_ok = true;
+        if !desired_mode.is_empty() {
+            let live_mode = clash.get_mode(Duration::from_secs(2)).await.ok();
+            if live_mode.as_deref() != Some(desired_mode.as_str()) {
+                if let Err(e) = clash.set_mode(&desired_mode, Duration::from_secs(3)).await {
+                    mode_ok = false;
+                    errs.push(format!("mode->{desired_mode}: {e}"));
+                }
+            }
+        }
+
+        let mut active_ok = desired_active.is_empty();
+        let mut confirmed_active = String::new();
+        let mut confirmed_groups = HashMap::new();
+        let mut confirmed_shards = HashMap::new();
+        match clash.get_proxies(Duration::from_secs(3)).await {
+            Ok(p_resp) => {
+                if !desired_active.is_empty() {
+                    let live_now = p_resp
+                        .proxies
+                        .get("proxy")
+                        .map(|p| p.now.clone())
+                        .unwrap_or_default();
+                    if live_now == desired_active {
+                        active_ok = true;
+                        confirmed_active = desired_active.clone();
+                    } else if included.contains(&desired_active) {
+                        match clash
+                            .select_proxy("proxy", &desired_active, Duration::from_secs(3))
+                            .await
+                        {
+                            Ok(()) => {
+                                active_ok = true;
+                                confirmed_active = desired_active.clone();
+                            }
+                            Err(e) => {
+                                confirmed_active = live_now;
+                                errs.push(format!("proxy->{desired_active}: {e}"));
+                            }
+                        }
+                    }
+                }
+                for (gid, desired_target) in &desired_groups {
+                    let gtag = group_tag(gid);
+                    if !included.contains(&gtag) || !included.contains(desired_target) {
+                        continue;
+                    }
+                    let live_now = p_resp
+                        .proxies
+                        .get(&gtag)
+                        .map(|p| p.now.clone())
+                        .unwrap_or_default();
+                    if live_now == *desired_target {
+                        confirmed_groups.insert(gid.clone(), desired_target.clone());
+                    } else {
+                        match clash
+                            .select_proxy(&gtag, desired_target, Duration::from_secs(3))
+                            .await
+                        {
+                            Ok(()) => {
+                                confirmed_groups.insert(gid.clone(), desired_target.clone());
+                            }
+                            Err(e) => {
+                                if !live_now.is_empty() {
+                                    confirmed_groups.insert(gid.clone(), live_now);
+                                }
+                                errs.push(format!("{gtag}->{desired_target}: {e}"));
+                            }
+                        }
+                    }
+                }
+                for (sel_tag, desired_target) in &desired_shards {
+                    if !included.contains(sel_tag) || !included.contains(desired_target) {
+                        continue;
+                    }
+                    let live_now = p_resp
+                        .proxies
+                        .get(sel_tag)
+                        .map(|p| p.now.clone())
+                        .unwrap_or_default();
+                    if live_now == *desired_target {
+                        confirmed_shards.insert(sel_tag.clone(), desired_target.clone());
+                    } else {
+                        match clash
+                            .select_proxy(sel_tag, desired_target, Duration::from_secs(3))
+                            .await
+                        {
+                            Ok(()) => {
+                                confirmed_shards.insert(sel_tag.clone(), desired_target.clone());
+                            }
+                            Err(e) => {
+                                if !live_now.is_empty() {
+                                    confirmed_shards.insert(sel_tag.clone(), live_now);
+                                }
+                                errs.push(format!("{sel_tag}->{desired_target}: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                errs.push(format!("get_proxies: {e}"));
+            }
+        }
+
+        let drift_still_pending = !errs.is_empty() || !mode_ok || !active_ok;
+        {
+            let mut st = self.state.write().unwrap();
+            if st.running {
+                st.clash_mode_synced = mode_ok;
+                st.active_tag_synced = active_ok;
+                if !confirmed_active.is_empty() {
+                    st.active_tag = confirmed_active;
+                }
+                for (gid, sel) in confirmed_groups {
+                    st.group_selections.insert(gid, sel);
+                }
+                for (sel_tag, target) in confirmed_shards {
+                    st.lb_shard_selections.insert(sel_tag, target);
+                }
+                if drift_still_pending {
+                    st.selector_drift_pending = true;
+                } else {
+                    refresh_selector_drift_flag(&mut st);
+                }
+            }
+        }
+        self.invalidate_group_selections_cache();
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
+    pub async fn close_connections_for_tag(&self, outbound_tag: &str) {
+        let target = outbound_tag.trim();
+        if target.is_empty() {
+            return;
+        }
+        let Some(clash) = self.clash_client() else {
+            return;
+        };
+        let Ok(snap) = clash.get_connections(Duration::from_secs(2)).await else {
+            return;
+        };
+        for conn in snap.connections {
+            if conn.chains.iter().any(|c| c == target) {
+                let _ = clash
+                    .close_connection(&conn.id, Duration::from_secs(2))
+                    .await;
+            }
+        }
+    }
+
+    pub fn invalidate_lb_pool_cache(&self) {
+        if let Ok(mut g) = self.lb_pool_cache.lock() {
+            *g = None;
+        }
+    }
+
+    pub async fn refresh_native_lb(
+        &self,
+        lb_tag: Option<&str>,
+        timeout: Duration,
+    ) -> Result<HashMap<String, NativeLbPoolStatus>, String> {
+        let (addr, token) = self.core_control_endpoint();
+        if addr.is_empty() || token.is_empty() {
+            return Err("core control endpoint unavailable".into());
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let url = format!("http://{addr}/load-balance/refresh");
+        let body = serde_json::json!({ "tag": lb_tag.unwrap_or("") });
+        let resp = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("core control refresh failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "core control refresh returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let parsed = Self::parse_lb_pool_response(resp).await?;
+        self.invalidate_lb_pool_cache();
+        Ok(parsed)
+    }
+
+    pub async fn native_lb_status(&self, timeout: Duration) -> HashMap<String, NativeLbPoolStatus> {
+        if let Ok(g) = self.lb_pool_cache.lock() {
+            if let Some((ts, ref cached)) = *g {
+                if ts.elapsed() < Duration::from_millis(1500) {
+                    return cached.clone();
+                }
+            }
+        }
+        let (addr, token) = self.core_control_endpoint();
+        if addr.is_empty() || token.is_empty() {
+            return HashMap::new();
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .build()
+        else {
+            return HashMap::new();
+        };
+        let url = format!("http://{addr}/load-balance/status");
+        let Ok(resp) = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+        else {
+            return HashMap::new();
+        };
+        if !resp.status().is_success() {
+            return HashMap::new();
+        }
+        let parsed = Self::parse_lb_pool_response(resp).await.unwrap_or_default();
+        if let Ok(mut g) = self.lb_pool_cache.lock() {
+            *g = Some((Instant::now(), parsed.clone()));
+        }
+        parsed
+    }
+
+    async fn parse_lb_pool_response(
+        resp: reqwest::Response,
+    ) -> Result<HashMap<String, NativeLbPoolStatus>, String> {
+        #[derive(Deserialize, Default)]
+        struct RawPool {
+            #[serde(default)]
+            strategy: String,
+            #[serde(default)]
+            max_nodes: i32,
+            #[serde(default)]
+            active: Vec<String>,
+            #[serde(default)]
+            reserve: Vec<String>,
+            #[serde(default)]
+            cooled: Vec<String>,
+            #[serde(default)]
+            failed: Vec<String>,
+        }
+        #[derive(Deserialize, Default)]
+        struct RespDoc {
+            #[serde(default)]
+            groups: HashMap<String, RawPool>,
+        }
+        let doc: RespDoc = resp.json().await.map_err(|e| e.to_string())?;
+        let strip_node = |tags: Vec<String>| -> Vec<String> {
+            tags.into_iter()
+                .map(|t| {
+                    let s = t.strip_prefix("node-").unwrap_or(&t);
+                    s.split("--via-").next().unwrap_or(s).to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let mut out = HashMap::with_capacity(doc.groups.len());
+        for (raw_tag, pool) in doc.groups {
+            let gid = parse_internal_group_tag(&raw_tag)
+                .or_else(|| raw_tag.strip_prefix("group-"))
+                .unwrap_or(&raw_tag);
+            if gid.contains("--via-") {
+                continue;
+            }
+            out.insert(
+                gid.to_string(),
+                NativeLbPoolStatus {
+                    strategy: pool.strategy,
+                    max_nodes: pool.max_nodes,
+                    active: strip_node(pool.active),
+                    reserve: strip_node(pool.reserve),
+                    cooled: strip_node(pool.cooled),
+                    failed: strip_node(pool.failed),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_mock_running_state(
+        &self,
+        clash: ClashClient,
+        active_tag: &str,
+        included_tags: HashSet<String>,
+        lb_native_selectors: HashMap<String, String>,
+        desired_clash_mode: &str,
+        desired_active_tag: &str,
+        desired_group_selections: HashMap<String, String>,
+        sync: StartupSelectorSync,
+    ) {
+        let mut st = self.state.write().unwrap();
+        st.running = true;
+        st.mock_running = true;
+        st.clash = Some(clash);
+        st.included_tags = included_tags;
+        st.lb_native_selectors = lb_native_selectors;
+        st.active_tag = if sync.confirmed_active_tag.is_empty() {
+            active_tag.to_string()
+        } else {
+            sync.confirmed_active_tag
+        };
+        st.desired_active_tag = desired_active_tag.to_string();
+        st.active_tag_synced = sync.active_tag_synced;
+        st.desired_clash_mode = desired_clash_mode.to_string();
+        st.clash_mode_synced = sync.mode_synced;
+        st.group_selections = sync.confirmed_group_selections;
+        st.desired_group_selections = desired_group_selections;
+        st.selector_drift_pending = sync.drift_pending;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_sync_startup_selectors(
+        clash: &ClashClient,
+        desired_clash_mode: &str,
+        desired_active_tag: &str,
+        desired_group_selections: &HashMap<String, String>,
+        lb_shard_targets: &HashMap<String, Vec<String>>,
+    ) -> StartupSelectorSync {
+        Self::sync_startup_selectors(
+            clash,
+            desired_clash_mode,
+            desired_active_tag,
+            desired_group_selections,
+            lb_shard_targets,
+        )
+        .await
+    }
+
+    async fn sync_startup_selectors(
+        clash: &ClashClient,
+        desired_clash_mode: &str,
+        desired_active_tag: &str,
+        desired_group_selections: &HashMap<String, String>,
+        lb_shard_targets: &HashMap<String, Vec<String>>,
+    ) -> StartupSelectorSync {
+        let mut res = StartupSelectorSync {
+            mode_synced: true,
+            active_tag_synced: desired_active_tag.is_empty(),
+            confirmed_active_tag: String::new(),
+            confirmed_group_selections: HashMap::new(),
+            confirmed_lb_shard_selections: HashMap::new(),
+            drift_pending: false,
+            errors: Vec::new(),
+        };
+
+        if let Err(e) = clash
+            .set_mode(desired_clash_mode, Duration::from_secs(3))
+            .await
+        {
+            res.mode_synced = false;
+            res.drift_pending = true;
+            res.errors.push(format!("mode->{desired_clash_mode}: {e}"));
+        }
+
+        match clash.get_proxies(Duration::from_secs(3)).await {
+            Ok(p_resp) => {
+                if !desired_active_tag.is_empty() {
+                    match p_resp.proxies.get("proxy") {
+                        Some(proxy_info) if proxy_info.now == desired_active_tag => {
+                            res.active_tag_synced = true;
+                            res.confirmed_active_tag = desired_active_tag.to_string();
+                        }
+                        Some(proxy_info) => {
+                            match clash
+                                .select_proxy("proxy", desired_active_tag, Duration::from_secs(3))
+                                .await
+                            {
+                                Ok(()) => {
+                                    res.active_tag_synced = true;
+                                    res.confirmed_active_tag = desired_active_tag.to_string();
+                                }
+                                Err(e) => {
+                                    res.active_tag_synced = false;
+                                    res.confirmed_active_tag = proxy_info.now.clone();
+                                    res.drift_pending = true;
+                                    res.errors.push(format!("proxy->{desired_active_tag}: {e}"));
+                                }
+                            }
+                        }
+                        None => {
+                            res.active_tag_synced = true;
+                            res.confirmed_active_tag = desired_active_tag.to_string();
+                        }
+                    }
+                }
+                for (gid, desired_target) in desired_group_selections {
+                    let gtag = group_tag(gid);
+                    match p_resp.proxies.get(&gtag) {
+                        Some(g_info) if g_info.now == *desired_target => {
+                            res.confirmed_group_selections
+                                .insert(gid.clone(), desired_target.clone());
+                        }
+                        Some(g_info) => {
+                            match clash
+                                .select_proxy(&gtag, desired_target, Duration::from_secs(3))
+                                .await
+                            {
+                                Ok(()) => {
+                                    res.confirmed_group_selections
+                                        .insert(gid.clone(), desired_target.clone());
+                                }
+                                Err(e) => {
+                                    if !g_info.now.is_empty() {
+                                        res.confirmed_group_selections
+                                            .insert(gid.clone(), g_info.now.clone());
+                                    }
+                                    res.drift_pending = true;
+                                    res.errors.push(format!("{gtag}->{desired_target}: {e}"));
+                                }
+                            }
+                        }
+                        None => {
+                            res.confirmed_group_selections
+                                .insert(gid.clone(), desired_target.clone());
+                        }
+                    }
+                }
+                for (gid, targets) in lb_shard_targets {
+                    for (i, member_tag) in targets.iter().enumerate() {
+                        let sel_tag = lb_shard_selector_tag(gid, i);
+                        match p_resp.proxies.get(&sel_tag) {
+                            Some(s_info) if s_info.now == *member_tag => {
+                                res.confirmed_lb_shard_selections
+                                    .insert(sel_tag, member_tag.clone());
+                            }
+                            Some(s_info) if !s_info.now.is_empty() => {
+                                match clash
+                                    .select_proxy(&sel_tag, member_tag, Duration::from_secs(3))
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        res.confirmed_lb_shard_selections
+                                            .insert(sel_tag, member_tag.clone());
+                                    }
+                                    Err(e) => {
+                                        res.confirmed_lb_shard_selections
+                                            .insert(sel_tag.clone(), s_info.now.clone());
+                                        res.drift_pending = true;
+                                        res.errors.push(format!("{sel_tag}->{member_tag}: {e}"));
+                                    }
+                                }
+                            }
+                            _ => {
+                                res.confirmed_lb_shard_selections
+                                    .insert(sel_tag, member_tag.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                res.active_tag_synced = false;
+                res.drift_pending = true;
+                res.errors.push(format!("get_proxies: {e}"));
+            }
+        }
+        res
     }
 
     pub async fn resolve_live_group_selection(&self, group_tag_str: &str) -> String {
@@ -1774,14 +2616,6 @@ impl Orchestrator {
         for tag in res.proxies.keys() {
             if !tag.starts_with("group-") || tag.contains("--via-") {
                 continue;
-            }
-            if let Some(parent) = tag
-                .strip_suffix("-auto")
-                .or_else(|| tag.strip_suffix("-lb"))
-            {
-                if res.proxies.contains_key(parent) {
-                    continue;
-                }
             }
             let mut curr = tag.clone();
             let mut seen = HashSet::new();
@@ -1841,7 +2675,16 @@ impl Orchestrator {
             st.clash = None;
             st.topology_hash.clear();
             st.included_tags.clear();
+            st.group_selections.clear();
+            st.desired_group_selections.clear();
+            st.desired_clash_mode.clear();
+            st.clash_mode_synced = true;
+            st.desired_active_tag.clear();
+            st.active_tag_synced = true;
+            st.selector_drift_pending = false;
             st.lb_shard_targets.clear();
+            st.lb_shard_selections.clear();
+            st.desired_lb_shard_selections.clear();
             st.lb_native_selectors.clear();
             st.tun_enabled = false;
             st.active_tag.clear();
@@ -1849,6 +2692,7 @@ impl Orchestrator {
             (st.singbox_proc.take(), st.xray_proc.take(), was)
         };
         self.invalidate_group_selections_cache();
+        self.invalidate_lb_pool_cache();
         let mut sb_guard = ManagedProcGuard(sb_proc);
         let mut x_guard = ManagedProcGuard(x_proc);
         sb_guard.terminate(Duration::from_secs(5)).await;
@@ -3501,7 +4345,7 @@ fn bare_sgr_re() -> &'static Regex {
 fn outbound_node_log_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:outbound|endpoint)/[a-zA-Z0-9_-]+\[((?:node-|group-|lb-shard-)[^\]]+)\]")
+        Regex::new(r"(?:outbound|endpoint)/[a-zA-Z0-9_-]+\[((?:node-|group-|prismray-auto-|prismray-lb-|prismray-shard-|lb-shard-)[^\]]+)\]")
             .unwrap()
     })
 }

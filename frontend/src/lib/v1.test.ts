@@ -753,4 +753,93 @@ describe("v1.0.0 frontend modules", () => {
     const rolledBack = mergeLogBatch(truncatedPrev, [{ seq: 1, timestamp: "10:10:00", message: "fresh 1" }]);
     assert.deepEqual(rolledBack, [{ seq: 1, timestamp: "10:10:00", message: "fresh 1" }]);
   });
+
+  it("distinguishes live native LB pool snapshots from latency estimates and resolves prismray internal chains", () => {
+    const nodeMap = new Map([
+      ["n1", { id: "n1", name: "N1", latency: 30 }],
+      ["n2", { id: "n2", name: "N2", latency: 40 }],
+      ["n3", { id: "n3", name: "N3", latency: 20 }],
+    ]);
+    const estimated = computeLoadBalancePool(["n1", "n2", "n3"], nodeMap, 2, "round_robin", true, true, undefined);
+    assert.equal(estimated.source, "estimated");
+    assert.deepEqual(estimated.activeIds, ["n3", "n1"]);
+    assert.deepEqual(estimated.reserveIds, ["n2"]);
+
+    const live = computeLoadBalancePool(["n1", "n2", "n3"], nodeMap, 2, "round_robin", true, true, {
+      strategy: "round_robin",
+      max_nodes: 1,
+      active: ["n2"],
+      reserve: ["n1", "n2", "n3"],
+      cooled: [],
+      failed: ["n3"],
+    });
+    assert.equal(live.source, "live");
+    assert.deepEqual(live.activeIds, ["n2"]);
+    assert.deepEqual(live.reserveIds, ["n1"]);
+    assert.equal(live.healthyCount, 2);
+    assert.equal(live.failedSet.has("n3"), true);
+
+    // Partial/stale live snapshot falls back cleanly to estimated pool instead of showing "All 0"
+    const staleLive = computeLoadBalancePool(["n1", "n2"], nodeMap, 0, "round_robin", true, true, {
+      strategy: "unknown_mode",
+      active: ["deleted-node"],
+    });
+    assert.equal(staleLive.source, "estimated");
+    assert.equal(staleLive.mode, "round_robin");
+    assert.deepEqual(staleLive.activeIds, ["n1", "n2"]);
+
+    // All-failed live snapshot stays "live" with 0 active and failedSet populated
+    const allFailedLive = computeLoadBalancePool(["n1", "n2"], nodeMap, 0, "round_robin", true, true, {
+      strategy: " ",
+      active: [],
+      reserve: [],
+      failed: ["n1", "n2"],
+    });
+    assert.equal(allFailedLive.source, "live");
+    assert.equal(allFailedLive.mode, "round_robin");
+    assert.equal(allFailedLive.activeCount, 0);
+    assert.equal(allFailedLive.failedSet.size, 2);
+
+    // Legacy !nativeV2 domain_hash ignores stale live snapshot
+    const legacyFallback = computeLoadBalancePool(["n1", "n2"], nodeMap, 2, "domain_hash", true, false, {
+      strategy: "round_robin",
+      active: ["n2"],
+    });
+    assert.equal(legacyFallback.degradedLegacy, true);
+    assert.equal(legacyFallback.source, "estimated");
+
+    const groups = [
+      { id: "team", name: "Team LB" },
+      { id: "team-lb", name: "Team Selector" },
+      { id: "g-lb", name: "Legacy LB" },
+    ];
+    const nodes = [{ id: "n1", name: "Node One", protocol: "trojan" }];
+
+    // Real sing-box native LB connection has no node-* tag in chains
+    const nativeLbRoute = resolveConnectionRoute(["prismray-lb-team", "group-team", "proxy"], nodes, groups);
+    assert.equal(nativeLbRoute.outboundKind, "proxy");
+    assert.equal(nativeLbRoute.groupId, "team");
+    assert.equal(nativeLbRoute.groupName, "Team LB");
+    assert.equal(nativeLbRoute.nodeName, "Team LB");
+
+    // Legacy shard chain recovers groupId from prismray-shard-<idx>-<id>
+    const shardRoute = resolveConnectionRoute(["node-n1", "prismray-shard-0-g-lb"], nodes, groups);
+    assert.equal(shardRoute.outboundKind, "node");
+    assert.equal(shardRoute.nodeId, "n1");
+    assert.equal(shardRoute.groupId, "g-lb");
+    assert.equal(shardRoute.groupName, "Legacy LB");
+
+    // Relayed node & colliding group ID ending in -lb resolve without ambiguity
+    const relayedRoute = resolveConnectionRoute(["node-n1--via-team", "group-team-lb--via-team", "proxy"], nodes, groups);
+    assert.equal(relayedRoute.nodeId, "n1");
+    assert.equal(relayedRoute.nodeName, "Node One");
+    assert.equal(relayedRoute.groupId, "team-lb");
+    assert.equal(relayedRoute.groupName, "Team Selector");
+
+    // Deleted relayed node falls back to clean nodeId rather than raw node-x--via-team
+    const deletedNodeRoute = resolveConnectionRoute(["node-gone--via-team", "prismray-auto-team"], nodes, groups);
+    assert.equal(deletedNodeRoute.nodeId, "gone");
+    assert.equal(deletedNodeRoute.nodeName, "gone");
+    assert.equal(deletedNodeRoute.groupId, "team");
+  });
 });

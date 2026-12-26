@@ -17,7 +17,8 @@ use crate::orchestrator::{ProbeOptions, ProbeResult};
 use crate::singbox::clashapi::ClashClient;
 use crate::singbox::compiler::group_uses_any_native_load_balance;
 use crate::singbox::outbounds::{
-    group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag, node_tag, BLOCK_OUTBOUND_TAG,
+    group_auto_tag, group_lb_tag, group_scoped_node_tag, group_tag, is_internal_lb_tag, node_tag,
+    parse_internal_group_tag, parse_lb_shard_selector_tag, BLOCK_OUTBOUND_TAG,
 };
 use crate::storage::{canonical_group_strategy, Group, NodeProbeMetricUpdate};
 
@@ -458,12 +459,13 @@ impl ApiServer {
         ks.kill_switch_reason = reason.to_string();
     }
 
-    fn record_outage_backoff(
+    fn record_outage_backoff_with_delay(
         &self,
         intended_tag: &str,
         reason: &str,
         tripped: bool,
         all_timed_out: bool,
+        override_delay: Option<Duration>,
     ) -> (i32, Duration) {
         let android_power = self.is_android_power_mode();
         let mut ks = self.ks_mu.write().unwrap();
@@ -479,11 +481,29 @@ impl ApiServer {
         ks.kill_switch_reason = reason.to_string();
         ks.recovery_attempt += 1;
         let attempt = ks.recovery_attempt;
-        let delay = outage_backoff_duration(attempt, android_power);
+        let delay =
+            override_delay.unwrap_or_else(|| outage_backoff_duration(attempt, android_power));
         ks.next_recovery_probe_at = Some(Instant::now() + delay);
         ks.next_recovery_probe_utc =
             Some(Utc::now() + chrono::Duration::seconds(delay.as_secs() as i64));
         (attempt, delay)
+    }
+
+    fn record_outage_backoff(
+        &self,
+        intended_tag: &str,
+        reason: &str,
+        tripped: bool,
+        all_timed_out: bool,
+    ) -> (i32, Duration) {
+        self.record_outage_backoff_with_delay(intended_tag, reason, tripped, all_timed_out, None)
+    }
+
+    pub(crate) fn schedule_short_outage_retry(&self, delay: Duration) {
+        let mut ks = self.ks_mu.write().unwrap();
+        ks.next_recovery_probe_at = Some(Instant::now() + delay);
+        ks.next_recovery_probe_utc =
+            Some(Utc::now() + chrono::Duration::seconds(delay.as_secs() as i64));
     }
 
     pub fn reset_outage_backoff_for_network_change(&self) {
@@ -679,10 +699,15 @@ impl ApiServer {
         }
         let orch = self.ensure_orchestrator();
         let failed_owned = failed_tag.map(|s| s.trim().to_string()).unwrap_or_default();
-        let evict_timeout_ms = timeout_ms.clamp(1200, 2500);
+        let evict_timeout_ms = timeout_ms.max(2000);
+        let hs = self.health_settings().unwrap_or_default();
+        let trigger = effective_group_failover_trigger(g);
+        let high_lat_ms = effective_group_high_latency_ms(g, &hs);
+        let mut failed_confirmed_dead = false;
 
-        // Step 1: If a specific member failed, evict its stale URLTest history with a single
-        // fast per-node probe so the subsequent atomic group URLTest cannot re-select it.
+        // Step 1: If a specific member failed, probe it first with the real connect timeout.
+        // If the member responds within the configured threshold, return immediately without
+        // triggering a full group `PerformUpdateCheck()` storm on healthy nodes.
         if !failed_owned.is_empty() && orch.has_loaded_tag(&failed_owned) {
             let is_relayed = failed_owned.contains("--via-");
             let nid = base_node_id_from_tag(&failed_owned);
@@ -694,8 +719,12 @@ impl ApiServer {
                     if !is_relayed && !nid.is_empty() {
                         let _ = self.store.update_latency(&nid, d);
                     }
+                    if trigger == "unavailable_only" || (d as i64) < high_lat_ms {
+                        return (failed_owned, d);
+                    }
                 }
                 _ => {
+                    failed_confirmed_dead = true;
                     if !is_relayed && !nid.is_empty() {
                         let _ = self.store.update_latency(&nid, -1);
                     }
@@ -704,9 +733,9 @@ impl ApiServer {
         }
 
         // Step 2: Single atomic group delay refresh (at most 1 PerformUpdateCheck()).
-        // Native `load-balance` outbounds (`group-<id>-lb`) intentionally do not implement
+        // Native `load-balance` outbounds (`prismray-lb-<id>`) intentionally do not implement
         // adapter.OutboundGroup, so skip the guaranteed-404 `/group/{tag}/delay` round-trip.
-        if !g_tag.is_empty() && !g_tag.ends_with("-lb") && orch.has_loaded_tag(g_tag) {
+        if !g_tag.is_empty() && !is_internal_lb_tag(g_tag) && orch.has_loaded_tag(g_tag) {
             if let Ok(Ok(delays)) = tokio::time::timeout(
                 Duration::from_millis((timeout_ms + 2500) as u64),
                 client.probe_group_delay(g_tag, test_url, timeout_ms),
@@ -716,17 +745,24 @@ impl ApiServer {
                 if !delays.is_empty() {
                     let (bt, bd) = self.persist_group_delay_results(&delays);
                     if bd > 0 {
+                        let mut chosen = (bt, bd);
                         if let Ok(p_resp) = client.get_proxies(Duration::from_secs(2)).await {
                             if let Some(info) = p_resp.proxies.get(g_tag) {
                                 let live_now = info.now.trim();
                                 if let Some(&live_delay) = delays.get(live_now) {
                                     if live_delay > 0 {
-                                        return (live_now.to_string(), live_delay);
+                                        chosen = (live_now.to_string(), live_delay);
                                     }
                                 }
                             }
                         }
-                        return (bt, bd);
+                        if failed_confirmed_dead
+                            && !failed_owned.is_empty()
+                            && chosen.0 != failed_owned
+                        {
+                            orch.close_connections_for_tag(&failed_owned).await;
+                        }
+                        return chosen;
                     }
                 }
             }
@@ -816,6 +852,13 @@ impl ApiServer {
                 best_delay = d;
                 best_tag = tag.clone();
             }
+        }
+        if best_delay > 0
+            && failed_confirmed_dead
+            && !failed_owned.is_empty()
+            && best_tag != failed_owned
+        {
+            orch.close_connections_for_tag(&failed_owned).await;
         }
         (best_tag, best_delay)
     }
@@ -975,19 +1018,74 @@ impl ApiServer {
                         .find_healthy_selector_peer_with_timeout(&ug, test_url, timeout_ms, client)
                         .await;
                     if best_delay > 0 {
-                        let _ = self.store.set_group_selection(&ug.id, &best_nid, false);
-                        let _ = orch.hot_switch(&group_tag(&ug.id), &best_tag).await;
-                        orch.append_log(
-                            "system",
-                            "warn",
-                            &format!(
-                                "前置中转组「{}」主节点不可达，已自动切换至 {} ({}ms)",
-                                ug.name, best_tag, best_delay
-                            ),
-                        );
+                        if let Err(err) = orch.hot_switch(&group_tag(&ug.id), &best_tag).await {
+                            orch.append_log(
+                                "system",
+                                "warn",
+                                &format!(
+                                    "前置中转组「{}」主节点不可达，但切换至 {} 失败：{err}",
+                                    ug.name, best_tag
+                                ),
+                            );
+                        } else {
+                            let _ = self.store.set_group_selection(&ug.id, &best_nid, false);
+                            orch.append_log(
+                                "system",
+                                "warn",
+                                &format!(
+                                    "前置中转组「{}」主节点不可达，已自动切换至 {} ({}ms)",
+                                    ug.name, best_tag, best_delay
+                                ),
+                            );
+                        }
+                    }
+                }
+                "loadbalance" => {
+                    let lb_tag = group_lb_tag(&ug.id);
+                    if orch.has_loaded_tag(&lb_tag) {
+                        let _ = orch
+                            .refresh_native_lb(
+                                Some(&lb_tag),
+                                Duration::from_millis((timeout_ms + 3000) as u64),
+                            )
+                            .await;
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    pub async fn refresh_affected_native_lb_groups(
+        &self,
+        results: &HashMap<String, ProbeResult>,
+        timeout_ms: i32,
+    ) {
+        if results.is_empty() {
+            return;
+        }
+        let has_real_probe = results.values().any(|r| r.mode != "ping");
+        if !has_real_probe {
+            return;
+        }
+        let orch = self.ensure_orchestrator();
+        if !orch.status().running {
+            return;
+        }
+        let Ok(groups) = self.store.list_groups() else {
+            return;
+        };
+        let dur = Duration::from_millis((timeout_ms.max(2000) + 3500) as u64);
+        for g in groups {
+            if canonical_group_strategy(&g.strategy) != "loadbalance" {
+                continue;
+            }
+            if !g.node_ids.iter().any(|nid| results.contains_key(nid)) {
+                continue;
+            }
+            let lb_tag = group_lb_tag(&g.id);
+            if orch.has_loaded_tag(&lb_tag) {
+                let _ = orch.refresh_native_lb(Some(&lb_tag), dur).await;
             }
         }
     }
@@ -1081,23 +1179,53 @@ impl ApiServer {
                         .set_group_selection(&ag.id, &healthy_node_id, false);
                 }
             }
-            let was_outage = self.reset_kill_switch_failures();
-            let need_switch = was_outage
+            if let Some(ref ag) = active_group_opt {
+                if canonical_group_strategy(&ag.strategy) == "loadbalance" {
+                    let lb_tag = group_lb_tag(&ag.id);
+                    if orch.has_loaded_tag(&lb_tag) {
+                        let _ = orch
+                            .refresh_native_lb(Some(&lb_tag), Duration::from_secs(6))
+                            .await;
+                    }
+                }
+            }
+            let need_switch = snap.tripped
+                || snap.outage_active
                 || st.active_tag == BLOCK_OUTBOUND_TAG
-                || (st.active_tag == "direct" && target_tag != "direct");
-            if need_switch && orch.hot_switch("proxy", &target_tag).await.is_ok() {
-                orch.restore_all_lb_shards().await;
-                self.set_kill_switch_baseline(&target_tag);
-                orch.append_log(
-                    "system",
-                    "info",
-                    &format!(
-                        "手动测速确认可用节点 {} ({}ms)，已自动清除异常态并恢复 {}",
-                        node_tag(&healthy_node_id),
-                        healthy_delay,
-                        target_tag
-                    ),
-                );
+                || (st.active_tag == "direct" && target_tag != "direct")
+                || orch.has_selector_drift();
+            if need_switch {
+                let proxy_res = orch.hot_switch("proxy", &target_tag).await;
+                let lb_res = orch.restore_all_lb_shards().await;
+                if proxy_res.is_ok() && lb_res.is_ok() {
+                    self.reset_kill_switch_failures();
+                    self.set_kill_switch_baseline(&target_tag);
+                    orch.append_log(
+                        "system",
+                        "info",
+                        &format!(
+                            "手动测速确认可用节点 {} ({}ms)，已自动清除异常态并恢复 {}",
+                            node_tag(&healthy_node_id),
+                            healthy_delay,
+                            target_tag
+                        ),
+                    );
+                } else {
+                    self.schedule_short_outage_retry(Duration::from_secs(5));
+                    orch.append_log(
+                        "system",
+                        "warn",
+                        &format!(
+                            "手动测速确认可用节点 {} ({}ms)，但选择器恢复未全部确认（proxy={:?}, lb={:?}），保持异常态并将在稍后自动重试",
+                            node_tag(&healthy_node_id),
+                            healthy_delay,
+                            proxy_res.err(),
+                            lb_res.err()
+                        ),
+                    );
+                }
+            } else {
+                self.reset_kill_switch_failures();
             }
             return;
         }
@@ -1132,6 +1260,15 @@ impl ApiServer {
     pub async fn maintain_kill_switch(&self) {
         let orch = self.ensure_orchestrator();
         let st = orch.status();
+        if st.running && orch.has_selector_drift() {
+            let in_outage = {
+                let ks = self.ks_mu.read().unwrap();
+                ks.outage_active || ks.kill_switch_tripped
+            };
+            if !in_outage {
+                let _ = orch.reconcile_selector_drift().await;
+            }
+        }
         let android_passive = self.is_android_power_mode();
         let is_openwrt = self.is_openwrt_router_mode();
         let now = Instant::now();
@@ -1219,10 +1356,25 @@ impl ApiServer {
             let snap = self.outage_snapshot();
             if snap.tripped || snap.outage_active {
                 if rs.want_running && st.running && !snap.intended_tag.is_empty() {
-                    let _ = orch.hot_switch("proxy", &snap.intended_tag).await;
-                    orch.restore_all_lb_shards().await;
+                    let proxy_res = orch.hot_switch("proxy", &snap.intended_tag).await;
+                    let lb_res = orch.restore_all_lb_shards().await;
+                    if proxy_res.is_ok() && lb_res.is_ok() {
+                        self.clear_kill_switch();
+                    } else {
+                        self.schedule_short_outage_retry(Duration::from_secs(5));
+                        orch.append_log(
+                            "system",
+                            "warn",
+                            &format!(
+                                "切换直连/停止异常态时选择器恢复失败（proxy={:?}, lb={:?}），稍后自动重试",
+                                proxy_res.err(),
+                                lb_res.err()
+                            ),
+                        );
+                    }
+                } else {
+                    self.clear_kill_switch();
                 }
-                self.clear_kill_switch();
             }
             return;
         }
@@ -1291,29 +1443,6 @@ impl ApiServer {
             hs.url.trim().to_string()
         };
 
-        let restore_healthy = |detail_tag: String, delay: i32| {
-            let probe_tag_c = probe_tag.clone();
-            let active_tag_c = st.active_tag.clone();
-            let orch_c = Arc::clone(&orch);
-            async move {
-                let was_outage = self.reset_kill_switch_failures();
-                let need_switch = was_outage
-                    || active_tag_c == BLOCK_OUTBOUND_TAG
-                    || (active_tag_c == "direct" && probe_tag_c != "direct");
-                if need_switch && orch_c.hot_switch("proxy", &probe_tag_c).await.is_ok() {
-                    orch_c.restore_all_lb_shards().await;
-                    self.set_kill_switch_baseline(&probe_tag_c);
-                    orch_c.append_log(
-                        "system",
-                        "info",
-                        &format!(
-                            "代理连接已自动恢复：主代理已切回 {probe_tag_c}（可用节点 {detail_tag}，{delay}ms）"
-                        ),
-                    );
-                }
-            }
-        };
-
         let all_nodes = self.store.list_nodes();
         let all_groups = self.store.list_groups().unwrap_or_default();
         let active_group = if !rs.active_group_id.is_empty() {
@@ -1323,6 +1452,59 @@ impl ApiServer {
                 .cloned()
         } else {
             None
+        };
+
+        let restore_healthy = |detail_tag: String, delay: i32| {
+            let probe_tag_c = probe_tag.clone();
+            let active_tag_c = st.active_tag.clone();
+            let orch_c = Arc::clone(&orch);
+            let active_lb_tag = active_group
+                .as_ref()
+                .filter(|g| canonical_group_strategy(&g.strategy) == "loadbalance")
+                .map(|g| group_lb_tag(&g.id));
+            async move {
+                let snap = self.outage_snapshot();
+                let need_switch = snap.tripped
+                    || snap.outage_active
+                    || active_tag_c == BLOCK_OUTBOUND_TAG
+                    || (active_tag_c == "direct" && probe_tag_c != "direct")
+                    || orch_c.has_selector_drift();
+                if need_switch {
+                    if let Some(ref lb_tag) = active_lb_tag {
+                        if orch_c.has_loaded_tag(lb_tag) {
+                            let _ = orch_c
+                                .refresh_native_lb(Some(lb_tag), Duration::from_secs(6))
+                                .await;
+                        }
+                    }
+                    let proxy_res = orch_c.hot_switch("proxy", &probe_tag_c).await;
+                    let lb_res = orch_c.restore_all_lb_shards().await;
+                    if proxy_res.is_ok() && lb_res.is_ok() {
+                        self.reset_kill_switch_failures();
+                        self.set_kill_switch_baseline(&probe_tag_c);
+                        orch_c.append_log(
+                            "system",
+                            "info",
+                            &format!(
+                                "代理连接已自动恢复：主代理已切回 {probe_tag_c}（可用节点 {detail_tag}，{delay}ms）"
+                            ),
+                        );
+                    } else {
+                        self.schedule_short_outage_retry(Duration::from_secs(5));
+                        orch_c.append_log(
+                            "system",
+                            "warn",
+                            &format!(
+                                "探测到可用节点 {detail_tag} ({delay}ms)，但选择器恢复未全部确认（proxy={:?}, lb={:?}），保持异常态并将在稍后自动重试",
+                                proxy_res.err(),
+                                lb_res.err()
+                            ),
+                        );
+                    }
+                } else {
+                    self.reset_kill_switch_failures();
+                }
+            }
         };
 
         self.probe_upstream_detour_groups(
@@ -1383,8 +1565,19 @@ impl ApiServer {
                             )
                             .await;
                         if best_delay > 0 {
+                            if let Err(err) = orch.hot_switch(&group_tag(&ag.id), &best_tag).await {
+                                self.schedule_short_outage_retry(Duration::from_secs(5));
+                                orch.append_log(
+                                    "system",
+                                    "warn",
+                                    &format!(
+                                        "策略组「{}」探测到可用节点 {} ({}ms)，但选择器切换失败（{err}），保持异常态并将在稍后自动重试",
+                                        ag.name, best_tag, best_delay
+                                    ),
+                                );
+                                return;
+                            }
                             let _ = self.store.set_group_selection(&ag.id, &best_nid, false);
-                            let _ = orch.hot_switch(&group_tag(&ag.id), &best_tag).await;
                             orch.append_log(
                                 "system",
                                 "warn",
@@ -1442,26 +1635,60 @@ impl ApiServer {
         match outage_pol {
             "kill_switch" => {
                 let (was_tripped, _, _) = self.kill_switch_snapshot();
-                let reason = format!(
-                    "当前代理出站 ({probe_tag}) 全部节点连续探测不可达，Kill Switch 已阻断代理流量并持续后台自动复测"
-                );
-                let (attempt, delay) =
-                    self.record_outage_backoff(&probe_tag, &reason, true, all_group_timed_out);
-                if !was_tripped {
-                    orch.append_log(
-                        "system",
-                        "error",
-                        &format!(
-                            "{reason}（第 {attempt} 次复测将于 {}s 后执行）",
-                            delay.as_secs()
-                        ),
-                    );
-                    let _ = orch.hot_switch("proxy", BLOCK_OUTBOUND_TAG).await;
-                    if let Some(gid) = probe_tag.strip_prefix("group-") {
-                        orch.set_lb_shards_blocked(gid, true).await;
-                    }
+                let need_enforce = !was_tripped
+                    || st.active_tag != BLOCK_OUTBOUND_TAG
+                    || orch.has_selector_drift();
+                if need_enforce {
+                    let proxy_res = orch.hot_switch("proxy", BLOCK_OUTBOUND_TAG).await;
+                    let lb_res = if let Some(gid) = probe_tag.strip_prefix("group-") {
+                        orch.set_lb_shards_blocked(gid, true).await
+                    } else {
+                        orch.block_all_lb_shards().await
+                    };
                     let _ = clash.close_all_connections(Duration::from_secs(3)).await;
+                    if proxy_res.is_ok() && lb_res.is_ok() {
+                        let reason = format!(
+                            "当前代理出站 ({probe_tag}) 全部节点连续探测不可达，Kill Switch 已阻断代理流量并持续后台自动复测"
+                        );
+                        let (attempt, delay) = self.record_outage_backoff(
+                            &probe_tag,
+                            &reason,
+                            true,
+                            all_group_timed_out,
+                        );
+                        orch.append_log(
+                            "system",
+                            "error",
+                            &format!(
+                                "{reason}（第 {attempt} 次复测将于 {}s 后执行）",
+                                delay.as_secs()
+                            ),
+                        );
+                    } else {
+                        let reason = format!(
+                            "当前代理出站 ({probe_tag}) 全部节点连续探测不可达，但 Kill Switch 选择器切换未全部确认（proxy={:?}, lb={:?}），正在重试阻断",
+                            proxy_res.err(),
+                            lb_res.err()
+                        );
+                        let (_, delay) = self.record_outage_backoff_with_delay(
+                            &probe_tag,
+                            &reason,
+                            false,
+                            all_group_timed_out,
+                            Some(Duration::from_secs(5)),
+                        );
+                        orch.append_log(
+                            "system",
+                            "error",
+                            &format!("{reason}（将在 {}s 后重试）", delay.as_secs()),
+                        );
+                    }
                 } else {
+                    let reason = format!(
+                        "当前代理出站 ({probe_tag}) 全部节点连续探测不可达，Kill Switch 已阻断代理流量并持续后台自动复测"
+                    );
+                    let (attempt, delay) =
+                        self.record_outage_backoff(&probe_tag, &reason, true, all_group_timed_out);
                     orch.append_log(
                         "system",
                         "warn",
@@ -1474,47 +1701,96 @@ impl ApiServer {
             }
             "direct_fallback" => {
                 let was_outage = self.outage_snapshot().outage_active;
-                let reason = format!(
-                    "当前代理出站 ({probe_tag}) 全部节点不可达，已按兜底策略临时回落直连，后台持续自动复测恢复中"
-                );
-                let (attempt, delay) =
-                    self.record_outage_backoff(&probe_tag, &reason, false, all_group_timed_out);
-                if st.active_tag != "direct" {
-                    let _ = orch.hot_switch("proxy", "direct").await;
-                    if let Some(gid) = probe_tag.strip_prefix("group-") {
-                        orch.set_lb_shards_direct(gid).await;
+                let need_enforce =
+                    st.active_tag != "direct" || orch.has_selector_drift() || !was_outage;
+                let mut enforced = true;
+                if need_enforce {
+                    let proxy_res = orch.hot_switch("proxy", "direct").await;
+                    let lb_res = if let Some(gid) = probe_tag.strip_prefix("group-") {
+                        orch.set_lb_shards_direct(gid).await
                     } else {
-                        orch.direct_all_lb_shards().await;
+                        orch.direct_all_lb_shards().await
+                    };
+                    if proxy_res.is_err() || lb_res.is_err() {
+                        enforced = false;
+                        let reason = format!(
+                            "当前代理出站 ({probe_tag}) 全部节点不可达，但回落直连选择器切换未全部确认（proxy={:?}, lb={:?}），正在重试",
+                            proxy_res.err(),
+                            lb_res.err()
+                        );
+                        let (_, delay) = self.record_outage_backoff_with_delay(
+                            &probe_tag,
+                            &reason,
+                            false,
+                            all_group_timed_out,
+                            Some(Duration::from_secs(5)),
+                        );
+                        orch.append_log(
+                            "system",
+                            "warn",
+                            &format!("{reason}（将在 {}s 后重试）", delay.as_secs()),
+                        );
                     }
                 }
-                if !was_outage {
-                    orch.append_log(
-                        "system",
-                        "warn",
-                        &format!("{reason}（下次复测：{}s 后）", delay.as_secs()),
+                if enforced {
+                    let reason = format!(
+                        "当前代理出站 ({probe_tag}) 全部节点不可达，已按兜底策略临时回落直连，后台持续自动复测恢复中"
                     );
-                } else {
-                    orch.append_log(
-                        "system",
-                        "warn",
-                        &format!(
-                            "直连兜底中：第 {attempt} 次全组自动复测仍超时，{}s 后重试",
-                            delay.as_secs()
-                        ),
-                    );
+                    let (attempt, delay) =
+                        self.record_outage_backoff(&probe_tag, &reason, false, all_group_timed_out);
+                    if !was_outage {
+                        orch.append_log(
+                            "system",
+                            "warn",
+                            &format!("{reason}（下次复测：{}s 后）", delay.as_secs()),
+                        );
+                    } else {
+                        orch.append_log(
+                            "system",
+                            "warn",
+                            &format!(
+                                "直连兜底中：第 {attempt} 次全组自动复测仍超时，{}s 后重试",
+                                delay.as_secs()
+                            ),
+                        );
+                    }
                 }
             }
             _ => {
                 let snap = self.outage_snapshot();
+                let mut keep_tripped = false;
+                let mut override_delay = None;
+                if snap.tripped
+                    || st.active_tag == BLOCK_OUTBOUND_TAG
+                    || (st.active_tag == "direct" && probe_tag != "direct")
+                    || orch.has_selector_drift()
+                {
+                    let proxy_res = orch.hot_switch("proxy", &probe_tag).await;
+                    let lb_res = orch.restore_all_lb_shards().await;
+                    if proxy_res.is_err() || lb_res.is_err() {
+                        keep_tripped = snap.tripped || st.active_tag == BLOCK_OUTBOUND_TAG;
+                        override_delay = Some(Duration::from_secs(5));
+                        orch.append_log(
+                            "system",
+                            "warn",
+                            &format!(
+                                "切换至持续重试模式时选择器恢复未全部确认（proxy={:?}, lb={:?}），稍后自动重试",
+                                proxy_res.err(),
+                                lb_res.err()
+                            ),
+                        );
+                    }
+                }
                 let reason = format!(
                     "当前代理出站 ({probe_tag}) 全部节点不可达，保持当前策略组重试并由后台持续自动复测"
                 );
-                let (attempt, delay) =
-                    self.record_outage_backoff(&probe_tag, &reason, false, all_group_timed_out);
-                if snap.tripped || st.active_tag == BLOCK_OUTBOUND_TAG {
-                    let _ = orch.hot_switch("proxy", &probe_tag).await;
-                    orch.restore_all_lb_shards().await;
-                }
+                let (attempt, delay) = self.record_outage_backoff_with_delay(
+                    &probe_tag,
+                    &reason,
+                    keep_tripped,
+                    all_group_timed_out,
+                    override_delay,
+                );
                 if !snap.outage_active {
                     orch.append_log(
                         "system",
@@ -2026,9 +2302,14 @@ impl ApiServer {
         };
         let orch = self.ensure_orchestrator();
 
-        // Resolve lb-shard-<gid>-<i> to its underlying node tag so shard timeouts trigger
-        // normal node/LB eviction and failover.
-        let raw_tag = if let Some(rest) = raw_tag.strip_prefix("lb-shard-") {
+        // Resolve prismray-shard-<idx>-<gid> (or legacy lb-shard-<gid>-<idx>) to its underlying
+        // node tag so shard timeouts trigger normal node/LB eviction and failover.
+        let raw_tag = if let Some((gid, idx)) = parse_lb_shard_selector_tag(&raw_tag) {
+            orch.live_lb_shard_targets(gid)
+                .get(idx)
+                .cloned()
+                .unwrap_or(raw_tag)
+        } else if let Some(rest) = raw_tag.strip_prefix("lb-shard-") {
             if let Some((gid, idx_str)) = rest.rsplit_once('-') {
                 if let Ok(idx) = idx_str.parse::<usize>() {
                     orch.live_lb_shard_targets(gid)
@@ -2045,18 +2326,19 @@ impl ApiServer {
             raw_tag
         };
 
-        // Fast path 1: direct urltest/load-balance/group failure (`group-<id>-auto`, `group-<id>-lb`, or `group-<id>`)
-        if let Some(rest) = raw_tag.strip_prefix("group-") {
-            let base = rest.split("--via-").next().unwrap_or(rest);
+        // Fast path 1: direct urltest/load-balance/group failure (`prismray-auto-<id>`,
+        // `prismray-lb-<id>`, or `group-<id>`). Prefix namespaces are disjoint so user IDs
+        // ending in `-lb` or `-auto` are never misparsed.
+        let parsed_group_id = parse_internal_group_tag(&raw_tag)
+            .map(|gid| gid.split("--via-").next().unwrap_or(gid))
+            .or_else(|| {
+                raw_tag
+                    .strip_prefix("group-")
+                    .map(|rest| rest.split("--via-").next().unwrap_or(rest))
+            });
+        if let Some(group_id) = parsed_group_id {
             let all_nodes = self.store.list_nodes();
             let all_groups = self.store.list_groups().unwrap_or_default();
-            let group_id = if all_groups.iter().any(|g| g.id == base) {
-                base
-            } else {
-                base.strip_suffix("-auto")
-                    .or_else(|| base.strip_suffix("-lb"))
-                    .unwrap_or(base)
-            };
             if group_id.is_empty()
                 || !self.try_claim_group_fast_probe(group_id, Duration::from_secs(12))
             {
@@ -2079,6 +2361,23 @@ impl ApiServer {
                         sb_meta.has_load_balance,
                         sb_meta.has_load_balance_v2,
                     ) {
+                        if orch.has_loaded_tag(&lb_tag) {
+                            if let Ok(pools) = orch
+                                .refresh_native_lb(
+                                    Some(&lb_tag),
+                                    Duration::from_millis((timeout_ms + 3000) as u64),
+                                )
+                                .await
+                            {
+                                if pools
+                                    .get(&g.id)
+                                    .map(|p| !p.active.is_empty())
+                                    .unwrap_or(false)
+                                {
+                                    return;
+                                }
+                            }
+                        }
                         let probe_target = if orch.has_loaded_tag(&lb_tag) {
                             lb_tag
                         } else {
@@ -2362,13 +2661,8 @@ impl ApiServer {
         let mut measured_ms = 0i64;
         let is_relayed_raw_tag = raw_tag.contains("--via-");
         if orch.has_loaded_tag(&raw_tag) {
-            let fast_check_ms = if is_deadline_timeout {
-                node_timeout_ms.clamp(1200, 2500)
-            } else {
-                node_timeout_ms
-            };
             if let Ok(d) = orch
-                .probe_proxy_delay(&raw_tag, &test_url, fast_check_ms)
+                .probe_proxy_delay(&raw_tag, &test_url, node_timeout_ms)
                 .await
             {
                 if d > 0 {
@@ -2582,5 +2876,492 @@ mod probe_url_tests {
         assert!(validate_https_probe_url("https://localhost/probe").is_err());
         assert!(validate_optional_https_url("").unwrap().is_empty());
         assert!(validate_optional_https_url("https://127.0.0.1/down").is_err());
+    }
+}
+
+#[cfg(test)]
+mod r6_state_consistency_tests {
+    use super::*;
+    use crate::appconfig::AppConfig;
+    use crate::config::models::Protocol;
+    use crate::orchestrator::Orchestrator;
+    use crate::ruleset::RoutingProfile;
+    use crate::storage::Store;
+    use axum::extract::{Path as AxumPath, State as AxumState};
+    use axum::http::StatusCode;
+    use axum::routing::{delete, get, put};
+    use axum::{Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct MockClashState {
+        mode: String,
+        proxies: HashMap<String, String>,
+        delays: HashMap<String, Option<i32>>,
+        fail_next_mode: bool,
+        fail_next_select: HashSet<String>,
+        closed_all_count: usize,
+    }
+
+    async fn start_mock_clash(
+        state: Arc<StdMutex<MockClashState>>,
+    ) -> (ClashClient, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route(
+                "/configs",
+                get(
+                    |AxumState(st): AxumState<Arc<StdMutex<MockClashState>>>| async move {
+                        let mode = st.lock().unwrap().mode.clone();
+                        Json(json!({ "mode": mode }))
+                    },
+                )
+                .patch(
+                    |AxumState(st): AxumState<Arc<StdMutex<MockClashState>>>,
+                     Json(body): Json<Value>| async move {
+                        let mut g = st.lock().unwrap();
+                        if g.fail_next_mode {
+                            g.fail_next_mode = false;
+                            return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        if let Some(m) = body.get("mode").and_then(Value::as_str) {
+                            g.mode = m.to_string();
+                        }
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .route(
+                "/proxies",
+                get(
+                    |AxumState(st): AxumState<Arc<StdMutex<MockClashState>>>| async move {
+                        let g = st.lock().unwrap();
+                        let mut map = serde_json::Map::new();
+                        for (k, v) in &g.proxies {
+                            map.insert(
+                                k.clone(),
+                                json!({ "name": k, "type": "Selector", "now": v }),
+                            );
+                        }
+                        Json(json!({ "proxies": map }))
+                    },
+                ),
+            )
+            .route(
+                "/proxies/{name}",
+                put(
+                    |AxumState(st): AxumState<Arc<StdMutex<MockClashState>>>,
+                     AxumPath(name): AxumPath<String>,
+                     Json(body): Json<Value>| async move {
+                        let mut g = st.lock().unwrap();
+                        if g.fail_next_select.remove(&name) {
+                            return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        if let Some(target) = body.get("name").and_then(Value::as_str) {
+                            g.proxies.insert(name, target.to_string());
+                        }
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .route(
+                "/proxies/{name}/delay",
+                get(
+                    |AxumState(st): AxumState<Arc<StdMutex<MockClashState>>>,
+                     AxumPath(name): AxumPath<String>| async move {
+                        let d = st.lock().unwrap().delays.get(&name).copied().flatten();
+                        match d {
+                            Some(ms) if ms > 0 => (StatusCode::OK, Json(json!({ "delay": ms }))),
+                            _ => (
+                                StatusCode::GATEWAY_TIMEOUT,
+                                Json(json!({ "message": "timeout" })),
+                            ),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/connections",
+                delete(
+                    |AxumState(st): AxumState<Arc<StdMutex<MockClashState>>>| async move {
+                        st.lock().unwrap().closed_all_count += 1;
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (
+            ClashClient::new(&format!("http://127.0.0.1:{port}"), "secret"),
+            handle,
+        )
+    }
+
+    fn setup_r6_server(
+        dir: &tempfile::TempDir,
+        outage_policy: &str,
+    ) -> (Arc<ApiServer>, Arc<Orchestrator>) {
+        let store = Arc::new(Store::open(&dir.path().join("r6.db")).unwrap());
+        store.unlock(&[7u8; 32]).unwrap();
+        let n1 = Node {
+            id: "n1".into(),
+            name: "N1".into(),
+            protocol: Protocol::Trojan,
+            address: "198.51.100.1".into(),
+            port: 443,
+            password: "pw".into(),
+            ..Default::default()
+        };
+        store.add_node(&n1).unwrap();
+        store
+            .save_group(Group {
+                id: "glb".into(),
+                name: "LB".into(),
+                strategy: "loadbalance".into(),
+                load_balance_mode: "round_robin".into(),
+                node_ids: vec!["n1".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.set_runtime_dir(dir.path().to_string_lossy().as_ref());
+        let server = ApiServer::new(store, cfg);
+        let prof = RoutingProfile {
+            mode: "rule".into(),
+            outage_policy: outage_policy.into(),
+            kill_switch: Some(outage_policy == "kill_switch"),
+            ..Default::default()
+        };
+        server.save_routing_profile(prof).unwrap();
+        server.set_want_running_state(true);
+        server.set_active_group_id("glb");
+        server.set_kill_switch_baseline("group-glb");
+        let orch = server.ensure_orchestrator();
+        (server, orch)
+    }
+
+    #[tokio::test]
+    async fn r6_startup_drift_does_not_publish_unconfirmed_state_and_auto_reconciles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (server, orch) = setup_r6_server(&dir, "kill_switch");
+        let mock_state = Arc::new(StdMutex::new(MockClashState {
+            mode: "Direct".into(),
+            proxies: HashMap::from([
+                ("proxy".into(), "direct".into()),
+                ("group-glb".into(), "block-out".into()),
+            ]),
+            delays: HashMap::from([("node-n1".into(), Some(25))]),
+            fail_next_mode: true,
+            fail_next_select: HashSet::from(["proxy".into(), "group-glb".into()]),
+            closed_all_count: 0,
+        }));
+        let (clash, srv_handle) = start_mock_clash(Arc::clone(&mock_state)).await;
+
+        let desired_groups = HashMap::from([("glb".into(), "prismray-lb-glb".into())]);
+        let sync = Orchestrator::test_sync_startup_selectors(
+            &clash,
+            "Rule",
+            "group-glb",
+            &desired_groups,
+            &HashMap::new(),
+        )
+        .await;
+        assert!(!sync.mode_synced);
+        assert!(!sync.active_tag_synced);
+        assert!(sync.drift_pending);
+        assert_eq!(sync.confirmed_active_tag, "direct");
+        assert_eq!(
+            sync.confirmed_group_selections
+                .get("glb")
+                .map(String::as_str),
+            Some("block-out")
+        );
+
+        let included = HashSet::from([
+            "proxy".into(),
+            "direct".into(),
+            "block-out".into(),
+            "group-glb".into(),
+            "prismray-lb-glb".into(),
+            "node-n1".into(),
+        ]);
+        orch.install_mock_running_state(
+            clash,
+            "group-glb",
+            included,
+            HashMap::from([("glb".into(), "prismray-lb-glb".into())]),
+            "Rule",
+            "group-glb",
+            desired_groups,
+            sync,
+        );
+        assert!(orch.has_selector_drift());
+        assert_eq!(orch.status().active_tag, "direct");
+
+        // Next maintain_kill_switch reconciles drift automatically without false-publishing beforehand.
+        server.maintain_kill_switch().await;
+        assert!(!orch.has_selector_drift());
+        assert_eq!(orch.status().active_tag, "group-glb");
+        let ms = mock_state.lock().unwrap();
+        assert_eq!(ms.mode, "Rule");
+        assert_eq!(
+            ms.proxies.get("proxy").map(String::as_str),
+            Some("group-glb")
+        );
+        assert_eq!(
+            ms.proxies.get("group-glb").map(String::as_str),
+            Some("prismray-lb-glb")
+        );
+        drop(ms);
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn r6_kill_switch_trip_and_recovery_never_claim_success_when_selector_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (server, orch) = setup_r6_server(&dir, "kill_switch");
+        let mock_state = Arc::new(StdMutex::new(MockClashState {
+            mode: "Rule".into(),
+            proxies: HashMap::from([
+                ("proxy".into(), "group-glb".into()),
+                ("group-glb".into(), "prismray-lb-glb".into()),
+            ]),
+            delays: HashMap::from([("node-n1".into(), None)]),
+            fail_next_mode: false,
+            fail_next_select: HashSet::from(["group-glb".into()]),
+            closed_all_count: 0,
+        }));
+        let (clash, srv_handle) = start_mock_clash(Arc::clone(&mock_state)).await;
+        let included = HashSet::from([
+            "proxy".into(),
+            "direct".into(),
+            "block-out".into(),
+            "group-glb".into(),
+            "prismray-lb-glb".into(),
+            "node-n1".into(),
+        ]);
+        let sync = Orchestrator::test_sync_startup_selectors(
+            &clash,
+            "Rule",
+            "group-glb",
+            &HashMap::from([("glb".into(), "prismray-lb-glb".into())]),
+            &HashMap::new(),
+        )
+        .await;
+        orch.install_mock_running_state(
+            clash,
+            "group-glb",
+            included,
+            HashMap::from([("glb".into(), "prismray-lb-glb".into())]),
+            "Rule",
+            "group-glb",
+            HashMap::from([("glb".into(), "prismray-lb-glb".into())]),
+            sync,
+        );
+
+        // Two failed evaluations reach Kill Switch trip threshold; group-glb PUT fails on attempt 1.
+        server.evaluate_outage_once().await;
+        server.evaluate_outage_once().await;
+        let snap1 = server.outage_snapshot();
+        assert!(
+            !snap1.tripped,
+            "must NOT falsely publish kill_switch_tripped=true when group-glb PUT failed"
+        );
+        assert!(snap1.outage_active);
+        assert!(orch.has_selector_drift());
+
+        // Next evaluation retries group-glb PUT (now succeeds) -> kill_switch_tripped becomes true.
+        server.evaluate_outage_once().await;
+        let snap2 = server.outage_snapshot();
+        assert!(snap2.tripped);
+        assert_eq!(
+            mock_state
+                .lock()
+                .unwrap()
+                .proxies
+                .get("group-glb")
+                .map(String::as_str),
+            Some("block-out")
+        );
+
+        // Now node recovers, but inject a failure on group-glb restoration -> outage MUST stay active!
+        {
+            let mut ms = mock_state.lock().unwrap();
+            ms.delays.insert("node-n1".into(), Some(22));
+            ms.fail_next_select.insert("group-glb".into());
+        }
+        let manual_results = HashMap::from([(
+            "n1".into(),
+            ProbeResult {
+                node_id: "n1".into(),
+                latency_ms: 22,
+                ping_ms: 0,
+                down_speed_mbps: 0.0,
+                up_speed_mbps: 0.0,
+                mode: "urltest".into(),
+                error: String::new(),
+            },
+        )]);
+        server
+            .maybe_recover_outage_from_manual_probe(&manual_results)
+            .await;
+        assert!(
+            server.outage_snapshot().tripped,
+            "manual recovery must NOT clear tripped flag when group-glb selector restoration failed"
+        );
+
+        // Retry recovery after selector endpoint is healthy -> outage clears and selectors align.
+        server.evaluate_outage_once().await;
+        let snap_final = server.outage_snapshot();
+        assert!(!snap_final.tripped);
+        assert!(!snap_final.outage_active);
+        assert!(!orch.has_selector_drift());
+        let ms = mock_state.lock().unwrap();
+        assert_eq!(
+            ms.proxies.get("proxy").map(String::as_str),
+            Some("group-glb")
+        );
+        assert_eq!(
+            ms.proxies.get("group-glb").map(String::as_str),
+            Some("prismray-lb-glb")
+        );
+        drop(ms);
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn r6_selector_failover_failure_does_not_mutate_db_or_clear_kill_switch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("r6_sel.db")).unwrap());
+        store.unlock(&[9u8; 32]).unwrap();
+        for id in ["n1", "n2"] {
+            store
+                .add_node(&Node {
+                    id: id.into(),
+                    name: id.to_uppercase(),
+                    protocol: Protocol::Trojan,
+                    address: "198.51.100.2".into(),
+                    port: 443,
+                    password: "pw".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        store
+            .save_group(Group {
+                id: "gsel".into(),
+                name: "Selector".into(),
+                strategy: "selector".into(),
+                selected_node_id: "n1".into(),
+                auto_failover: Some(true),
+                node_ids: vec!["n1".into(), "n2".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.set_runtime_dir(dir.path().to_string_lossy().as_ref());
+        let server = ApiServer::new(Arc::clone(&store), cfg);
+        let prof = RoutingProfile {
+            mode: "rule".into(),
+            outage_policy: "kill_switch".into(),
+            kill_switch: Some(true),
+            ..Default::default()
+        };
+        server.save_routing_profile(prof).unwrap();
+        server.set_want_running_state(true);
+        server.set_active_group_id("gsel");
+        server.set_kill_switch_tripped("group-gsel", "all down");
+
+        let mock_state = Arc::new(StdMutex::new(MockClashState {
+            mode: "Rule".into(),
+            proxies: HashMap::from([
+                ("proxy".into(), "block-out".into()),
+                ("group-gsel".into(), "node-n1".into()),
+            ]),
+            delays: HashMap::from([
+                ("group-gsel".into(), None),
+                ("node-n1".into(), None),
+                ("node-n2".into(), Some(18)),
+            ]),
+            fail_next_mode: false,
+            fail_next_select: HashSet::from(["group-gsel".into()]),
+            closed_all_count: 0,
+        }));
+        let (clash, srv_handle) = start_mock_clash(Arc::clone(&mock_state)).await;
+        let orch = server.ensure_orchestrator();
+        let included = HashSet::from([
+            "proxy".into(),
+            "direct".into(),
+            "block-out".into(),
+            "group-gsel".into(),
+            "node-n1".into(),
+            "node-n2".into(),
+        ]);
+        let sync = crate::orchestrator::StartupSelectorSync {
+            mode_synced: true,
+            active_tag_synced: true,
+            confirmed_active_tag: "block-out".into(),
+            confirmed_group_selections: HashMap::from([("gsel".into(), "node-n1".into())]),
+            confirmed_lb_shard_selections: HashMap::new(),
+            drift_pending: false,
+            errors: Vec::new(),
+        };
+        orch.install_mock_running_state(
+            clash,
+            "block-out",
+            included,
+            HashMap::new(),
+            "Rule",
+            "block-out",
+            HashMap::from([("gsel".into(), "node-n1".into())]),
+            sync,
+        );
+
+        // First evaluation finds healthy n2, but group-gsel PUT fails -> DB MUST stay n1 & KS MUST stay tripped!
+        server.evaluate_outage_once().await;
+        assert!(
+            server.outage_snapshot().tripped,
+            "Kill Switch must remain tripped when selector failover PUT fails"
+        );
+        let sel_after_fail = store
+            .list_groups()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "gsel")
+            .unwrap()
+            .selected_node_id;
+        assert_eq!(
+            sel_after_fail, "n1",
+            "DB selection must not advance to n2 before selector PUT succeeds"
+        );
+
+        // Second evaluation succeeds -> DB updates to n2, selector moves to node-n2, and Kill Switch clears!
+        server.evaluate_outage_once().await;
+        assert!(!server.outage_snapshot().tripped);
+        assert!(!server.outage_snapshot().outage_active);
+        let sel_after_ok = store
+            .list_groups()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "gsel")
+            .unwrap()
+            .selected_node_id;
+        assert_eq!(sel_after_ok, "n2");
+        let ms = mock_state.lock().unwrap();
+        assert_eq!(
+            ms.proxies.get("proxy").map(String::as_str),
+            Some("group-gsel")
+        );
+        assert_eq!(
+            ms.proxies.get("group-gsel").map(String::as_str),
+            Some("node-n2")
+        );
+        drop(ms);
+        srv_handle.abort();
     }
 }

@@ -281,7 +281,7 @@ fn singbox_native_load_balance_v2_modes_pass_singbox_check() {
             .unwrap_or_else(|e| panic!("compile v2 ({mode}, {max_nodes}) failed: {e}"));
         assert_eq!(
             out.lb_native_selectors.get("g-lb").map(String::as_str),
-            Some("group-g-lb-lb"),
+            Some("prismray-lb-g-lb"),
             "v2 native LB must wrap inner load-balance behind outer Kill-Switch selector"
         );
         let parsed: Value = serde_json::from_slice(&out.raw).unwrap();
@@ -289,7 +289,7 @@ fn singbox_native_load_balance_v2_modes_pass_singbox_check() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|o| o["tag"] == "group-g-lb-lb")
+            .find(|o| o["tag"] == "prismray-lb-g-lb")
             .expect("missing inner native load-balance outbound");
         assert_eq!(lb_obj["type"], "load-balance");
         assert_eq!(lb_obj["strategy"], mode);
@@ -319,4 +319,58 @@ fn singbox_native_load_balance_v2_modes_pass_singbox_check() {
             String::from_utf8_lossy(&check.stderr)
         );
     }
+
+    // R1 regression + LB upstream detour: conflicting group IDs (`team` + `team-lb`, `pool` + `pool-auto`)
+    // plus an exit group detouring through a native LB group must compile with zero duplicate tags
+    // and pass real `sing-box check`.
+    let mut r1_input = base_case.input.clone();
+    r1_input.supports_native_load_balance = true;
+    r1_input.supports_native_load_balance_v2 = true;
+    r1_input.active_group_id = "team".into();
+    r1_input.groups = vec![
+        prismray_core::storage::Group {
+            id: "team".into(),
+            name: "Team LB".into(),
+            strategy: "loadbalance".into(),
+            load_balance_mode: "round_robin".into(),
+            node_ids: vec!["lb1".into(), "lb2".into()],
+            ..Default::default()
+        },
+        prismray_core::storage::Group {
+            id: "team-lb".into(),
+            name: "Team LB Suffix Selector".into(),
+            strategy: "selector".into(),
+            selected_node_id: "lb3".into(),
+            node_ids: vec!["lb3".into()],
+            ..Default::default()
+        },
+        prismray_core::storage::Group {
+            id: "pool".into(),
+            name: "Pool Auto".into(),
+            strategy: "urltest".into(),
+            detour_id: "team".into(),
+            node_ids: vec!["lb4".into()],
+            ..Default::default()
+        },
+        prismray_core::storage::Group {
+            id: "pool-auto".into(),
+            name: "Pool Auto Suffix Selector".into(),
+            strategy: "selector".into(),
+            selected_node_id: "lb5".into(),
+            node_ids: vec!["lb5".into()],
+            ..Default::default()
+        },
+    ];
+    let r1_out = singbox::compile(r1_input).expect("R1 + LB detour compile failed");
+    let r1_path = tmp_dir.path().join("r1_collision_and_lb_detour.json");
+    std::fs::write(&r1_path, &r1_out.raw).unwrap();
+    let r1_check = Command::new(&sb)
+        .args(["check", "-c", r1_path.to_str().unwrap()])
+        .output()
+        .expect("execute sing-box check for R1");
+    assert!(
+        r1_check.status.success(),
+        "sing-box check failed for R1 + LB detour:\n{}",
+        String::from_utf8_lossy(&r1_check.stderr)
+    );
 }

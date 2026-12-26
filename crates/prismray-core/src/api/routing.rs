@@ -1492,11 +1492,21 @@ pub async fn handle_put_routing(
         let (tripped, _, intended) = s.kill_switch_snapshot();
         if tripped {
             let orch = s.ensure_orchestrator();
-            if !intended.is_empty() {
-                let _ = orch.hot_switch("proxy", &intended).await;
+            if orch.status().running {
+                let proxy_ok = if !intended.is_empty() {
+                    orch.hot_switch("proxy", &intended).await.is_ok()
+                } else {
+                    true
+                };
+                let lb_ok = orch.restore_all_lb_shards().await.is_ok();
+                if proxy_ok && lb_ok {
+                    s.clear_kill_switch();
+                } else {
+                    s.schedule_short_outage_retry(Duration::from_secs(5));
+                }
+            } else {
+                s.clear_kill_switch();
             }
-            orch.restore_all_lb_shards().await;
-            s.clear_kill_switch();
         }
     }
     drop(_op_guard);
@@ -1899,11 +1909,21 @@ pub async fn handle_delete_profile(
                 let (tripped, _, intended) = s.kill_switch_snapshot();
                 if tripped {
                     let orch = s.ensure_orchestrator();
-                    if !intended.is_empty() {
-                        let _ = orch.hot_switch("proxy", &intended).await;
+                    if orch.status().running {
+                        let proxy_ok = if !intended.is_empty() {
+                            orch.hot_switch("proxy", &intended).await.is_ok()
+                        } else {
+                            true
+                        };
+                        let lb_ok = orch.restore_all_lb_shards().await.is_ok();
+                        if proxy_ok && lb_ok {
+                            s.clear_kill_switch();
+                        } else {
+                            s.schedule_short_outage_retry(Duration::from_secs(5));
+                        }
+                    } else {
+                        s.clear_kill_switch();
                     }
-                    orch.restore_all_lb_shards().await;
-                    s.clear_kill_switch();
                 }
             }
         }
@@ -2025,11 +2045,21 @@ pub async fn handle_activate_profile(
         let (tripped, _, intended) = s.kill_switch_snapshot();
         if tripped {
             let orch = s.ensure_orchestrator();
-            if !intended.is_empty() {
-                let _ = orch.hot_switch("proxy", &intended).await;
+            if orch.status().running {
+                let proxy_ok = if !intended.is_empty() {
+                    orch.hot_switch("proxy", &intended).await.is_ok()
+                } else {
+                    true
+                };
+                let lb_ok = orch.restore_all_lb_shards().await.is_ok();
+                if proxy_ok && lb_ok {
+                    s.clear_kill_switch();
+                } else {
+                    s.schedule_short_outage_retry(Duration::from_secs(5));
+                }
+            } else {
+                s.clear_kill_switch();
             }
-            orch.restore_all_lb_shards().await;
-            s.clear_kill_switch();
         }
     }
 

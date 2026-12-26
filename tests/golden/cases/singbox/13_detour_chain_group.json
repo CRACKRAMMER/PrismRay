@@ -193,11 +193,11 @@
     "block-out",
     "direct",
     "group-g-exit",
-    "group-g-exit-auto",
     "group-g-relay",
     "node-n-trojan",
     "node-n-trojan--via-g-exit",
     "node-n-vless-reality",
+    "prismray-auto-g-exit",
     "proxy"
   ],
   "expected": {
@@ -406,21 +406,21 @@
         "type": "selector"
       },
       {
-        "interrupt_exist_connections": true,
+        "interrupt_exist_connections": false,
         "interval": "3m",
         "outbounds": [
           "node-n-trojan--via-g-exit"
         ],
-        "tag": "group-g-exit-auto",
+        "tag": "prismray-auto-g-exit",
         "tolerance": 50,
         "type": "urltest",
         "url": "https://www.gstatic.com/generate_204"
       },
       {
-        "default": "group-g-exit-auto",
+        "default": "prismray-auto-g-exit",
         "interrupt_exist_connections": true,
         "outbounds": [
-          "group-g-exit-auto",
+          "prismray-auto-g-exit",
           "node-n-trojan--via-g-exit"
         ],
         "tag": "group-g-exit",
